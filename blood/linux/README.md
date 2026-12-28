@@ -105,8 +105,14 @@ results for APIs the engine does not provide yet:
 `linux` is a member of `blood/workspace.blood`. The GTK4 development headers
 and libraries are required (`gtk4` 4.12+ for
 `gtk_css_provider_load_from_string`; this checkout was written against GTK
-4.24). The manifest's include flags list the usual `/usr/include/...` and
-`/usr/lib/<arch>` locations; adjust `c_flags` if GTK is installed elsewhere.
+4.24). Blood 0.0.25 `Link` metadata is a static allowlist with no pkg-config
+field or variable interpolation, so the manifest lists the system-prefix
+`pkg-config --cflags gtk4` include paths, including the Debian/Ubuntu
+multiarch `glib-2.0` path. Alternate prefixes need a compiler/tooling hook:
+add `pkg_config: ["gtk4"]` to `Link` parsing and merge
+`pkg-config --cflags/--libs` in `native_link`/`native` (or wrap Clang through
+`BLOOD_CC` to append those flags for `gtk_host.c`); keep the static list as
+the default fallback so direct `blood build bsh.linux.main` still works.
 
 From the `blood/` directory:
 
@@ -116,6 +122,13 @@ blood test linux/
 blood lint linux/*.blood
 blood build bsh.linux.main -o bsh-linux
 ./bsh-linux /path/to/bundle.js
+```
+
+Real GTK behavior tests run the built host under private Xvfb displays
+(`Xvfb`, `xdotool`, `libX11` and ImageMagick `import` are required):
+
+```sh
+python3 linux/gtk_integration_tests.py --host /path/to/bsh-linux
 ```
 
 To produce the bundle from the repo's counter example with the CLI:

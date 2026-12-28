@@ -106,6 +106,21 @@ pub fn run_bundle(
     bsh.js.Native,
 } fails { HostError } {
     let caps = bsh.tui.capabilities(bsh.tui.Replies {}, host_environment())
+
+    // The signal watcher stays open from before raw mode and the alternate
+    // screen are entered until after Session.restore puts both back. A signal
+    // during startup or teardown must never fall back to the default action.
+    let watched: Vec<std.sys.Signal> = [.Int, .Term, .Hup, .Quit]
+    let opened_watcher = try std.sys.Signals.open(watched)
+    let watcher = match opened_watcher {
+        .Ok(value) => value
+        .Err(err) => fail HostError { message: "cannot watch signals for ${err.path}: ${err.kind}" },
+    }
+    defer close_watcher(move watcher)
+    if signal_requested(watcher) {
+        return
+    }
+
     let stdin = std.os.from_raw(0)
     defer std.os.close_quiet(move stdin)
     let stdout = std.os.from_raw(1)
@@ -117,6 +132,9 @@ pub fn run_bundle(
         .Err(err) => fail HostError { message: "cannot prepare terminal ${err.path}: ${err.kind}" },
     }
     defer session.restore(stdin)
+    if signal_requested(watcher) {
+        return
+    }
 
     let initial_grid = terminal_grid(stdout)
     let cols = match initial_grid {
@@ -138,18 +156,13 @@ pub fn run_bundle(
         .Err(err) => fail HostError { message: "application failed: ${err.message}" },
     }
     defer surface.close()
+    if signal_requested(watcher) {
+        return
+    }
 
     if !write_terminal(surface.render()) {
         fail HostError { message: "cannot write to the terminal" }
     }
-
-    let watched: Vec<std.sys.Signal> = [.Int, .Term, .Hup, .Quit]
-    let opened_watcher = try std.sys.Signals.open(watched)
-    let watcher = match opened_watcher {
-        .Ok(value) => value
-        .Err(err) => fail HostError { message: "cannot watch signals for ${err.path}: ${err.kind}" },
-    }
-    defer close_watcher(move watcher)
 
     let opened_poller = try std.sys.Poll.open()
     let poller = match opened_poller {

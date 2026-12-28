@@ -47,6 +47,10 @@ Package {
         linux: Link {
             c_sources: ["gtk_host.c"]
             include_dirs: ["."]
+            // Blood 0.0.25 Link metadata is a static list (no pkg-config
+            // discovery or env interpolation). These are the system-prefix
+            // GTK4 include dirs, including Debian/Ubuntu multiarch glib.
+            // Alternate prefixes need a toolchain hook; see README.
             c_flags: [
                 "-std=c11",
                 "-Wall",

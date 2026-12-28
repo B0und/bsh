@@ -330,7 +330,10 @@ priv fn run_host(move source: str, trace: bool) -> u8 needs { Gtk, std.sys.Stdio
                     if trace {
                         std.sys.Stdio.eprintln("bsh-linux resize ${event.a}x${event.b}")
                     }
-                    view.set_viewport(bsh.geometry.size(event.a, event.b))
+                    // Keep the host viewport in step with EVENT_RESIZE so every
+                    // batch applies against the window size the engine received.
+                    viewport = bsh.geometry.size(event.a, event.b)
+                    view.set_viewport(viewport)
                     let _ = Gtk.worker_post(surface, CMD_RESIZE, 0u32, event.a, event.b, 0.0, 0.0)
                 }
             } else if event.kind == EVENT_CLOSE {
@@ -402,8 +405,13 @@ priv fn run_host(move source: str, trace: bool) -> u8 needs { Gtk, std.sys.Stdio
     }
     if trace {
         let total_ms = (Clock.monotonic_us() - started_us) / 1000u64
+        let root_handle = view.state.root
+        let root_size = bsh.geometry.size(0.0, 0.0)
+        if root_handle.to_u64() < view.state.slots.len() {
+            root_size = view.state.slots[root_handle.to_u64()].frame.size
+        }
         std.sys.Stdio.eprintln(
-            "bsh-linux trace: batches=${stats.batches} items=${stats.items} empty=${stats.empty_batches} created=${stats.created} freed=${stats.freed} detached=${stats.detached} inserted=${stats.inserted} labels=${stats.labels} css=${stats.css_reloads} frames=${stats.frames} scroll=${stats.scroll_updates} apply_us=${stats.apply_us} max_apply_us=${stats.max_apply_us} press=${stats.press_targets} resize=${stats.resize_events} dropped=${stats.dropped_events} total_ms=$total_ms",
+            "bsh-linux trace: batches=${stats.batches} items=${stats.items} empty=${stats.empty_batches} created=${stats.created} freed=${stats.freed} detached=${stats.detached} inserted=${stats.inserted} labels=${stats.labels} css=${stats.css_reloads} frames=${stats.frames} scroll=${stats.scroll_updates} apply_us=${stats.apply_us} max_apply_us=${stats.max_apply_us} press=${stats.press_targets} resize=${stats.resize_events} dropped=${stats.dropped_events} viewport=${view.state.viewport.width}x${view.state.viewport.height} root=${root_size.width}x${root_size.height} total_ms=$total_ms",
         )
     }
     view.dispose()
