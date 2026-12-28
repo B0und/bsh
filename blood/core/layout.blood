@@ -442,11 +442,11 @@ priv fn lay_participates_baseline(it: LayItem, row: bool) -> bool {
 
 priv fn lay_text_style(f: Font, base: bsh.measure.TextStyle) -> bsh.measure.TextStyle {
     let size = match f.size {
-        .Some(v) => v,
+        .Some(v) => bsh.geometry.Points.new(v),
         .None => base.font_size,
     }
     let lh = match f.line_height {
-        .Some(v) => v,
+        .Some(v) => bsh.geometry.Points.new(v),
         .None => base.line_height,
     }
     let lm = match f.line_height_multiple {
@@ -463,7 +463,7 @@ priv fn lay_text_style(f: Font, base: bsh.measure.TextStyle) -> bsh.measure.Text
 priv fn lay_prepare_text(tree: Tree, idx: u64) -> bsh.measure.Prepared {
     let base = bsh.measure.TextStyle {
         font_size: bsh.measure.DEFAULT_FONT_SIZE,
-        line_height: 0.0,
+        line_height: bsh.geometry.Points.ZERO,
         line_height_multiple: 0.0,
     }
     let outer = lay_text_style(tree.nodes[idx].style.font, base)
@@ -1170,7 +1170,7 @@ priv fn lay_run_node(
                 .None => match avail_cw {
                     .Definite(aw) => {
                         let avail = lay_snap_pixel(std.f32.max(aw, 0.0))
-                        let fs = prepareds[pi].font_size()
+                        let fs = prepareds[pi].font_size().value
                         let min_c = lay_ceil_pixel(lay_min_content(tree.nodes[idx].content, fs))
                         let selected = std.f32.max(avail, match max_content_w {
                             .Some(limit) => std.f32.min(min_c, limit),
@@ -1182,7 +1182,7 @@ priv fn lay_run_node(
                         }
                     }
                     .Min => {
-                        let fs = prepareds[pi].font_size()
+                        let fs = prepareds[pi].font_size().value
                         let min_c = lay_min_content(tree.nodes[idx].content, fs)
                         match max_content_w {
                             .Some(limit) => .Some(std.f32.min(min_c, limit)),
@@ -1195,9 +1195,13 @@ priv fn lay_run_node(
                     },
                 },
             }
-            let measured = prepareds[pi].measure(mw)
-            measured_w = lay_ceil_pixel(measured.width)
-            measured_h = measured.height
+            let typed_mw: Option<bsh.geometry.Points> = match mw {
+                .Some(v) => .Some(bsh.geometry.Points.new(v)),
+                .None => .None,
+            }
+            let measured = prepareds[pi].measure(typed_mw)
+            measured_w = lay_ceil_pixel(measured.width.value)
+            measured_h = measured.height.value
             match max_content_h {
                 .Some(limit) => if measured_h > limit { measured_h = limit },
                 .None => {}
@@ -1223,7 +1227,7 @@ priv fn lay_run_node(
         }
         let height = std.f32.max(lay_clamp(h_candidate, l_min_h, l_max_h), pb_h)
         let baseline: Option<f32> = if is_text && pi != std.u64.MAX {
-            .Some(pad.top + border.top + prepareds[pi].first_baseline(0.0))
+            .Some(pad.top + border.top + prepareds[pi].first_baseline(bsh.geometry.Points.ZERO).value)
         } else {
             .None
         }
@@ -2627,8 +2631,8 @@ priv fn lay_run_node(
 pub fn Tree.layout(mut tree: Tree, viewport: bsh.geometry.Size) {
     let n = tree.nodes.len()
     let zero_frame = bsh.geometry.bounds(
-        bsh.geometry.point(0.0, 0.0),
-        bsh.geometry.size(0.0, 0.0),
+        bsh.geometry.point(bsh.geometry.Points.ZERO, bsh.geometry.Points.ZERO),
+        bsh.geometry.size(bsh.geometry.Points.ZERO, bsh.geometry.Points.ZERO),
     )
     let fi: u64 = 0
     while fi < n {
@@ -2650,14 +2654,14 @@ pub fn Tree.layout(mut tree: Tree, viewport: bsh.geometry.Size) {
 
     let layouts: Vec<LayBox> = Vec.filled(n, LayBox {})
     let root_in = LayInput {
-        known_w: .Some(viewport.width),
-        known_h: .Some(viewport.height),
+        known_w: .Some(viewport.width.value),
+        known_h: .Some(viewport.height.value),
         def_w: true,
         def_h: true,
-        parent_w: .Some(viewport.width),
-        parent_h: .Some(viewport.height),
-        avail_w: .Definite(viewport.width),
-        avail_h: .Definite(viewport.height),
+        parent_w: .Some(viewport.width.value),
+        parent_h: .Some(viewport.height.value),
+        avail_w: .Definite(viewport.width.value),
+        avail_h: .Definite(viewport.height.value),
         inherent: true,
     }
     let root_out = lay_run_node(tree, prepareds, text_index, mut layouts, 1, root_in, true)
@@ -2675,8 +2679,8 @@ pub fn Tree.layout(mut tree: Tree, viewport: bsh.geometry.Size) {
     while fi2 < n {
         let b = rounded[fi2]
         tree.nodes[fi2].frame = bsh.geometry.bounds(
-            bsh.geometry.point(b.x, b.y),
-            bsh.geometry.size(b.w, b.h),
+            bsh.geometry.point(bsh.geometry.Points.new(b.x), bsh.geometry.Points.new(b.y)),
+            bsh.geometry.size(bsh.geometry.Points.new(b.w), bsh.geometry.Points.new(b.h)),
         )
         fi2 += 1
     }
@@ -2686,8 +2690,8 @@ priv fn lay_test_pct(fraction: f32) -> bsh.geometry.Length {
     bsh.geometry.Length.from_definite(bsh.geometry.relative(fraction))
 }
 
-priv fn lay_test_close(a: f32, b: f32) -> bool {
-    std.f32.abs(a - b) < 0.001
+priv fn lay_test_close(a: bsh.geometry.Points, b: f32) -> bool {
+    std.f32.abs(a.value - b) < 0.001
 }
 
 test "layout: layout stretches columns and rounds frames" {
@@ -2708,7 +2712,7 @@ test "layout: layout stretches columns and rounds frames" {
         style: Style { font: Font { size: .Some(14.0) } }
     })
     tree.nodes[2].children.push(3u32)
-    tree.layout(bsh.geometry.size(390.0, 844.0))
+    tree.layout(bsh.geometry.size(bsh.geometry.px(390.0), bsh.geometry.px(844.0)))
     let root = tree.nodes[1].frame
     assert lay_test_close(root.origin.x, 0.0) && lay_test_close(root.origin.y, 0.0)
     assert lay_test_close(root.size.width, 390.0) && lay_test_close(root.size.height, 844.0)
@@ -2739,7 +2743,7 @@ test "layout: row justification centres and spaces items" {
         style: Style { width: pt(30.0), height: pt(20.0) }
     })
     tree.nodes[1].children.push(3u32)
-    tree.layout(bsh.geometry.size(100.0, 50.0))
+    tree.layout(bsh.geometry.size(bsh.geometry.px(100.0), bsh.geometry.px(50.0)))
     let a = tree.nodes[2].frame
     let b = tree.nodes[3].frame
     assert lay_test_close(a.origin.x, 0.0) && lay_test_close(a.origin.y, 20.0)
@@ -2763,7 +2767,7 @@ test "layout: grow and shrink distribute free space" {
         style: Style { width: pt(30.0), height: pt(10.0), grow: 1.0 }
     })
     tree.nodes[1].children.push(3u32)
-    tree.layout(bsh.geometry.size(100.0, 10.0))
+    tree.layout(bsh.geometry.size(bsh.geometry.px(100.0), bsh.geometry.px(10.0)))
     assert lay_test_close(tree.nodes[2].frame.size.width, 45.0)
     assert lay_test_close(tree.nodes[3].frame.origin.x, 45.0)
     assert lay_test_close(tree.nodes[3].frame.size.width, 55.0)
@@ -2782,7 +2786,7 @@ test "layout: grow and shrink distribute free space" {
         style: Style { width: pt(40.0), height: pt(10.0), shrink: 1.0 }
     })
     shrink_tree.nodes[1].children.push(3u32)
-    shrink_tree.layout(bsh.geometry.size(50.0, 10.0))
+    shrink_tree.layout(bsh.geometry.size(bsh.geometry.px(50.0), bsh.geometry.px(10.0)))
     assert lay_test_close(shrink_tree.nodes[2].frame.size.width, 25.0)
     assert lay_test_close(shrink_tree.nodes[3].frame.origin.x, 25.0)
     assert lay_test_close(shrink_tree.nodes[3].frame.size.width, 25.0)
@@ -2811,7 +2815,7 @@ test "layout: min and max clamp percentage sizes" {
         }
     })
     tree.nodes[1].children.push(3u32)
-    tree.layout(bsh.geometry.size(100.0, 100.0))
+    tree.layout(bsh.geometry.size(bsh.geometry.px(100.0), bsh.geometry.px(100.0)))
     assert lay_test_close(tree.nodes[2].frame.size.width, 30.0)
     assert lay_test_close(tree.nodes[3].frame.origin.y, 10.0)
     assert lay_test_close(tree.nodes[3].frame.size.width, 60.0)
@@ -2843,7 +2847,7 @@ test "layout: percent padding resolves in a content-sized column" {
         style: Style { width: pt(40.0), height: pt(10.0) }
     })
     tree.nodes[4].children.push(5u32)
-    tree.layout(bsh.geometry.size(200.0, 100.0))
+    tree.layout(bsh.geometry.size(bsh.geometry.px(200.0), bsh.geometry.px(100.0)))
     let column = tree.nodes[2].frame
     assert lay_test_close(column.size.width, 120.0)
     assert lay_test_close(column.size.height, 44.0)
@@ -2869,7 +2873,7 @@ test "layout: wrap and wrap-reverse arrange lines" {
         style: Style { width: pt(60.0), height: pt(10.0) }
     })
     tree.nodes[1].children.push(3u32)
-    tree.layout(bsh.geometry.size(100.0, 100.0))
+    tree.layout(bsh.geometry.size(bsh.geometry.px(100.0), bsh.geometry.px(100.0)))
     assert lay_test_close(tree.nodes[2].frame.origin.y, 0.0)
     assert lay_test_close(tree.nodes[3].frame.origin.y, 10.0)
 
@@ -2891,7 +2895,7 @@ test "layout: wrap and wrap-reverse arrange lines" {
         style: Style { width: pt(60.0), height: pt(10.0) }
     })
     reverse.nodes[1].children.push(3u32)
-    reverse.layout(bsh.geometry.size(100.0, 100.0))
+    reverse.layout(bsh.geometry.size(bsh.geometry.px(100.0), bsh.geometry.px(100.0)))
     assert lay_test_close(reverse.nodes[2].frame.origin.y, 90.0)
     assert lay_test_close(reverse.nodes[3].frame.origin.y, 80.0)
 }
@@ -2943,7 +2947,7 @@ test "layout: absolute children honour insets stretch and auto margins" {
         }
     })
     tree.nodes[1].children.push(4u32)
-    tree.layout(bsh.geometry.size(100.0, 100.0))
+    tree.layout(bsh.geometry.size(bsh.geometry.px(100.0), bsh.geometry.px(100.0)))
     let a = tree.nodes[2].frame
     assert lay_test_close(a.origin.x, 10.0) && lay_test_close(a.origin.y, 20.0)
     assert lay_test_close(a.size.width, 30.0) && lay_test_close(a.size.height, 40.0)
@@ -2971,7 +2975,7 @@ test "layout: text measures intrinsic width and wraps at its box" {
         style: Style { width: pt(20.0), font: Font { size: .Some(10.0) } }
     })
     tree.nodes[1].children.push(3u32)
-    tree.layout(bsh.geometry.size(100.0, 100.0))
+    tree.layout(bsh.geometry.size(bsh.geometry.px(100.0), bsh.geometry.px(100.0)))
     let a = tree.nodes[2].frame
     assert lay_test_close(a.size.width, 28.0) && lay_test_close(a.size.height, 12.0)
     let b = tree.nodes[3].frame
@@ -3001,12 +3005,12 @@ test "layout: reflow updates frames and hidden subtrees stay empty" {
         style: Style { width: pt(10.0), height: pt(10.0) }
     })
     tree.nodes[3].children.push(4u32)
-    tree.layout(bsh.geometry.size(100.0, 100.0))
+    tree.layout(bsh.geometry.size(bsh.geometry.px(100.0), bsh.geometry.px(100.0)))
     assert lay_test_close(tree.nodes[2].frame.size.width, 20.0)
-    assert tree.nodes[3].frame.size.width == 0.0 && tree.nodes[4].frame.size.height == 0.0
+    assert tree.nodes[3].frame.size.width == bsh.geometry.Points.ZERO && tree.nodes[4].frame.size.height == bsh.geometry.Points.ZERO
     tree.nodes[2].style = Style { width: pt(40.0), height: pt(10.0) }
     tree.nodes[3].style = Style {}
-    tree.layout(bsh.geometry.size(100.0, 100.0))
+    tree.layout(bsh.geometry.size(bsh.geometry.px(100.0), bsh.geometry.px(100.0)))
     assert lay_test_close(tree.nodes[2].frame.size.width, 40.0)
     let shown = tree.nodes[3].frame
     assert lay_test_close(shown.origin.y, 10.0)
@@ -3029,7 +3033,7 @@ test "layout: frame rounding uses absolute edges" {
         style: Style { width: pt(30.0), height: pt(10.4) }
     })
     tree.nodes[1].children.push(3u32)
-    tree.layout(bsh.geometry.size(100.0, 100.0))
+    tree.layout(bsh.geometry.size(bsh.geometry.px(100.0), bsh.geometry.px(100.0)))
     let a = tree.nodes[2].frame
     let b = tree.nodes[3].frame
     assert lay_test_close(a.origin.y, 0.0) && lay_test_close(a.size.height, 10.0)

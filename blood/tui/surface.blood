@@ -71,8 +71,8 @@ pub fn Surface.new(
     let height = grid.1
     let cells = valid_cells(options.cells)
     let viewport = bsh.geometry.size(
-        width.to_f32() * cells.width,
-        height.to_f32() * cells.height,
+        bsh.geometry.px(width.to_f32() * cells.width),
+        bsh.geometry.px(height.to_f32() * cells.height),
     )
     let engine = match try bsh.js.Engine.open(viewport) {
         .Ok(opened) => opened
@@ -145,8 +145,8 @@ pub fn Surface.resize(mut surface: Surface, cols: u64, rows: u64) -> bool needs 
     let width = grid.0
     let height = grid.1
     let viewport = bsh.geometry.size(
-        width.to_f32() * surface.cells.width,
-        height.to_f32() * surface.cells.height,
+        bsh.geometry.px(width.to_f32() * surface.cells.width),
+        bsh.geometry.px(height.to_f32() * surface.cells.height),
     )
     let resized = try surface.engine.resize(viewport)
     match resized {

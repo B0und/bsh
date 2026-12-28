@@ -294,7 +294,7 @@ globalThis.mountBase = () => {
 
 test "nsh/base imports, exports real controls and renders working press controls" {
     provide { Native } {
-        let engine = Engine.open(bsh.geometry.size(390.0, 844.0))?
+        let engine = Engine.open(bsh.geometry.size(bsh.geometry.px(390.0), bsh.geometry.px(844.0)))?
         defer Engine.close(move engine)
         let _ = engine.eval(BASE_TEST_CONTROLS)?
         let _ = engine.eval("globalThis.mountBase();")?
@@ -311,9 +311,9 @@ test "nsh/base imports, exports real controls and renders working press controls
         // replaces the base height.
         let styled = base_test_node_id(engine.tree, "style-button")
         assert styled > 0
-        assert engine.tree.nodes[styled.to_u64()].frame.size.height == 30.0
+        assert engine.tree.nodes[styled.to_u64()].frame.size.height.value == 30.0
         let _ = engine.press(styled)?
-        assert engine.tree.nodes[styled.to_u64()].frame.size.height == 44.0
+        assert engine.tree.nodes[styled.to_u64()].frame.size.height.value == 44.0
         assert base_test_label(engine, "loose-state") == "Loose: false start"
 
         // Disabled blocks presses; clearing disabled allows them.
@@ -331,30 +331,30 @@ test "nsh/base imports, exports real controls and renders working press controls
         let checkbox = base_test_node_id(engine.tree, "checkbox")
         assert checkbox > 0
         assert base_test_label(engine, "checkbox-state") == "Likes: 0 false true"
-        assert engine.tree.nodes[checkbox.to_u64()].frame.size.height == 34.0
+        assert engine.tree.nodes[checkbox.to_u64()].frame.size.height.value == 34.0
         let _ = engine.press(checkbox)?
         assert base_test_label(engine, "checkbox-state") == "Likes: 1 true false"
-        assert engine.tree.nodes[checkbox.to_u64()].frame.size.height == 30.0
+        assert engine.tree.nodes[checkbox.to_u64()].frame.size.height.value == 30.0
         let _ = engine.press(checkbox)?
         assert base_test_label(engine, "checkbox-state") == "Likes: 2 false false"
-        assert engine.tree.nodes[checkbox.to_u64()].frame.size.height == 17.0
+        assert engine.tree.nodes[checkbox.to_u64()].frame.size.height.value == 17.0
 
         // Toggle reports Change plus press down/up feedback.
         let toggle = base_test_node_id(engine.tree, "toggle")
         assert toggle > 0
         let _ = engine.press(toggle)?
         assert base_test_label(engine, "toggle-state") == "Toggled: true 1 1"
-        assert engine.tree.nodes[toggle.to_u64()].frame.size.height == 40.0
+        assert engine.tree.nodes[toggle.to_u64()].frame.size.height.value == 40.0
         let _ = engine.press(toggle)?
         assert base_test_label(engine, "toggle-state") == "Toggled: false 2 2"
-        assert engine.tree.nodes[toggle.to_u64()].frame.size.height == 17.0
+        assert engine.tree.nodes[toggle.to_u64()].frame.size.height.value == 17.0
 
         // Switch reports its next checked value.
         let sw = base_test_node_id(engine.tree, "switch")
         assert sw > 0
         let _ = engine.press(sw)?
         assert base_test_label(engine, "switch-state") == "Switch: true 1"
-        assert engine.tree.nodes[sw.to_u64()].frame.size.height == 44.0
+        assert engine.tree.nodes[sw.to_u64()].frame.size.height.value == 44.0
 
         // Link reports onOpen with its href before onPress; disabled blocks.
         let link = base_test_node_id(engine.tree, "link")
@@ -394,9 +394,9 @@ test "nsh/base imports, exports real controls and renders working press controls
         // Tailwind and reactive style effects update.
         let loose = base_test_node_id(engine.tree, "loose")
         assert loose > 0
-        assert engine.tree.nodes[loose.to_u64()].frame.size.height == 20.0
+        assert engine.tree.nodes[loose.to_u64()].frame.size.height.value == 20.0
         let _ = engine.eval("globalThis.setPulse(true);")?
-        assert engine.tree.nodes[loose.to_u64()].frame.size.height == 50.0
+        assert engine.tree.nodes[loose.to_u64()].frame.size.height.value == 50.0
         let _ = engine.eval("globalThis.setTag(\"next\");")?
         assert base_test_label(engine, "loose-state") == "Loose: false next"
 
@@ -432,7 +432,7 @@ test "nsh/base imports, exports real controls and renders working press controls
 
 test "nsh/base disposal removes nodes and leaves disposed effects inert" {
     provide { Native } {
-        let engine = Engine.open(bsh.geometry.size(390.0, 844.0))?
+        let engine = Engine.open(bsh.geometry.size(bsh.geometry.px(390.0), bsh.geometry.px(844.0)))?
         defer Engine.close(move engine)
         let _ = engine.eval(BASE_TEST_CONTROLS)?
         let _ = engine.eval("globalThis.mountBase();")?
@@ -447,7 +447,7 @@ test "nsh/base disposal removes nodes and leaves disposed effects inert" {
 
 test "nsh/base rejects unsupported and unknown props accurately" {
     provide { Native } {
-        let engine = Engine.open(bsh.geometry.size(390.0, 844.0))?
+        let engine = Engine.open(bsh.geometry.size(bsh.geometry.px(390.0), bsh.geometry.px(844.0)))?
         defer Engine.close(move engine)
         let _ = engine.eval(r#"
 import { mount, View } from "nsh";

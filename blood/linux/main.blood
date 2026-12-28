@@ -111,7 +111,7 @@ priv fn run_worker(
     let WorkerStartup { source, sink } = move startup
     defer std.sync.Sink.release<WorkerReply>(move sink)
 
-    let viewport = bsh.geometry.size(WINDOW_WIDTH, WINDOW_HEIGHT)
+    let viewport = bsh.geometry.size(bsh.geometry.px(WINDOW_WIDTH), bsh.geometry.px(WINDOW_HEIGHT))
     let engine = try {
         bsh.js.Engine.open(viewport)?
     } catch {
@@ -178,7 +178,7 @@ priv fn run_worker(
                 }
                 let _ = outcome
             } else if cmd.kind == CMD_RESIZE {
-                let next_viewport = bsh.geometry.size(cmd.a, cmd.b)
+                let next_viewport = bsh.geometry.size(bsh.geometry.px(cmd.a), bsh.geometry.px(cmd.b))
                 let outcome = try {
                     let batch = engine.resize(next_viewport)?
                     emit_batch(surface, sink, move batch, false)
@@ -296,7 +296,7 @@ priv fn run_host(move source: str, trace: bool) -> u8 needs { Gtk, std.sys.Stdio
         return 2u8
     }
 
-    let viewport = bsh.geometry.size(WINDOW_WIDTH, WINDOW_HEIGHT)
+    let viewport = bsh.geometry.size(bsh.geometry.px(WINDOW_WIDTH), bsh.geometry.px(WINDOW_HEIGHT))
     let view = View.new(surface, viewport)
     let closing = false
     let shutdown_sent = false
@@ -330,7 +330,7 @@ priv fn run_host(move source: str, trace: bool) -> u8 needs { Gtk, std.sys.Stdio
                     if trace {
                         std.sys.Stdio.eprintln("bsh-linux resize ${event.a}x${event.b}")
                     }
-                    view.set_viewport(bsh.geometry.size(event.a, event.b))
+                    view.set_viewport(bsh.geometry.size(bsh.geometry.px(event.a), bsh.geometry.px(event.b)))
                     let _ = Gtk.worker_post(surface, CMD_RESIZE, 0u32, event.a, event.b, 0.0, 0.0)
                 }
             } else if event.kind == EVENT_CLOSE {

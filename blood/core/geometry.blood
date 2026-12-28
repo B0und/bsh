@@ -1,42 +1,47 @@
-/// Core two-dimensional geometry in points, ported from `nsh_core::geometry`.
+/// Core two-dimensional geometry in typed points, ported from
+/// `nsh_core::geometry`. Shapes hold [`Points`] rather than bare `f32` so a
+/// length cannot be mixed with a bare number; scale factors stay `f32`
+/// (they are ratios, not lengths).
 namespace bsh.geometry
 
 /// A point: `x` to the right, `y` down, from the origin of what it is
 /// relative to.
 @derive(Copy, Eq, Show, std.Default)
 pub struct Point {
-    pub x: f32
-    pub y: f32
+    /// The horizontal coordinate.
+    pub x: Points
+    /// The vertical coordinate.
+    pub y: Points
 }
 
 /// A point at `x`, `y`.
-pub fn Point.new(x: f32, y: f32) -> Point {
+pub fn Point.new(x: Points, y: Points) -> Point {
     Point { x, y }
 }
 
 /// A point at `x`, `y`.
-pub fn point(x: f32, y: f32) -> Point {
+pub fn point(x: Points, y: Points) -> Point {
     Point { x, y }
 }
 
 /// The origin, `(0, 0)`.
 pub fn Point.zero() -> Point {
-    Point { x: 0.0, y: 0.0 }
+    Point { x: Points.ZERO, y: Points.ZERO }
 }
 
 /// The larger of each coordinate of both points.
 pub fn Point.max(value: Point, other: Point) -> Point {
     Point {
-        x: if value.x >= other.x { value.x } else { other.x },
-        y: if value.y >= other.y { value.y } else { other.y },
+        x: if value.x.value >= other.x.value { value.x } else { other.x },
+        y: if value.y.value >= other.y.value { value.y } else { other.y },
     }
 }
 
 /// The smaller of each coordinate of both points.
 pub fn Point.min(value: Point, other: Point) -> Point {
     Point {
-        x: if value.x <= other.x { value.x } else { other.x },
-        y: if value.y <= other.y { value.y } else { other.y },
+        x: if value.x.value <= other.x.value { value.x } else { other.x },
+        y: if value.y.value <= other.y.value { value.y } else { other.y },
     }
 }
 
@@ -47,121 +52,165 @@ pub fn Point.clamp(value: Point, min: Point, max: Point) -> Point {
 
 /// The point relative to `origin`.
 pub fn Point.relative_to(value: Point, origin: Point) -> Point {
-    Point { x: value.x - origin.x, y: value.y - origin.y }
+    Point {
+        x: Points.new(value.x.value - origin.x.value),
+        y: Points.new(value.y.value - origin.y.value),
+    }
 }
 
 /// Shifts the point by another point.
 pub fn Point.translate(value: Point, by: Point) -> Point {
-    Point { x: value.x + by.x, y: value.y + by.y }
+    Point {
+        x: Points.new(value.x.value + by.x.value),
+        y: Points.new(value.y.value + by.y.value),
+    }
 }
 
 /// Shifts the point by `(dx, dy)`.
-pub fn Point.translate_xy(value: Point, dx: f32, dy: f32) -> Point {
-    Point { x: value.x + dx, y: value.y + dy }
+pub fn Point.translate_xy(value: Point, dx: Points, dy: Points) -> Point {
+    Point {
+        x: Points.new(value.x.value + dx.value),
+        y: Points.new(value.y.value + dy.value),
+    }
 }
 
 /// The sum of two points.
 pub fn Point.add(value: Point, other: Point) -> Point {
-    Point { x: value.x + other.x, y: value.y + other.y }
+    Point {
+        x: Points.new(value.x.value + other.x.value),
+        y: Points.new(value.y.value + other.y.value),
+    }
 }
 
 /// The difference of two points.
 pub fn Point.sub(value: Point, other: Point) -> Point {
-    Point { x: value.x - other.x, y: value.y - other.y }
+    Point {
+        x: Points.new(value.x.value - other.x.value),
+        y: Points.new(value.y.value - other.y.value),
+    }
 }
 
 /// The point with both coordinates negated.
 pub fn Point.neg(value: Point) -> Point {
-    Point { x: -value.x, y: -value.y }
+    Point {
+        x: Points.new(-value.x.value),
+        y: Points.new(-value.y.value),
+    }
 }
 
-/// The point scaled by `factor`.
+/// The point scaled by the unitless `factor`.
 pub fn Point.scale(value: Point, factor: f32) -> Point {
-    Point { x: value.x * factor, y: value.y * factor }
+    Point {
+        x: Points.new(value.x.value * factor),
+        y: Points.new(value.y.value * factor),
+    }
 }
 
-/// The point divided by `factor`.
+/// The point divided by the unitless `factor`.
 pub fn Point.div(value: Point, factor: f32) -> Point {
-    Point { x: value.x / factor, y: value.y / factor }
+    Point {
+        x: Points.new(value.x.value / factor),
+        y: Points.new(value.y.value / factor),
+    }
 }
 
-/// The distance from the origin, computed in `f64` like NSH's `hypot`.
+/// The distance from the origin in points, computed in `f64` like NSH's
+/// `hypot`.
 pub fn Point.magnitude(value: Point) -> f64 {
-    std.f64.hypot(value.x.to_f64(), value.y.to_f64())
+    std.f64.hypot(value.x.value.to_f64(), value.y.value.to_f64())
 }
 
 /// Whether both coordinates are zero.
 pub fn Point.is_zero(value: Point) -> bool {
-    value.x == 0.0 && value.y == 0.0
+    value.x.value == 0.0 && value.y.value == 0.0
 }
 
 /// A width and a height.
 @derive(Copy, Eq, Show, std.Default)
 pub struct Size {
-    pub width: f32
-    pub height: f32
+    /// The width.
+    pub width: Points
+    /// The height.
+    pub height: Points
 }
 
 /// A size of `width` × `height`.
-pub fn Size.new(width: f32, height: f32) -> Size {
+pub fn Size.new(width: Points, height: Points) -> Size {
     Size { width, height }
 }
 
 /// A size of `width` × `height`.
-pub fn size(width: f32, height: f32) -> Size {
+pub fn size(width: Points, height: Points) -> Size {
     Size { width, height }
 }
 
 /// The larger of each dimension of both sizes.
 pub fn Size.max(value: Size, other: Size) -> Size {
     Size {
-        width: if value.width >= other.width { value.width } else { other.width },
-        height: if value.height >= other.height { value.height } else { other.height },
+        width: if value.width.value >= other.width.value { value.width } else { other.width },
+        height: if value.height.value >= other.height.value { value.height } else { other.height },
     }
 }
 
 /// The smaller of each dimension of both sizes.
 pub fn Size.min(value: Size, other: Size) -> Size {
     Size {
-        width: if value.width <= other.width { value.width } else { other.width },
-        height: if value.height <= other.height { value.height } else { other.height },
+        width: if value.width.value <= other.width.value { value.width } else { other.width },
+        height: if value.height.value <= other.height.value { value.height } else { other.height },
     }
 }
 
 /// The center of a box of this size at the origin.
 pub fn Size.center(value: Size) -> Point {
-    Point { x: value.width / 2.0, y: value.height / 2.0 }
+    Point {
+        x: Points.new(value.width.value / 2.0),
+        y: Points.new(value.height.value / 2.0),
+    }
 }
 
 /// The sum of two sizes.
 pub fn Size.add(value: Size, other: Size) -> Size {
-    Size { width: value.width + other.width, height: value.height + other.height }
+    Size {
+        width: Points.new(value.width.value + other.width.value),
+        height: Points.new(value.height.value + other.height.value),
+    }
 }
 
 /// The difference of two sizes.
 pub fn Size.sub(value: Size, other: Size) -> Size {
-    Size { width: value.width - other.width, height: value.height - other.height }
+    Size {
+        width: Points.new(value.width.value - other.width.value),
+        height: Points.new(value.height.value - other.height.value),
+    }
 }
 
-/// The size scaled by `factor`.
+/// The size scaled by the unitless `factor`.
 pub fn Size.scale(value: Size, factor: f32) -> Size {
-    Size { width: value.width * factor, height: value.height * factor }
+    Size {
+        width: Points.new(value.width.value * factor),
+        height: Points.new(value.height.value * factor),
+    }
 }
 
-/// The size divided by `factor`.
+/// The size divided by the unitless `factor`.
 pub fn Size.div(value: Size, factor: f32) -> Size {
-    Size { width: value.width / factor, height: value.height / factor }
+    Size {
+        width: Points.new(value.width.value / factor),
+        height: Points.new(value.height.value / factor),
+    }
 }
 
 /// Whether either dimension is zero (the size covers no area), as GPUI's.
 pub fn Size.is_zero(value: Size) -> bool {
-    value.width == 0.0 || value.height == 0.0
+    value.width.value == 0.0 || value.height.value == 0.0
 }
 
 /// A rectangle: its top left corner (`origin`) and its `size`.
 @derive(Copy, Eq, Show, std.Default)
 pub struct Bounds {
+    /// The top left corner.
     pub origin: Point
+    /// The size.
     pub size: Size
 }
 
@@ -180,30 +229,30 @@ pub fn Bounds.from_corners(top_left: Point, bottom_right: Point) -> Bounds {
     Bounds {
         origin: top_left,
         size: Size {
-            width: bottom_right.x - top_left.x,
-            height: bottom_right.y - top_left.y,
+            width: Points.new(bottom_right.x.value - top_left.x.value),
+            height: Points.new(bottom_right.y.value - top_left.y.value),
         },
     }
 }
 
 /// The top edge.
-pub fn Bounds.top(value: Bounds) -> f32 {
+pub fn Bounds.top(value: Bounds) -> Points {
     value.origin.y
 }
 
 /// The bottom edge.
-pub fn Bounds.bottom(value: Bounds) -> f32 {
-    value.origin.y + value.size.height
+pub fn Bounds.bottom(value: Bounds) -> Points {
+    Points.new(value.origin.y.value + value.size.height.value)
 }
 
 /// The left edge.
-pub fn Bounds.left(value: Bounds) -> f32 {
+pub fn Bounds.left(value: Bounds) -> Points {
     value.origin.x
 }
 
 /// The right edge.
-pub fn Bounds.right(value: Bounds) -> f32 {
-    value.origin.x + value.size.width
+pub fn Bounds.right(value: Bounds) -> Points {
+    Points.new(value.origin.x.value + value.size.width.value)
 }
 
 /// The top right corner.
@@ -222,28 +271,31 @@ pub fn Bounds.bottom_left(value: Bounds) -> Point {
 }
 
 /// The bounds grown by `amount` on every side.
-pub fn Bounds.dilate(value: Bounds, amount: f32) -> Bounds {
-    let double = amount + amount
+pub fn Bounds.dilate(value: Bounds, amount: Points) -> Bounds {
+    let double = Points.new(amount.value + amount.value)
     Bounds {
-        origin: Point { x: value.origin.x - amount, y: value.origin.y - amount },
+        origin: Point {
+            x: Points.new(value.origin.x.value - amount.value),
+            y: Points.new(value.origin.y.value - amount.value),
+        },
         size: Size {
-            width: value.size.width + double,
-            height: value.size.height + double,
+            width: Points.new(value.size.width.value + double.value),
+            height: Points.new(value.size.height.value + double.value),
         },
     }
 }
 
 /// The bounds shrunk by `amount` on every side (`dilate` of `-amount`).
-pub fn Bounds.inset(value: Bounds, amount: f32) -> Bounds {
-    value.dilate(-amount)
+pub fn Bounds.inset(value: Bounds, amount: Points) -> Bounds {
+    value.dilate(amount.neg())
 }
 
 /// Bounds of `size` centered at `center`.
 pub fn Bounds.centered_at(center: Point, size: Size) -> Bounds {
     Bounds {
         origin: Point {
-            x: center.x - size.width / 2.0,
-            y: center.y - size.height / 2.0,
+            x: Points.new(center.x.value - size.width.value / 2.0),
+            y: Points.new(center.y.value - size.height.value / 2.0),
         },
         size,
     }
@@ -252,41 +304,41 @@ pub fn Bounds.centered_at(center: Point, size: Size) -> Bounds {
 /// The center.
 pub fn Bounds.center(value: Bounds) -> Point {
     Point {
-        x: value.origin.x + value.size.width / 2.0,
-        y: value.origin.y + value.size.height / 2.0,
+        x: Points.new(value.origin.x.value + value.size.width.value / 2.0),
+        y: Points.new(value.origin.y.value + value.size.height.value / 2.0),
     }
 }
 
 /// The width plus the height.
-pub fn Bounds.half_perimeter(value: Bounds) -> f32 {
-    value.size.width + value.size.height
+pub fn Bounds.half_perimeter(value: Bounds) -> Points {
+    Points.new(value.size.width.value + value.size.height.value)
 }
 
 /// Whether `point` is inside: on the left or top edge is, on the right
 /// or bottom one is not.
 pub fn Bounds.contains(value: Bounds, point: Point) -> bool {
-    point.x >= value.left()
-        && point.x < value.right()
-        && point.y >= value.top()
-        && point.y < value.bottom()
+    point.x.value >= value.left().value
+        && point.x.value < value.right().value
+        && point.y.value >= value.top().value
+        && point.y.value < value.bottom().value
 }
 
 /// Whether the bounds lie within `other`.
 pub fn Bounds.is_contained_within(value: Bounds, other: Bounds) -> bool {
-    value.left() >= other.left()
-        && value.right() <= other.right()
-        && value.top() >= other.top()
-        && value.bottom() <= other.bottom()
+    value.left().value >= other.left().value
+        && value.right().value <= other.right().value
+        && value.top().value >= other.top().value
+        && value.bottom().value <= other.bottom().value
 }
 
 /// Whether the two bounds overlap.
 pub fn Bounds.intersects(value: Bounds, other: Bounds) -> bool {
     let my_lower_right = value.bottom_right()
     let their_lower_right = other.bottom_right()
-    value.origin.x < their_lower_right.x
-        && my_lower_right.x > other.origin.x
-        && value.origin.y < their_lower_right.y
-        && my_lower_right.y > other.origin.y
+    value.origin.x.value < their_lower_right.x.value
+        && my_lower_right.x.value > other.origin.x.value
+        && value.origin.y.value < their_lower_right.y.value
+        && my_lower_right.y.value > other.origin.y.value
 }
 
 /// The overlap of two bounds (of no size when they do not overlap).
@@ -314,27 +366,33 @@ pub fn Bounds.localize(value: Bounds, point: Point) -> Option<Point> {
 
 /// Whether the bounds cover no area (a dimension zero or less).
 pub fn Bounds.is_empty(value: Bounds) -> bool {
-    !(value.size.width > 0.0 && value.size.height > 0.0)
+    !(value.size.width.value > 0.0 && value.size.height.value > 0.0)
 }
 
 /// The bounds moved by a point, keeping their size.
 pub fn Bounds.translate(value: Bounds, by: Point) -> Bounds {
     Bounds {
-        origin: Point { x: value.origin.x + by.x, y: value.origin.y + by.y },
+        origin: Point {
+            x: Points.new(value.origin.x.value + by.x.value),
+            y: Points.new(value.origin.y.value + by.y.value),
+        },
         size: value.size,
     }
 }
 
 /// The bounds moved by `(dx, dy)`, keeping their size.
-pub fn Bounds.translate_xy(value: Bounds, dx: f32, dy: f32) -> Bounds {
+pub fn Bounds.translate_xy(value: Bounds, dx: Points, dy: Points) -> Bounds {
     Bounds {
-        origin: Point { x: value.origin.x + dx, y: value.origin.y + dy },
+        origin: Point {
+            x: Points.new(value.origin.x.value + dx.value),
+            y: Points.new(value.origin.y.value + dy.value),
+        },
         size: value.size,
     }
 }
 
 /// The bounds moved by `(dx, dy)`, keeping their size.
-pub fn Bounds.offset(value: Bounds, dx: f32, dy: f32) -> Bounds {
+pub fn Bounds.offset(value: Bounds, dx: Points, dy: Points) -> Bounds {
     value.translate_xy(dx, dy)
 }
 
@@ -346,29 +404,38 @@ pub fn Bounds.add(value: Bounds, by: Point) -> Bounds {
 /// The bounds moved back by a point (Rust's `Bounds - Point`).
 pub fn Bounds.sub(value: Bounds, by: Point) -> Bounds {
     Bounds {
-        origin: Point { x: value.origin.x - by.x, y: value.origin.y - by.y },
+        origin: Point {
+            x: Points.new(value.origin.x.value - by.x.value),
+            y: Points.new(value.origin.y.value - by.y.value),
+        },
         size: value.size,
     }
 }
 
-/// The bounds with origin and size scaled by `factor`.
+/// The bounds with origin and size scaled by the unitless `factor`.
 pub fn Bounds.scale(value: Bounds, factor: f32) -> Bounds {
     Bounds {
-        origin: Point { x: value.origin.x * factor, y: value.origin.y * factor },
+        origin: Point {
+            x: Points.new(value.origin.x.value * factor),
+            y: Points.new(value.origin.y.value * factor),
+        },
         size: Size {
-            width: value.size.width * factor,
-            height: value.size.height * factor,
+            width: Points.new(value.size.width.value * factor),
+            height: Points.new(value.size.height.value * factor),
         },
     }
 }
 
-/// The bounds with origin and size divided by `factor`.
+/// The bounds with origin and size divided by the unitless `factor`.
 pub fn Bounds.div(value: Bounds, factor: f32) -> Bounds {
     Bounds {
-        origin: Point { x: value.origin.x / factor, y: value.origin.y / factor },
+        origin: Point {
+            x: Points.new(value.origin.x.value / factor),
+            y: Points.new(value.origin.y.value / factor),
+        },
         size: Size {
-            width: value.size.width / factor,
-            height: value.size.height / factor,
+            width: Points.new(value.size.width.value / factor),
+            height: Points.new(value.size.height.value / factor),
         },
     }
 }
@@ -379,122 +446,137 @@ pub fn Bounds.is_zero(value: Bounds) -> bool {
 }
 
 test "point and size preserve NSH arithmetic and clamping" {
-    let p = point(1.0, 2.0)
-    let q = Point.new(4.0, 6.0)
-    assert p.x == 1.0 && p.y == 2.0
-    assert p.add(q) == Point.new(5.0, 8.0)
-    assert q.sub(p) == Point.new(3.0, 4.0)
-    assert p.neg() == Point.new(-1.0, -2.0)
-    assert p.scale(2.0) == Point.new(2.0, 4.0)
-    assert q.div(2.0) == Point.new(2.0, 3.0)
-    assert p.translate(q) == Point.new(5.0, 8.0)
-    assert p.translate_xy(3.0, -4.0) == Point.new(4.0, -2.0)
-    assert p.relative_to(Point.new(1.0, 1.0)) == Point.new(0.0, 1.0)
-    assert Point.new(3.0, 4.0).magnitude() == 5.0
+    let p = point(px(1.0), px(2.0))
+    let q = Point.new(px(4.0), px(6.0))
+    assert p.x == px(1.0) && p.y == px(2.0)
+    assert p.add(q) == Point.new(px(5.0), px(8.0))
+    assert q.sub(p) == Point.new(px(3.0), px(4.0))
+    assert p.neg() == Point.new(px(-1.0), px(-2.0))
+    assert p.scale(2.0) == Point.new(px(2.0), px(4.0))
+    assert q.div(2.0) == Point.new(px(2.0), px(3.0))
+    assert p.translate(q) == Point.new(px(5.0), px(8.0))
+    assert p.translate_xy(px(3.0), px(-4.0)) == Point.new(px(4.0), px(-2.0))
+    assert p.relative_to(Point.new(px(1.0), px(1.0))) == Point.new(px(0.0), px(1.0))
+    assert Point.new(px(3.0), px(4.0)).magnitude() == 5.0
     assert Point.zero().is_zero()
     assert !p.is_zero()
 
-    assert p.max(q) == Point.new(4.0, 6.0)
-    assert p.min(q) == Point.new(1.0, 2.0)
-    assert Point.new(-2.0, 9.0).clamp(Point.zero(), Point.new(5.0, 5.0)) == Point.new(0.0, 5.0)
+    assert p.max(q) == Point.new(px(4.0), px(6.0))
+    assert p.min(q) == Point.new(px(1.0), px(2.0))
+    assert Point.new(px(-2.0), px(9.0)).clamp(Point.zero(), Point.new(px(5.0), px(5.0))) == Point.new(px(0.0), px(5.0))
 
-    let s = Size.new(30.0, 40.0)
-    assert size(30.0, 40.0) == s
-    assert s.center() == Point.new(15.0, 20.0)
-    assert s.max(Size.new(20.0, 50.0)) == Size.new(30.0, 50.0)
-    assert s.min(Size.new(20.0, 50.0)) == Size.new(20.0, 40.0)
-    assert s.add(Size.new(5.0, 10.0)) == Size.new(35.0, 50.0)
-    assert s.sub(Size.new(5.0, 10.0)) == Size.new(25.0, 30.0)
-    assert s.scale(2.0) == Size.new(60.0, 80.0)
-    assert s.div(2.0) == Size.new(15.0, 20.0)
-    assert Size.new(0.0, 10.0).is_zero()
-    assert Size.new(10.0, 0.0).is_zero()
+    let s = Size.new(px(30.0), px(40.0))
+    assert size(px(30.0), px(40.0)) == s
+    assert s.center() == Point.new(px(15.0), px(20.0))
+    assert s.max(Size.new(px(20.0), px(50.0))) == Size.new(px(30.0), px(50.0))
+    assert s.min(Size.new(px(20.0), px(50.0))) == Size.new(px(20.0), px(40.0))
+    assert s.add(Size.new(px(5.0), px(10.0))) == Size.new(px(35.0), px(50.0))
+    assert s.sub(Size.new(px(5.0), px(10.0))) == Size.new(px(25.0), px(30.0))
+    assert s.scale(2.0) == Size.new(px(60.0), px(80.0))
+    assert s.div(2.0) == Size.new(px(15.0), px(20.0))
+    assert Size.new(px(0.0), px(10.0)).is_zero()
+    assert Size.new(px(10.0), px(0.0)).is_zero()
     assert !s.is_zero()
 }
 
 test "bounds edges and construction match NSH" {
-    let b = bounds(point(10.0, 20.0), size(30.0, 40.0))
-    assert b.top() == 20.0 && b.bottom() == 60.0
-    assert b.left() == 10.0 && b.right() == 40.0
-    assert b.top_right() == point(40.0, 20.0)
-    assert b.bottom_right() == point(40.0, 60.0)
-    assert b.bottom_left() == point(10.0, 60.0)
-    assert b.center() == point(25.0, 40.0)
-    assert b.half_perimeter() == 70.0
-    assert Bounds.new(point(10.0, 20.0), size(30.0, 40.0)) == b
-    assert Bounds.from_corners(point(10.0, 20.0), point(40.0, 60.0)) == b
-    assert Bounds.centered_at(point(25.0, 40.0), size(30.0, 40.0)) == b
-    assert bounds(point(10.0, 20.0), size(10.0, 20.0)).is_contained_within(b)
+    let b = bounds(point(px(10.0), px(20.0)), size(px(30.0), px(40.0)))
+    assert b.top() == px(20.0) && b.bottom() == px(60.0)
+    assert b.left() == px(10.0) && b.right() == px(40.0)
+    assert b.top_right() == point(px(40.0), px(20.0))
+    assert b.bottom_right() == point(px(40.0), px(60.0))
+    assert b.bottom_left() == point(px(10.0), px(60.0))
+    assert b.center() == point(px(25.0), px(40.0))
+    assert b.half_perimeter() == px(70.0)
+    assert Bounds.new(point(px(10.0), px(20.0)), size(px(30.0), px(40.0))) == b
+    assert Bounds.from_corners(point(px(10.0), px(20.0)), point(px(40.0), px(60.0))) == b
+    assert Bounds.centered_at(point(px(25.0), px(40.0)), size(px(30.0), px(40.0))) == b
+    assert bounds(point(px(10.0), px(20.0)), size(px(10.0), px(20.0))).is_contained_within(b)
 }
 
 test "bounds containment is half-open and contained-within is inclusive" {
-    let b = bounds(point(10.0, 20.0), size(30.0, 40.0))
-    assert b.contains(point(10.0, 20.0))
-    assert b.contains(point(39.5, 59.5))
-    assert !b.contains(point(40.0, 20.0))
-    assert !b.contains(point(10.0, 60.0))
-    assert !b.contains(point(9.75, 20.0))
-    assert b.is_contained_within(bounds(point(10.0, 20.0), size(30.0, 40.0)))
-    assert b.is_contained_within(bounds(point(0.0, 0.0), size(100.0, 100.0)))
-    assert !b.is_contained_within(bounds(point(11.0, 20.0), size(30.0, 40.0)))
-    assert !b.is_contained_within(bounds(point(10.0, 20.0), size(29.0, 40.0)))
+    let b = bounds(point(px(10.0), px(20.0)), size(px(30.0), px(40.0)))
+    assert b.contains(point(px(10.0), px(20.0)))
+    assert b.contains(point(px(39.5), px(59.5)))
+    assert !b.contains(point(px(40.0), px(20.0)))
+    assert !b.contains(point(px(10.0), px(60.0)))
+    assert !b.contains(point(px(9.75), px(20.0)))
+    assert b.is_contained_within(bounds(point(px(10.0), px(20.0)), size(px(30.0), px(40.0))))
+    assert b.is_contained_within(bounds(point(px(0.0), px(0.0)), size(px(100.0), px(100.0))))
+    assert !b.is_contained_within(bounds(point(px(11.0), px(20.0)), size(px(30.0), px(40.0))))
+    assert !b.is_contained_within(bounds(point(px(10.0), px(20.0)), size(px(29.0), px(40.0))))
 }
 
 test "bounds intersection, touching, disjointness, and union match NSH" {
-    let b = bounds(point(10.0, 20.0), size(30.0, 40.0))
-    let other = bounds(point(30.0, 50.0), size(30.0, 30.0))
+    let b = bounds(point(px(10.0), px(20.0)), size(px(30.0), px(40.0)))
+    let other = bounds(point(px(30.0), px(50.0)), size(px(30.0), px(30.0)))
     assert b.intersects(other)
-    assert b.intersect(other) == bounds(point(30.0, 50.0), size(10.0, 10.0))
-    assert b.union(other) == bounds(point(10.0, 20.0), size(50.0, 60.0))
-    assert b.union(other).bottom_right() == point(60.0, 80.0)
+    assert b.intersect(other) == bounds(point(px(30.0), px(50.0)), size(px(10.0), px(10.0)))
+    assert b.union(other) == bounds(point(px(10.0), px(20.0)), size(px(50.0), px(60.0)))
+    assert b.union(other).bottom_right() == point(px(60.0), px(80.0))
 
-    let touching = bounds(point(40.0, 20.0), size(10.0, 10.0))
+    let touching = bounds(point(px(40.0), px(20.0)), size(px(10.0), px(10.0)))
     assert !b.intersects(touching)
-    let touching_vertical = bounds(point(10.0, 60.0), size(10.0, 10.0))
+    let touching_vertical = bounds(point(px(10.0), px(60.0)), size(px(10.0), px(10.0)))
     assert !b.intersects(touching_vertical)
 
-    let disjoint = bounds(point(100.0, 100.0), size(10.0, 10.0))
+    let disjoint = bounds(point(px(100.0), px(100.0)), size(px(10.0), px(10.0)))
     assert !b.intersects(disjoint)
-    assert b.intersect(disjoint) == bounds(point(100.0, 100.0), size(0.0, 0.0))
+    assert b.intersect(disjoint) == bounds(point(px(100.0), px(100.0)), size(px(0.0), px(0.0)))
 
-    let partial = bounds(point(35.0, 70.0), size(20.0, 20.0))
+    let partial = bounds(point(px(35.0), px(70.0)), size(px(20.0), px(20.0)))
     assert !b.intersects(partial)
-    assert b.intersect(partial) == bounds(point(35.0, 70.0), size(5.0, 0.0))
+    assert b.intersect(partial) == bounds(point(px(35.0), px(70.0)), size(px(5.0), px(0.0)))
 }
 
 test "bounds grow, shrink, localize, and translate matching NSH semantics" {
-    let b = bounds(point(10.0, 20.0), size(30.0, 40.0))
-    assert b.dilate(5.0) == bounds(point(5.0, 15.0), size(40.0, 50.0))
-    assert b.inset(5.0) == bounds(point(15.0, 25.0), size(20.0, 30.0))
-    let localized: Option<Point> = b.localize(point(15.0, 25.0))
-    assert localized == .Some(point(5.0, 5.0))
-    let outside: Option<Point> = b.localize(point(40.0, 25.0))
+    let b = bounds(point(px(10.0), px(20.0)), size(px(30.0), px(40.0)))
+    assert b.dilate(px(5.0)) == bounds(point(px(5.0), px(15.0)), size(px(40.0), px(50.0)))
+    assert b.inset(px(5.0)) == bounds(point(px(15.0), px(25.0)), size(px(20.0), px(30.0)))
+    let localized: Option<Point> = b.localize(point(px(15.0), px(25.0)))
+    assert localized == .Some(point(px(5.0), px(5.0)))
+    let outside: Option<Point> = b.localize(point(px(40.0), px(25.0)))
     assert outside == .None
 
-    let delta = point(5.0, -10.0)
+    let delta = point(px(5.0), px(-10.0))
     let moved = b.translate(delta)
-    assert moved == bounds(point(15.0, 10.0), size(30.0, 40.0))
+    assert moved == bounds(point(px(15.0), px(10.0)), size(px(30.0), px(40.0)))
     assert moved.size == b.size
     assert moved.origin == b.origin.add(delta)
-    assert b.translate_xy(5.0, -10.0) == moved
-    assert b.offset(5.0, -10.0) == moved
+    assert b.translate_xy(px(5.0), px(-10.0)) == moved
+    assert b.offset(px(5.0), px(-10.0)) == moved
     assert b.add(delta) == moved
-    assert b.sub(delta) == bounds(point(5.0, 30.0), size(30.0, 40.0))
-    assert b.scale(2.0) == bounds(point(20.0, 40.0), size(60.0, 80.0))
-    assert b.div(2.0) == bounds(point(5.0, 10.0), size(15.0, 20.0))
+    assert b.sub(delta) == bounds(point(px(5.0), px(30.0)), size(px(30.0), px(40.0)))
+    assert b.scale(2.0) == bounds(point(px(20.0), px(40.0)), size(px(60.0), px(80.0)))
+    assert b.div(2.0) == bounds(point(px(5.0), px(10.0)), size(px(15.0), px(20.0)))
 }
 
 test "bounds emptiness and NaN match NSH's float comparisons" {
-    assert Bounds { origin: Point.zero(), size: size(0.0, 0.0) }.is_empty()
-    assert Bounds { origin: Point.zero(), size: size(10.0, 0.0) }.is_empty()
-    assert Bounds { origin: Point.zero(), size: size(0.0, 10.0) }.is_empty()
-    assert Bounds { origin: Point.zero(), size: size(-1.0, 10.0) }.is_empty()
-    assert !Bounds { origin: Point.zero(), size: size(1.0, 1.0) }.is_empty()
-    assert Bounds.is_zero(Bounds { origin: Point.zero(), size: size(0.0, 10.0) })
+    assert Bounds { origin: Point.zero(), size: size(px(0.0), px(0.0)) }.is_empty()
+    assert Bounds { origin: Point.zero(), size: size(px(10.0), px(0.0)) }.is_empty()
+    assert Bounds { origin: Point.zero(), size: size(px(0.0), px(10.0)) }.is_empty()
+    assert Bounds { origin: Point.zero(), size: size(px(-1.0), px(10.0)) }.is_empty()
+    assert !Bounds { origin: Point.zero(), size: size(px(1.0), px(1.0)) }.is_empty()
+    assert Bounds.is_zero(Bounds { origin: Point.zero(), size: size(px(0.0), px(10.0)) })
 
     let nan: f32 = 0.0 / 0.0
-    let n = bounds(Point.new(nan, nan), size(nan, nan))
+    let n = bounds(Point.new(px(nan), px(nan)), size(px(nan), px(nan)))
     assert n.is_empty()
     assert !n.contains(Point.zero())
-    assert !n.intersects(bounds(Point.zero(), size(10.0, 10.0)))
+    assert !n.intersects(bounds(Point.zero(), size(px(10.0), px(10.0))))
+}
+
+test "geometry holds typed points and defaults to zero points" {
+    let p: Point = std.Default.default()
+    assert p == Point.zero()
+    assert p.x == Points.ZERO && p.y == Points.ZERO
+    let s: Size = std.Default.default()
+    assert s.width == Points.ZERO && s.height == Points.ZERO
+    let b: Bounds = std.Default.default()
+    assert b == Bounds { origin: Point.zero(), size: Size { width: Points.ZERO, height: Points.ZERO } }
+
+    let length = px(10.5)
+    assert length.to_device_pixels(2.0) == DevicePixels.new(21)
+    assert Points.new(21.0).to_device_pixels(2.0) == DevicePixels.new(42)
+    assert DevicePixels.new(21).to_points(2.0) == length
 }

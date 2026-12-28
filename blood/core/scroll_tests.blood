@@ -15,11 +15,11 @@ priv fn st_y(v: f32) -> Offset {
 }
 
 priv fn st_sz(w: f32, h: f32) -> bsh.geometry.Size {
-    bsh.geometry.Size.new(w, h)
+    bsh.geometry.Size.new(st_p(w), st_p(h))
 }
 
 priv fn st_geo(x: f32, y: f32) -> bsh.geometry.Point {
-    bsh.geometry.point(x, y)
+    bsh.geometry.point(st_p(x), st_p(y))
 }
 
 priv fn st_close(a: f32, b: f32) -> bool {
@@ -294,7 +294,7 @@ test "thumb geometry, insets and visible clipping match NSH" {
             return
         }
     }
-    assert rect.origin.x == 300.0 - INDICATOR_THICK.value - 2.0
+    assert rect.origin.x.value == 300.0 - INDICATOR_THICK.value - 2.0
     assert s.grabs_thumb(size, st_geo(295.0, 10.0))
     assert !s.grabs_thumb(size, st_geo(200.0, 10.0))
     assert !s.grabs_thumb(size, st_geo(295.0, 300.0))
@@ -312,8 +312,8 @@ test "thumb geometry, insets and visible clipping match NSH" {
             return
         }
     }
-    assert rect2.origin.x == 300.0 - 8.0 - INDICATOR_THICK.value - 2.0
-    assert rect2.origin.y == s0
+    assert rect2.origin.x.value == 300.0 - 8.0 - INDICATOR_THICK.value - 2.0
+    assert rect2.origin.y.value == s0
     assert st_close(travel2.value, 400.0 - 150.0 - 2.0 * INDICATOR_MARGIN - l0)
     assert s.grabs_thumb(size, st_geo(287.0, 60.0))
     assert !s.grabs_thumb(size, st_geo(295.0, 60.0))
@@ -333,8 +333,8 @@ test "thumb geometry, insets and visible clipping match NSH" {
             return
         }
     }
-    assert row_rect.origin.y == 400.0 - 20.0 - INDICATOR_THICK.value - 2.0
-    assert row_rect.origin.x == 10.0 + INDICATOR_MARGIN
+    assert row_rect.origin.y.value == 400.0 - 20.0 - INDICATOR_THICK.value - 2.0
+    assert row_rect.origin.x.value == 10.0 + INDICATOR_MARGIN
     row.mirrored = true
     let (mirrored_rect, _) = match row.thumb(size) {
         .Some(v) => v
@@ -343,7 +343,7 @@ test "thumb geometry, insets and visible clipping match NSH" {
             return
         }
     }
-    assert st_close(mirrored_rect.origin.x + mirrored_rect.size.width, 300.0 - 30.0 - INDICATOR_MARGIN)
+    assert st_close(mirrored_rect.origin.x.value + mirrored_rect.size.width.value, 300.0 - 30.0 - INDICATOR_MARGIN)
 }
 
 test "thumb stays in the visible part and visible bar shifts" {
@@ -359,7 +359,7 @@ test "thumb stays in the visible part and visible bar shifts" {
             return
         }
     }
-    assert rect.origin.y == 1000.0 - INDICATOR_THICK.value - 2.0
+    assert rect.origin.y.value == 1000.0 - INDICATOR_THICK.value - 2.0
     assert s.grabs_thumb_within(size, visible, st_geo(20.0, 997.0))
     assert !s.grabs_thumb_within(size, visible, st_geo(20.0, 1997.0))
     let (own_rect, _) = match s.thumb(size) {
@@ -369,7 +369,7 @@ test "thumb stays in the visible part and visible bar shifts" {
             return
         }
     }
-    assert own_rect.origin.y == 2000.0 - INDICATOR_THICK.value - 2.0
+    assert own_rect.origin.y.value == 2000.0 - INDICATOR_THICK.value - 2.0
     let hidden = bsh.geometry.bounds(st_geo(0.0, 2100.0), st_sz(300.0, 400.0))
     assert s.thumb_within(size, hidden).is_none()
     assert visible_edges(size, hidden).is_none()

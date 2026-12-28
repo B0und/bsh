@@ -3,7 +3,10 @@
 namespace bsh.tui
 
 priv fn tuitest_frame(x: f32, y: f32, w: f32, h: f32) -> bsh.geometry.Bounds {
-    bsh.geometry.bounds(bsh.geometry.point(x, y), bsh.geometry.size(w, h))
+    bsh.geometry.bounds(
+        bsh.geometry.point(bsh.geometry.px(x), bsh.geometry.px(y)),
+        bsh.geometry.size(bsh.geometry.px(w), bsh.geometry.px(h)),
+    )
 }
 
 priv fn tuitest_add_node(

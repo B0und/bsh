@@ -9,7 +9,7 @@ pub struct UiNode {
     pub kind: bsh.render.Kind = .View
     pub parent: u32 = 0u32
     pub children: Vec<u32> = []
-    pub frame: bsh.geometry.Bounds = bsh.geometry.bounds(bsh.geometry.point(0.0, 0.0), bsh.geometry.size(0.0, 0.0))
+    pub frame: bsh.geometry.Bounds = bsh.geometry.bounds(bsh.geometry.point(bsh.geometry.Points.ZERO, bsh.geometry.Points.ZERO), bsh.geometry.size(bsh.geometry.Points.ZERO, bsh.geometry.Points.ZERO))
     pub style: bsh.render.Style = bsh.render.Style {}
     pub pointer_events: bsh.render.PointerEvents = .Auto
     pub on_press: bool = false
@@ -59,7 +59,7 @@ pub fn UiState.new(viewport: bsh.geometry.Size) -> UiState {
         live: true
         id: 1u32
         kind: .Root
-        frame: bsh.geometry.bounds(bsh.geometry.point(0.0, 0.0), viewport)
+        frame: bsh.geometry.bounds(bsh.geometry.point(bsh.geometry.Points.ZERO, bsh.geometry.Points.ZERO), viewport)
     })
     UiState { slots: move slots, root: 1u32, viewport }
 }
@@ -73,7 +73,7 @@ pub fn UiState.set_viewport(mut state: UiState, viewport: bsh.geometry.Size) {
     state.viewport = viewport
     if state.root.to_u64() < state.slots.len() {
         state.slots[state.root.to_u64()].frame = bsh.geometry.bounds(
-            bsh.geometry.point(0.0, 0.0),
+            bsh.geometry.point(bsh.geometry.Points.ZERO, bsh.geometry.Points.ZERO),
             viewport,
         )
     }
@@ -422,7 +422,7 @@ fn hit_node(
     let pe = node.pointer_events
     if pe is .None { return 0u32 }
     let inside = x >= 0.0 && y >= 0.0
-        && x < node.frame.size.width && y < node.frame.size.height
+        && x < node.frame.size.width.value && y < node.frame.size.height.value
     if node_clips(node) && !inside { return 0u32 }
     if !(pe is .BoxOnly) {
         let offset = if node.kind == .Scroll {
@@ -440,8 +440,8 @@ fn hit_node(
             let ci = child_id.to_u64()
             if ci >= state.slots.len() || !state.slots[ci].live { continue }
             let child = state.slots[ci]
-            let child_x = x - child.frame.origin.x + offset.x
-            let child_y = y - child.frame.origin.y + offset.y
+            let child_x = x - child.frame.origin.x.value + offset.x
+            let child_y = y - child.frame.origin.y.value + offset.y
             let hit = hit_node(state, child_id, child_x, child_y, offsets)
             if hit != 0u32 { return hit }
         }
@@ -473,8 +473,8 @@ pub fn content_extent(state: UiState, scroll_id: u32) -> (f32, f32) {
         return (0.0, 0.0)
     }
     let node = state.slots[idx]
-    let mut_w = node.frame.size.width
-    let mut_h = node.frame.size.height
+    let mut_w = node.frame.size.width.value
+    let mut_h = node.frame.size.height.value
     let stack: Vec<(u32, f32, f32)> = []
     for child in node.children { stack.push((child, 0.0, 0.0)) }
     while stack.try_pop() is .Some(entry) {
@@ -483,10 +483,10 @@ pub fn content_extent(state: UiState, scroll_id: u32) -> (f32, f32) {
         if ci >= state.slots.len() || !state.slots[ci].live { continue }
         let child = state.slots[ci]
         if child.style.display is .None { continue }
-        let x = ox + child.frame.origin.x
-        let y = oy + child.frame.origin.y
-        let right = x + child.frame.size.width
-        let bottom = y + child.frame.size.height
+        let x = ox + child.frame.origin.x.value
+        let y = oy + child.frame.origin.y.value
+        let right = x + child.frame.size.width.value
+        let bottom = y + child.frame.size.height.value
         if right > mut_w { mut_w = right }
         if bottom > mut_h { mut_h = bottom }
         for grand in child.children { stack.push((grand, x, y)) }
@@ -649,7 +649,7 @@ pub fn label_runs(state: UiState, id: u32) -> Vec<SpanStyle> {
 }
 
 test "incremental state consumes empty batches, content changes and structural edits" {
-    let viewport = bsh.geometry.size(320.0, 200.0)
+    let viewport = bsh.geometry.size(bsh.geometry.px(320.0), bsh.geometry.px(200.0))
     let state = UiState.new(viewport)
     let empty: Vec<bsh.render.Mount> = []
     let updates = state.apply_items(empty)
@@ -661,8 +661,8 @@ test "incremental state consumes empty batches, content changes and structural e
         .Create { id: 4u32, kind: .Text },
         .Insert { parent: 1u32, child: 2u32, before: .None },
         .Insert { parent: 2u32, child: 4u32, before: .None },
-        .Frame { id: 2u32, frame: bsh.geometry.bounds(bsh.geometry.point(0.0, 0.0), bsh.geometry.size(320.0, 200.0)) },
-        .Frame { id: 4u32, frame: bsh.geometry.bounds(bsh.geometry.point(0.0, 0.0), bsh.geometry.size(120.0, 24.0)) },
+        .Frame { id: 2u32, frame: bsh.geometry.bounds(bsh.geometry.point(bsh.geometry.px(0.0), bsh.geometry.px(0.0)), bsh.geometry.size(bsh.geometry.px(320.0), bsh.geometry.px(200.0))) },
+        .Frame { id: 4u32, frame: bsh.geometry.bounds(bsh.geometry.point(bsh.geometry.px(0.0), bsh.geometry.px(0.0)), bsh.geometry.size(bsh.geometry.px(120.0), bsh.geometry.px(24.0))) },
         .Text { id: 4u32, content: "hello", spans: [] },
         .Style { id: 4u32, style: bsh.render.Style { font: bsh.render.Font { size: .Some(18.0), color: .Some(bsh.color.white()) } } },
     ]
@@ -721,7 +721,7 @@ test "press hit testing picks the innermost pressable view and skips clipping an
         kind: .Root
         parent: 0u32
         children: move root_children
-        frame: bsh.geometry.bounds(bsh.geometry.point(0.0, 0.0), bsh.geometry.size(200.0, 100.0))
+        frame: bsh.geometry.bounds(bsh.geometry.point(bsh.geometry.px(0.0), bsh.geometry.px(0.0)), bsh.geometry.size(bsh.geometry.px(200.0), bsh.geometry.px(100.0)))
     }
     let button = UiNode {
         live: true
@@ -729,7 +729,7 @@ test "press hit testing picks the innermost pressable view and skips clipping an
         kind: .View
         parent: 1u32
         children: move button_children
-        frame: bsh.geometry.bounds(bsh.geometry.point(10.0, 20.0), bsh.geometry.size(80.0, 40.0))
+        frame: bsh.geometry.bounds(bsh.geometry.point(bsh.geometry.px(10.0), bsh.geometry.px(20.0)), bsh.geometry.size(bsh.geometry.px(80.0), bsh.geometry.px(40.0)))
         on_press: true
     }
     let label = UiNode {
@@ -738,7 +738,7 @@ test "press hit testing picks the innermost pressable view and skips clipping an
         kind: .Text
         parent: 2u32
         children: []
-        frame: bsh.geometry.bounds(bsh.geometry.point(4.0, 6.0), bsh.geometry.size(40.0, 20.0))
+        frame: bsh.geometry.bounds(bsh.geometry.point(bsh.geometry.px(4.0), bsh.geometry.px(6.0)), bsh.geometry.size(bsh.geometry.px(40.0), bsh.geometry.px(20.0)))
         content: "+1"
     }
     let scrolled_child: Vec<u32> = []
@@ -749,7 +749,7 @@ test "press hit testing picks the innermost pressable view and skips clipping an
         kind: .Scroll
         parent: 1u32
         children: move scroll_children
-        frame: bsh.geometry.bounds(bsh.geometry.point(0.0, 0.0), bsh.geometry.size(100.0, 50.0))
+        frame: bsh.geometry.bounds(bsh.geometry.point(bsh.geometry.px(0.0), bsh.geometry.px(0.0)), bsh.geometry.size(bsh.geometry.px(100.0), bsh.geometry.px(50.0)))
     }
     let inner = UiNode {
         live: true
@@ -757,7 +757,7 @@ test "press hit testing picks the innermost pressable view and skips clipping an
         kind: .View
         parent: 4u32
         children: move scrolled_child
-        frame: bsh.geometry.bounds(bsh.geometry.point(0.0, 10.0), bsh.geometry.size(100.0, 20.0))
+        frame: bsh.geometry.bounds(bsh.geometry.point(bsh.geometry.px(0.0), bsh.geometry.px(10.0)), bsh.geometry.size(bsh.geometry.px(100.0), bsh.geometry.px(20.0)))
         on_press: true
     }
     let slots: Vec<UiNode> = []
@@ -770,7 +770,7 @@ test "press hit testing picks the innermost pressable view and skips clipping an
     let state = UiState {
         slots: move slots
         root: 1u32
-        viewport: bsh.geometry.size(200.0, 100.0)
+        viewport: bsh.geometry.size(bsh.geometry.px(200.0), bsh.geometry.px(100.0))
     }
     assert hit_test_press(state, 20.0, 30.0) == 2u32
     assert hit_test_press(state, 190.0, 90.0) == 0u32
@@ -799,14 +799,14 @@ test "resolved label runs inherit the node font and override per span" {
         kind: .Text
         parent: 1u32
         children: []
-        frame: bsh.geometry.bounds(bsh.geometry.point(0.0, 0.0), bsh.geometry.size(100.0, 20.0))
+        frame: bsh.geometry.bounds(bsh.geometry.point(bsh.geometry.px(0.0), bsh.geometry.px(0.0)), bsh.geometry.size(bsh.geometry.px(100.0), bsh.geometry.px(20.0)))
         style: bsh.render.Style { font: base }
         content: "hello world"
         spans: move spans_in
     }
     let root = UiNode { live: true, id: 1u32, kind: .Root }
     let slots: Vec<UiNode> = [UiNode {}, root, node]
-    let state = UiState { slots: move slots, root: 1u32, viewport: bsh.geometry.size(100.0, 20.0) }
+    let state = UiState { slots: move slots, root: 1u32, viewport: bsh.geometry.size(bsh.geometry.px(100.0), bsh.geometry.px(20.0)) }
     let runs = label_runs(state, 2u32)
     assert runs.len() == 2u64
     assert runs[1].start == 6u32 && runs[1].end == 11u32

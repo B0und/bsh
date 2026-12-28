@@ -287,7 +287,10 @@ priv fn test_app(explicit: Option<str>, args: TestArgs, kind: EntryKind, move ac
         .Direct => read_source(args.entry)?,
         .Unsupported => fail CliFailure { message: "unsupported entry type: ${args.entry}" },
     }
-    let viewport = bsh.geometry.size(args.width.to_f32(), args.height.to_f32())
+    let viewport = bsh.geometry.size(
+        bsh.geometry.px(args.width.to_f32()),
+        bsh.geometry.px(args.height.to_f32()),
+    )
     let engine = try {
         bsh.js.Engine.open(viewport)?
     } catch {

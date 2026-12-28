@@ -5,21 +5,21 @@
 /// frames are relative to their parent and `Node.live` marks deleted slots.
 /// Per-node input properties the scene node does not carry (hit slop, scroll
 /// offset, press listeners, disabled/focusable overrides, overlay Tab order)
-/// live in [`InputMeta`]. Geometry is in points as bare `f32`, matching the
-/// other core Blood modules.
+/// live in [`InputMeta`]. Geometry is in typed [`bsh.geometry.Points`];
+/// times, ratios and intervals stay bare numbers.
 namespace bsh.input
 
 /// The root node slot in a [`bsh.render.Tree`].
 pub const ROOT: u32 = 1
 /// Distance a pointer moves before a pan or scroll drag starts.
-pub const PAN_SLOP: f32 = 6.0
+pub const PAN_SLOP: bsh.geometry.Points = bsh.geometry.Points { value: 6.0 }
 /// Distance a pointer moves before its press is cancelled.
-pub const PRESS_SLOP: f32 = 10.0
+pub const PRESS_SLOP: bsh.geometry.Points = bsh.geometry.Points { value: 10.0 }
 /// How far outside the pressed view (and its hit slop) a release still
 /// counts as a press.
-pub const PRESS_RETENTION: f32 = 8.0
+pub const PRESS_RETENTION: bsh.geometry.Points = bsh.geometry.Points { value: 8.0 }
 /// How far apart a finger may go down for two taps to be consecutive.
-pub const TAP_SLOP: f32 = 24.0
+pub const TAP_SLOP: bsh.geometry.Points = bsh.geometry.Points { value: 24.0 }
 /// Default `delayLongPress`, milliseconds.
 pub const LONG_PRESS: f32 = 500.0
 /// Minimum duration a completed short press holds its `PRESSED` visual state.
@@ -38,24 +38,24 @@ pub const ZOOM_IDLE: u64 = 300
 /// Per-side hit slop in points (positive expands the hit box).
 @derive(Copy, Eq, Show)
 pub struct Insets {
-    pub left: f32 = 0.0
-    pub right: f32 = 0.0
-    pub top: f32 = 0.0
-    pub bottom: f32 = 0.0
+    pub left: bsh.geometry.Points = bsh.geometry.Points.ZERO
+    pub right: bsh.geometry.Points = bsh.geometry.Points.ZERO
+    pub top: bsh.geometry.Points = bsh.geometry.Points.ZERO
+    pub bottom: bsh.geometry.Points = bsh.geometry.Points.ZERO
 }
 
 /// Insets from four sides.
-pub fn Insets.new(left: f32, right: f32, top: f32, bottom: f32) -> Insets {
+pub fn Insets.new(left: bsh.geometry.Points, right: bsh.geometry.Points, top: bsh.geometry.Points, bottom: bsh.geometry.Points) -> Insets {
     Insets { left: left, right: right, top: top, bottom: bottom }
 }
 
 /// Equal insets on every side.
-pub fn Insets.all(value: f32) -> Insets {
+pub fn Insets.all(value: bsh.geometry.Points) -> Insets {
     Insets { left: value, right: value, top: value, bottom: value }
 }
 
 /// Horizontal and vertical insets.
-pub fn Insets.xy(horizontal: f32, vertical: f32) -> Insets {
+pub fn Insets.xy(horizontal: bsh.geometry.Points, vertical: bsh.geometry.Points) -> Insets {
     Insets {
         left: horizontal,
         right: horizontal,
@@ -65,7 +65,7 @@ pub fn Insets.xy(horizontal: f32, vertical: f32) -> Insets {
 }
 
 /// Insets from four sides.
-pub fn insets(left: f32, right: f32, top: f32, bottom: f32) -> Insets {
+pub fn insets(left: bsh.geometry.Points, right: bsh.geometry.Points, top: bsh.geometry.Points, bottom: bsh.geometry.Points) -> Insets {
     Insets.new(left, right, top, bottom)
 }
 
@@ -143,20 +143,20 @@ pub fn hit_area(
     clip: bool,
     laid_out: bool,
 ) -> HitArea {
-    let x = p.x
-    let y = p.y
-    let w = size.width
-    let h = size.height
+    let x = p.x.value
+    let y = p.y.value
+    let w = size.width.value
+    let h = size.height.value
     let inside = x >= 0.0 && y >= 0.0 && x < w && y < h
-    let in_slop = x >= -slop.left && y >= -slop.top && x < w + slop.right && y < h + slop.bottom
+    let in_slop = x >= -slop.left.value && y >= -slop.top.value && x < w + slop.right.value && y < h + slop.bottom.value
     let children = if clip {
         inside
     } else if laid_out {
         in_slop || match overflow {
             .Some(e) => {
-                let ex = e.origin.x
-                let ey = e.origin.y
-                x >= ex && y >= ey && x < ex + e.size.width && y < ey + e.size.height
+                let ex = e.origin.x.value
+                let ey = e.origin.y.value
+                x >= ex && y >= ey && x < ex + e.size.width.value && y < ey + e.size.height.value
             }
             .None => false,
         }
@@ -473,7 +473,10 @@ priv fn hit_node(
             k -= 1
             let child = ranked[k].1
             let cf = tree.nodes[child.to_u64()].frame
-            let cp = bsh.geometry.point(p.x - cf.origin.x + m.scroll.x, p.y - cf.origin.y + m.scroll.y)
+            let cp = bsh.geometry.point(
+                bsh.geometry.Points.new(p.x.value - cf.origin.x.value + m.scroll.x.value),
+                bsh.geometry.Points.new(p.y.value - cf.origin.y.value + m.scroll.y.value),
+            )
             match hit_node(tree, meta, child, cp) {
                 .Some(hit) => return .Some(hit),
                 .None => {}
@@ -512,7 +515,10 @@ pub fn point_in_node(
         let parent = chain[i + 1]
         let cf = tree.nodes[child.to_u64()].frame
         let sc = meta.node(parent).scroll
-        p = bsh.geometry.point(p.x - cf.origin.x + sc.x, p.y - cf.origin.y + sc.y)
+        p = bsh.geometry.point(
+            bsh.geometry.Points.new(p.x.value - cf.origin.x.value + sc.x.value),
+            bsh.geometry.Points.new(p.y.value - cf.origin.y.value + sc.y.value),
+        )
     }
     .Some(p)
 }
@@ -529,22 +535,22 @@ pub fn bounds_in_root(
         return .None
     }
     let frame = tree.nodes[id.to_u64()].frame
-    let ox = frame.origin.x
-    let oy = frame.origin.y
+    let ox = frame.origin.x.value
+    let oy = frame.origin.y.value
     let i: u64 = 1
     while i < chain.len() {
         let parent = chain[i]
         if parent != ROOT {
             let pf = tree.nodes[parent.to_u64()].frame
-            ox += pf.origin.x
-            oy += pf.origin.y
+            ox += pf.origin.x.value
+            oy += pf.origin.y.value
         }
         let sc = meta.node(parent).scroll
-        ox -= sc.x
-        oy -= sc.y
+        ox -= sc.x.value
+        oy -= sc.y.value
         i += 1
     }
-    .Some(bsh.geometry.bounds(bsh.geometry.point(ox, oy), frame.size))
+    .Some(bsh.geometry.bounds(bsh.geometry.point(bsh.geometry.Points.new(ox), bsh.geometry.Points.new(oy)), frame.size))
 }
 
 // --- Event paths --------------------------------------------------------------------
@@ -648,9 +654,9 @@ pub fn route_event(
 
 /// Whether `at` stays within Euclidean [`PRESS_SLOP`] of `start`.
 pub fn within_press_slop(start: bsh.geometry.Point, at: bsh.geometry.Point) -> bool {
-    let dx = at.x - start.x
-    let dy = at.y - start.y
-    dx * dx + dy * dy <= PRESS_SLOP * PRESS_SLOP
+    let dx = at.x.value - start.x.value
+    let dy = at.y.value - start.y.value
+    dx * dx + dy * dy <= PRESS_SLOP.value * PRESS_SLOP.value
 }
 
 /// Whether a release at `local` (the pressed view's coordinates) is on a
@@ -660,13 +666,13 @@ pub fn released_inside(
     size: bsh.geometry.Size,
     slop: Insets,
 ) -> bool {
-    let lx = local.x
-    let ly = local.y
-    let r = PRESS_RETENTION
-    lx >= -slop.left - r
-        && ly >= -slop.top - r
-        && lx <= size.width + slop.right + r
-        && ly <= size.height + slop.bottom + r
+    let lx = local.x.value
+    let ly = local.y.value
+    let r = PRESS_RETENTION.value
+    lx >= -slop.left.value - r
+        && ly >= -slop.top.value - r
+        && lx <= size.width.value + slop.right.value + r
+        && ly <= size.height.value + slop.bottom.value + r
 }
 
 /// How long to hold a completed short press's `PRESSED` state after a
@@ -895,9 +901,9 @@ pub fn TapCounter.press(
     }
     let last = taps
     taps.has_last = false
-    let dx = start.x - last.start.x
-    let dy = start.y - last.start.y
-    let near = dx * dx + dy * dy <= TAP_SLOP * TAP_SLOP
+    let dx = start.x.value - last.start.x.value
+    let dy = start.y.value - last.start.y.value
+    let near = dx * dx + dy * dy <= TAP_SLOP.value * TAP_SLOP.value
     let soon = time - last.time >= 0.0 && time - last.time <= interval
     if last.node == node && near && soon {
         if last.count >= 0xffff_fffeu32 { 0xffff_ffffu32 } else { last.count + 1 }

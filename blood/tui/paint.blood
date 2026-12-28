@@ -213,16 +213,16 @@ priv fn paint_frame_cells(
     context: PaintContext,
 ) -> PaintCells {
     let left = context.area_x
-        + paint_cell_edge(frame.origin.x, context.cells.width)
+        + paint_cell_edge(frame.origin.x.value, context.cells.width)
     let top = context.area_y
-        + paint_cell_edge(frame.origin.y, context.cells.height)
+        + paint_cell_edge(frame.origin.y.value, context.cells.height)
     PaintCells {
         left: left,
         top: top,
         right: left
-            + paint_cell_extent(frame.origin.x, frame.size.width, context.cells.width),
+            + paint_cell_extent(frame.origin.x.value, frame.size.width.value, context.cells.width),
         bottom: top
-            + paint_cell_extent(frame.origin.y, frame.size.height, context.cells.height),
+            + paint_cell_extent(frame.origin.y.value, frame.size.height.value, context.cells.height),
     }
 }
 
@@ -525,8 +525,8 @@ priv fn paint_node(
     report.nodes_painted += 1
 
     let frame_origin = bsh.geometry.point(
-        parent_origin.x + tree.nodes[idx].frame.origin.x,
-        parent_origin.y + tree.nodes[idx].frame.origin.y,
+        bsh.geometry.Points.new(parent_origin.x.value + tree.nodes[idx].frame.origin.x.value),
+        bsh.geometry.Points.new(parent_origin.y.value + tree.nodes[idx].frame.origin.y.value),
     )
     let frame = bsh.geometry.bounds(frame_origin, tree.nodes[idx].frame.size)
     let bounds = paint_frame_cells(frame, context)
@@ -645,7 +645,7 @@ pub fn Buffer.paint_tree(
     paint_node(
         tree,
         1u32,
-        bsh.geometry.point(0.0, 0.0),
+        bsh.geometry.point(bsh.geometry.Points.ZERO, bsh.geometry.Points.ZERO),
         clip,
         1.0,
         .Reset,

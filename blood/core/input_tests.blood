@@ -3,11 +3,11 @@ namespace bsh.input
 // --- Test helpers -------------------------------------------------------------------
 
 priv fn p(x: f32, y: f32) -> bsh.geometry.Point {
-    bsh.geometry.point(x, y)
+    bsh.geometry.point(bsh.geometry.px(x), bsh.geometry.px(y))
 }
 
 priv fn sz(w: f32, h: f32) -> bsh.geometry.Size {
-    bsh.geometry.size(w, h)
+    bsh.geometry.size(bsh.geometry.px(w), bsh.geometry.px(h))
 }
 
 priv fn view_node(
@@ -126,7 +126,7 @@ priv fn tree_of(move extra: Vec<bsh.render.Node>) -> bsh.render.Tree {
 
 test "hit areas match NSH" {
     let s = sz(10.0, 10.0)
-    let slop = Insets.all(5.0)
+    let slop = Insets.all(bsh.geometry.px(5.0))
     let a = hit_area(p(12.0, 5.0), s, slop, .None, false, true)
     assert !a.inside && a.in_slop && a.children
     assert !hit_area(p(12.0, 5.0), s, slop, .None, true, true).children
@@ -141,7 +141,7 @@ test "hit areas match NSH" {
 test "slop, release retention and tap feedback match NSH" {
     assert within_press_slop(p(50.0, 20.0), p(56.0, 28.0))
     assert !within_press_slop(p(50.0, 20.0), p(56.1, 28.0))
-    let slop = Insets.all(2.0)
+    let slop = Insets.all(bsh.geometry.px(2.0))
     let s = sz(10.0, 10.0)
     assert released_inside(p(19.0, 0.0), s, slop)
     assert !released_inside(p(21.0, 0.0), s, slop)
@@ -163,7 +163,7 @@ test "hit_test applies relative frames and hit slop" {
         view_node(2, 10.0, 20.0, 30.0, 30.0),
     ])
     let meta = InputMeta.new()
-    meta.set_slop(3, Insets.all(20.0))
+    meta.set_slop(3, Insets.all(bsh.geometry.px(20.0)))
     let hit = hit_test(tree, meta, p(115.0, 75.0))
     assert hit.is_some()
     match hit {
@@ -192,7 +192,7 @@ test "hit_test applies relative frames and hit slop" {
 
 test "clipping cuts children and their hit slop" {
     let meta = InputMeta.new()
-    meta.set_slop(3, Insets.all(20.0))
+    meta.set_slop(3, Insets.all(bsh.geometry.px(20.0)))
     let open = tree_of([
         view_node(1, 0.0, 0.0, 50.0, 50.0),
         view_node(2, 10.0, 10.0, 20.0, 20.0),

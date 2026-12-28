@@ -45,8 +45,8 @@ priv fn hit_node(
     let frame = node.frame
     let inside = x >= 0.0
         && y >= 0.0
-        && x < frame.size.width
-        && y < frame.size.height
+        && x < frame.size.width.value
+        && y < frame.size.height.value
     if hit_clips(tree, idx) && !inside {
         return 0u32
     }
@@ -64,8 +64,8 @@ priv fn hit_node(
                 let hit = hit_node(
                     tree,
                     child,
-                    x - child_frame.origin.x,
-                    y - child_frame.origin.y,
+                    x - child_frame.origin.x.value,
+                    y - child_frame.origin.y.value,
                     depth + 1u64,
                 )
                 if hit != 0u32 {

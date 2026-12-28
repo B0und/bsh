@@ -38,7 +38,7 @@ priv fn test_counts(batch: Batch) -> TestCounts {
 
 test "commit mounts attached tree in NSH order and no-op emits nothing" {
     let tree = Tree.new()
-    let viewport = bsh.geometry.size(200.0, 100.0)
+    let viewport = bsh.geometry.size(bsh.geometry.px(200.0), bsh.geometry.px(100.0))
     let ops: [Op] = [
         .Create(2u32, .View),
         .Style(2u32, Style {
@@ -110,7 +110,7 @@ test "commit mounts attached tree in NSH order and no-op emits nothing" {
 
 test "detached subtrees mount on attach and delete cleans the whole subtree" {
     let tree = Tree.new()
-    let viewport = bsh.geometry.size(200.0, 100.0)
+    let viewport = bsh.geometry.size(bsh.geometry.px(200.0), bsh.geometry.px(100.0))
     let build: [Op] = [
         .Create(2u32, .View),
         .Create(4u32, .Text),
@@ -151,7 +151,7 @@ test "detached subtrees mount on attach and delete cleans the whole subtree" {
 
 test "nested text folds inherited fonts into spans and updates only the block" {
     let tree = Tree.new()
-    let viewport = bsh.geometry.size(200.0, 100.0)
+    let viewport = bsh.geometry.size(bsh.geometry.px(200.0), bsh.geometry.px(100.0))
     let red = bsh.color.red()
     let blue = bsh.color.blue()
     let green = bsh.color.green()
@@ -208,7 +208,7 @@ test "nested text folds inherited fonts into spans and updates only the block" {
 
 test "validation rejects invalid operations before mutating the tree" {
     let tree = Tree.new()
-    let viewport = bsh.geometry.size(200.0, 100.0)
+    let viewport = bsh.geometry.size(bsh.geometry.px(200.0), bsh.geometry.px(100.0))
     let init: [Op] = [
         .Create(2u32, .View),
         .Create(4u32, .Text),
@@ -256,7 +256,7 @@ test "validation rejects invalid operations before mutating the tree" {
     let huge_id: [Op] = [.Create(70000u32, .View)]
     let r9 = try tree.commit(huge_id, viewport)
     assert r9.is_err()
-    let negative_viewport = bsh.geometry.size(-1.0, 10.0)
+    let negative_viewport = bsh.geometry.size(bsh.geometry.px(-1.0), bsh.geometry.px(10.0))
     let empty: [Op] = []
     let r10 = try tree.commit(empty, negative_viewport)
     assert r10.is_err()
@@ -267,7 +267,7 @@ test "validation rejects invalid operations before mutating the tree" {
 
 test "updates emit only changed properties styles and text and reset defaults" {
     let tree = Tree.new()
-    let viewport = bsh.geometry.size(200.0, 100.0)
+    let viewport = bsh.geometry.size(bsh.geometry.px(200.0), bsh.geometry.px(100.0))
     let red = bsh.color.red()
     let init: [Op] = [
         .Create(2u32, .View),
@@ -332,7 +332,7 @@ test "updates emit only changed properties styles and text and reset defaults" {
 
 test "reorder keeps stable ids and emits only the native move" {
     let tree = Tree.new()
-    let viewport = bsh.geometry.size(200.0, 100.0)
+    let viewport = bsh.geometry.size(bsh.geometry.px(200.0), bsh.geometry.px(100.0))
     let init: [Op] = [
         .Create(2u32, .View),
         .Create(4u32, .Text),
@@ -383,7 +383,7 @@ test "reorder keeps stable ids and emits only the native move" {
 
 test "remove keeps the view alive and reinsert reuses its stable id" {
     let tree = Tree.new()
-    let viewport = bsh.geometry.size(200.0, 100.0)
+    let viewport = bsh.geometry.size(bsh.geometry.px(200.0), bsh.geometry.px(100.0))
     let init: [Op] = [
         .Create(2u32, .View),
         .Create(4u32, .Text),
@@ -415,7 +415,7 @@ test "remove keeps the view alive and reinsert reuses its stable id" {
 
 test "view style emits only for paint and changes with its full style" {
     let tree = Tree.new()
-    let viewport = bsh.geometry.size(200.0, 100.0)
+    let viewport = bsh.geometry.size(bsh.geometry.px(200.0), bsh.geometry.px(100.0))
     let red = bsh.color.red()
     let blue = bsh.color.blue()
     let init: [Op] = [
@@ -484,7 +484,7 @@ test "view style emits only for paint and changes with its full style" {
 
 test "detached props reset while detached and reattach does not replay them" {
     let tree = Tree.new()
-    let viewport = bsh.geometry.size(200.0, 100.0)
+    let viewport = bsh.geometry.size(bsh.geometry.px(200.0), bsh.geometry.px(100.0))
     let red = bsh.color.red()
     let init: [Op] = [
         .Create(2u32, .View),
@@ -538,7 +538,7 @@ test "detached props reset while detached and reattach does not replay them" {
 
 test "direct text with nested text keeps both through child and direct updates" {
     let tree = Tree.new()
-    let viewport = bsh.geometry.size(200.0, 100.0)
+    let viewport = bsh.geometry.size(bsh.geometry.px(200.0), bsh.geometry.px(100.0))
     let red = bsh.color.red()
     let blue = bsh.color.blue()
     let init: [Op] = [
@@ -575,7 +575,7 @@ test "direct text with nested text keeps both through child and direct updates" 
 
 test "new text mounts before changed existing text in one batch" {
     let tree = Tree.new()
-    let viewport = bsh.geometry.size(200.0, 100.0)
+    let viewport = bsh.geometry.size(bsh.geometry.px(200.0), bsh.geometry.px(100.0))
     let init: [Op] = [
         .Create(2u32, .Text),
         .Text(2u32, "first"),

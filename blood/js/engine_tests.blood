@@ -75,7 +75,7 @@ priv fn engine_test_text(tree: bsh.render.Tree, id: u32) -> str {
 
 test "engine decodes named props, styles and live JS updates" {
     provide { Native } {
-        let engine = Engine.open(bsh.geometry.size(390.0, 844.0))?
+        let engine = Engine.open(bsh.geometry.size(bsh.geometry.px(390.0), bsh.geometry.px(844.0)))?
         defer Engine.close(move engine)
         let _ = engine.eval(ENGINE_TEST_NAMED)?
         let label_id = engine_test_node_id(engine.tree, "label")
@@ -98,14 +98,14 @@ test "engine decodes named props, styles and live JS updates" {
         let _ = engine.press(button_id)?
         assert engine_test_text(engine.tree, label_id) == "2"
         let _ = engine.advance(16)?
-        let _ = engine.resize(bsh.geometry.size(320.0, 480.0))?
+        let _ = engine.resize(bsh.geometry.size(bsh.geometry.px(320.0), bsh.geometry.px(480.0)))?
         assert engine_test_text(engine.tree, label_id) == "2"
     }
 }
 
 test "engine replaces event listeners instead of keeping stale callbacks" {
     provide { Native } {
-        let engine = Engine.open(bsh.geometry.size(390.0, 844.0))?
+        let engine = Engine.open(bsh.geometry.size(bsh.geometry.px(390.0), bsh.geometry.px(844.0)))?
         defer Engine.close(move engine)
         let _ = engine.eval(ENGINE_TEST_STALE)?
         let log_id = engine_test_node_id(engine.tree, "log")
@@ -123,9 +123,9 @@ test "engine replaces event listeners instead of keeping stale callbacks" {
 
 test "two surfaces keep separate VMs and trees" {
     provide { Native } {
-        let first = Engine.open(bsh.geometry.size(390.0, 844.0))?
+        let first = Engine.open(bsh.geometry.size(bsh.geometry.px(390.0), bsh.geometry.px(844.0)))?
         defer Engine.close(move first)
-        let second = Engine.open(bsh.geometry.size(390.0, 844.0))?
+        let second = Engine.open(bsh.geometry.size(bsh.geometry.px(390.0), bsh.geometry.px(844.0)))?
         defer Engine.close(move second)
         let _ = first.eval(r#"globalThis.surfaceMarker = 1;"#)?
         let _ = second.eval(r#"if (globalThis.surfaceMarker !== undefined) throw new Error("shared runtime");"#)?
@@ -143,7 +143,7 @@ test "two surfaces keep separate VMs and trees" {
 
 test "engine reports stable JavaScript and input failures" {
     provide { Native } {
-        let engine = Engine.open(bsh.geometry.size(390.0, 844.0))?
+        let engine = Engine.open(bsh.geometry.size(bsh.geometry.px(390.0), bsh.geometry.px(844.0)))?
         defer Engine.close(move engine)
         let thrown = try engine.eval("throw new Error('boom')")
         let .Err(err) = thrown else { assert false; return }

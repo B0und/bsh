@@ -304,10 +304,10 @@ pub fn View.apply_batch(
                     Gtk.widget_place(
                         parent_handle,
                         handle,
-                        frame.origin.x,
-                        frame.origin.y,
-                        frame.size.width,
-                        frame.size.height,
+                        frame.origin.x.value,
+                        frame.origin.y.value,
+                        frame.size.width.value,
+                        frame.size.height.value,
                     )
                     stats.frames += 1u64
                 }

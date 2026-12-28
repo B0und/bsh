@@ -16,6 +16,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import prepare
+import unit_check
 import verify
 
 
@@ -370,6 +371,89 @@ class PreparePackagesTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 prepare.esbuild_platform()
 
+
+
+class UnitCheckTests(unittest.TestCase):
+    def test_scan_catches_new_public_bare_lengths(self):
+        source = textwrap.dedent(
+            """\
+            pub fn width(bounds: bsh.geometry.Bounds) -> f32 { 0.0 }
+            pub fn resize(
+                size: bsh.geometry.Size,
+                scale: Option<f64>,
+                box: (f32, f32),
+            ) -> [f32; 2] { [] }
+            pub const FONT: f32 = 14.0
+            pub struct Card {
+                pub height: f32 = 0.0
+                pub inset: bsh.geometry.Points = bsh.geometry.Points.ZERO
+                priv hidden: f64 = 0.0
+            }
+            pub enum Flag { None, Size(f32), Box { width: f32, height: bsh.geometry.Points } }
+            priv fn hidden(value: f32) -> f32 { value }
+            test "locals are not public API" {
+                let local: f32 = 1.0
+                assert local == 1.0
+            }
+            """
+        )
+        self.assertEqual(
+            unit_check.scan_source("sample", source),
+            {
+                "sample::width ->",
+                "sample::resize(scale)",
+                "sample::resize(box)",
+                "sample::resize ->",
+                "sample::FONT",
+                "sample::Card.height",
+                "sample::Flag::Size.0",
+                "sample::Flag::Box.width",
+            },
+        )
+
+    def test_check_allows_only_listed_unitless_items_and_rejects_stale_entries(self):
+        with tempfile.TemporaryDirectory() as td:
+            core = Path(td) / "core"
+            core.mkdir()
+            for name, body in (
+                ("geometry.blood", "pub fn scale(value: f32) -> f32 { value }\n"),
+                ("input.blood", "pub fn slop() -> bsh.geometry.Points { bsh.geometry.Points.ZERO }\n"),
+                ("measure.blood", "pub const RATIO: f32 = 1.2\n"),
+            ):
+                (core / name).write_text(body, encoding="utf-8")
+            allow = core / "unitless.txt"
+            allow.write_text(
+                "geometry::scale(value) # unitless scale factor\n"
+                "geometry::scale -> # unitless scaled value\n"
+                "measure::RATIO # unitless ratio\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(unit_check.check(core), [])
+
+            # A newly introduced bare length must fail.
+            (core / "input.blood").write_text(
+                "pub fn slop(width: f32) -> bsh.geometry.Points { bsh.geometry.Points.ZERO }\n",
+                encoding="utf-8",
+            )
+            errors = unit_check.check(core)
+            self.assertTrue(any("input::slop(width)" in error for error in errors))
+
+            # A stale entry and an unexplained entry must fail too.
+            allow.write_text(
+                "geometry::scale(value) # unitless scale factor\n"
+                "geometry::scale -> # unitless scaled value\n"
+                "measure::RATIO # unitless ratio\n"
+                "measure::GONE # removed\n",
+                encoding="utf-8",
+            )
+            errors = unit_check.check(core)
+            self.assertTrue(any("stale entry" in error for error in errors))
+            allow.write_text("measure::RATIO\n", encoding="utf-8")
+            errors = unit_check.check(core)
+            self.assertTrue(any("needs a reason" in error for error in errors))
+
+    def test_repository_public_units_are_typed(self):
+        self.assertEqual(unit_check.check(), [])
 
 class GuardTests(unittest.TestCase):
     def test_run_applies_shared_guard_and_propagates_status(self):

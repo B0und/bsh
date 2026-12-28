@@ -43,9 +43,9 @@ priv fn state_node_id(state: UiState, test_id: str) -> u32 {
 
 test "linux incremental host consumes timer, click and empty engine batches" {
     provide { bsh.js.Native } {
-        let engine = bsh.js.Engine.open(bsh.geometry.size(320.0, 480.0))?
+        let engine = bsh.js.Engine.open(bsh.geometry.size(bsh.geometry.px(320.0), bsh.geometry.px(480.0)))?
         defer bsh.js.Engine.close(move engine)
-        let state = UiState.new(bsh.geometry.size(320.0, 480.0))
+        let state = UiState.new(bsh.geometry.size(bsh.geometry.px(320.0), bsh.geometry.px(480.0)))
 
         let initial = batch_items(engine.eval(LINUX_ENGINE_SOURCE)?)
         assert initial.len() > 0u64

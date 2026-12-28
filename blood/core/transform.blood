@@ -190,12 +190,12 @@ pub fn Transform.resolve_fractions(t: Transform, size: bsh.geometry.Size) -> Tra
         if op.kind is .TranslateXFraction {
             out.items[i] = TransformOp {
                 kind: .TranslateX
-                value: op.value * size.width
+                value: op.value * size.width.value
             }
         } else if op.kind is .TranslateYFraction {
             out.items[i] = TransformOp {
                 kind: .TranslateY
-                value: op.value * size.height
+                value: op.value * size.height.value
             }
         }
         i += 1
@@ -1096,7 +1096,7 @@ test "fractions resolve against the view size and lent entries keep style positi
         (TransformKind.TranslateYFraction, 0.5)
     ])
     assert fraction.has_fractions()
-    let resolved = fraction.resolve_fractions(bsh.geometry.size(200.0, 100.0))
+    let resolved = fraction.resolve_fractions(bsh.geometry.size(bsh.geometry.px(200.0), bsh.geometry.px(100.0)))
     assert !resolved.has_fractions()
     let rops = resolved.ops()
     assert rops[0].kind == .TranslateX && near(rops[0].value, 100.0)

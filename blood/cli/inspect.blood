@@ -112,7 +112,7 @@ priv fn node_visible(tree: bsh.render.Tree, id: u32) -> bool {
     if !node.live {
         return false
     }
-    if !(node.frame.size.width > 0.0 && node.frame.size.height > 0.0) {
+    if !(node.frame.size.width.value > 0.0 && node.frame.size.height.value > 0.0) {
         return false
     }
     if node.style.paint.opacity <= 0.0 {
@@ -280,13 +280,13 @@ priv fn dump_tree(tree: bsh.render.Tree) -> str {
         out.push(indent)
         out.push(kind_name(node.kind))
         out.push(" #$id frame=")
-        out.push(show_number(node.frame.origin.x))
+        out.push(show_number(node.frame.origin.x.value))
         out.push(",")
-        out.push(show_number(node.frame.origin.y))
+        out.push(show_number(node.frame.origin.y.value))
         out.push(" ")
-        out.push(show_number(node.frame.size.width))
+        out.push(show_number(node.frame.size.width.value))
         out.push("x")
-        out.push(show_number(node.frame.size.height))
+        out.push(show_number(node.frame.size.height.value))
         out.push(" label=\"")
         push_escaped(mut out, node.label)
         out.push("\"")
@@ -326,13 +326,13 @@ test "selects unique pressable by label, test id, and descendant text" {
         label: "Add"
         test_id: "add"
         on_press: true
-        frame: bsh.geometry.bounds(bsh.geometry.point(0.0, 0.0), bsh.geometry.size(100.0, 40.0))
+        frame: bsh.geometry.bounds(bsh.geometry.point(bsh.geometry.px(0.0), bsh.geometry.px(0.0)), bsh.geometry.size(bsh.geometry.px(100.0), bsh.geometry.px(40.0)))
     })
     tree.nodes.push(bsh.render.Node {
         kind: .Text
         parent: 2
         content: "+1"
-        frame: bsh.geometry.bounds(bsh.geometry.point(4.0, 6.0), bsh.geometry.size(20.0, 20.0))
+        frame: bsh.geometry.bounds(bsh.geometry.point(bsh.geometry.px(4.0), bsh.geometry.px(6.0)), bsh.geometry.size(bsh.geometry.px(20.0), bsh.geometry.px(20.0)))
     })
     tree.nodes[1].children.push(2)
     tree.nodes[2].children.push(3)
@@ -350,14 +350,14 @@ test "selector rejects hidden and duplicate matches and reports ambiguity" {
         parent: 1
         label: "Repeat"
         on_press: true
-        frame: bsh.geometry.bounds(bsh.geometry.point(0.0, 0.0), bsh.geometry.size(80.0, 30.0))
+        frame: bsh.geometry.bounds(bsh.geometry.point(bsh.geometry.px(0.0), bsh.geometry.px(0.0)), bsh.geometry.size(bsh.geometry.px(80.0), bsh.geometry.px(30.0)))
     })
     tree.nodes.push(bsh.render.Node {
         kind: .View
         parent: 1
         label: "Repeat"
         on_press: true
-        frame: bsh.geometry.bounds(bsh.geometry.point(0.0, 40.0), bsh.geometry.size(80.0, 30.0))
+        frame: bsh.geometry.bounds(bsh.geometry.point(bsh.geometry.px(0.0), bsh.geometry.px(40.0)), bsh.geometry.size(bsh.geometry.px(80.0), bsh.geometry.px(30.0)))
     })
     tree.nodes.push(bsh.render.Node {
         kind: .View
@@ -365,14 +365,14 @@ test "selector rejects hidden and duplicate matches and reports ambiguity" {
         label: "Hidden"
         on_press: true
         live: false
-        frame: bsh.geometry.bounds(bsh.geometry.point(0.0, 80.0), bsh.geometry.size(80.0, 30.0))
+        frame: bsh.geometry.bounds(bsh.geometry.point(bsh.geometry.px(0.0), bsh.geometry.px(80.0)), bsh.geometry.size(bsh.geometry.px(80.0), bsh.geometry.px(30.0)))
     })
     tree.nodes.push(bsh.render.Node {
         kind: .View
         parent: 1
         label: "Zero"
         on_press: true
-        frame: bsh.geometry.bounds(bsh.geometry.point(0.0, 120.0), bsh.geometry.size(0.0, 30.0))
+        frame: bsh.geometry.bounds(bsh.geometry.point(bsh.geometry.px(0.0), bsh.geometry.px(120.0)), bsh.geometry.size(bsh.geometry.px(0.0), bsh.geometry.px(30.0)))
     })
     tree.nodes[1].children.push(2)
     tree.nodes[1].children.push(3)
@@ -385,19 +385,19 @@ test "selector rejects hidden and duplicate matches and reports ambiguity" {
 
 test "dump prints relative frames and labels deterministically" {
     let tree = bsh.render.Tree.new()
-    tree.nodes[1].frame = bsh.geometry.bounds(bsh.geometry.point(0.0, 0.0), bsh.geometry.size(200.0, 100.0))
+    tree.nodes[1].frame = bsh.geometry.bounds(bsh.geometry.point(bsh.geometry.px(0.0), bsh.geometry.px(0.0)), bsh.geometry.size(bsh.geometry.px(200.0), bsh.geometry.px(100.0)))
     tree.nodes.push(bsh.render.Node {
         kind: .View
         parent: 1
         label: "Card"
         test_id: "card"
-        frame: bsh.geometry.bounds(bsh.geometry.point(10.0, 20.0), bsh.geometry.size(100.0, 50.0))
+        frame: bsh.geometry.bounds(bsh.geometry.point(bsh.geometry.px(10.0), bsh.geometry.px(20.0)), bsh.geometry.size(bsh.geometry.px(100.0), bsh.geometry.px(50.0)))
     })
     tree.nodes.push(bsh.render.Node {
         kind: .Text
         parent: 2
         content: "hello \"world\"\n"
-        frame: bsh.geometry.bounds(bsh.geometry.point(2.0, 3.0), bsh.geometry.size(50.0, 20.0))
+        frame: bsh.geometry.bounds(bsh.geometry.point(bsh.geometry.px(2.0), bsh.geometry.px(3.0)), bsh.geometry.size(bsh.geometry.px(50.0), bsh.geometry.px(20.0)))
     })
     tree.nodes[1].children.push(2)
     tree.nodes[2].children.push(3)

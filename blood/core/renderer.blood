@@ -110,10 +110,10 @@ pub fn Tree.commit(
 priv fn renderer_validate(
     tree: Tree, ops: [Op], viewport: bsh.geometry.Size,
 ) fails { RenderError } {
-    if !std.f32.is_finite(viewport.width)
-        || !std.f32.is_finite(viewport.height)
-        || viewport.width < 0.0
-        || viewport.height < 0.0
+    if !std.f32.is_finite(viewport.width.value)
+        || !std.f32.is_finite(viewport.height.value)
+        || viewport.width.value < 0.0
+        || viewport.height.value < 0.0
     {
         fail RenderError { message: "viewport size must be finite and non-negative" }
     }
@@ -508,10 +508,10 @@ priv fn renderer_is_native(tree: Tree, id: u32) -> bool {
 }
 
 priv fn renderer_sentinel_frame() -> bsh.geometry.Bounds {
-    let nan = std.f32.from_bits(0x7fc0_0000u32)
+    let nan = bsh.geometry.Points.new(std.f32.from_bits(0x7fc0_0000u32))
     bsh.geometry.bounds(
         bsh.geometry.point(nan, nan),
-        bsh.geometry.size(-1.0, -1.0),
+        bsh.geometry.size(bsh.geometry.px(-1.0), bsh.geometry.px(-1.0)),
     )
 }
 
@@ -615,7 +615,7 @@ priv fn renderer_old_created(tree: Tree, len: u64) -> Vec<bool> {
         } else if tree.nodes[i].live {
             let id = i.to_u32()
             if renderer_is_native(tree, id)
-                && !std.f32.is_nan(tree.nodes[i].frame.origin.x)
+                && !std.f32.is_nan(tree.nodes[i].frame.origin.x.value)
             {
                 out[i] = true
             }
@@ -811,8 +811,8 @@ priv fn renderer_ensure_create(
     st.created[idx] = true
     st.created_this.insert(id, true)
     tree.nodes[id].frame = bsh.geometry.bounds(
-        bsh.geometry.point(0.0, 0.0),
-        bsh.geometry.size(0.0, 0.0),
+        bsh.geometry.point(bsh.geometry.Points.ZERO, bsh.geometry.Points.ZERO),
+        bsh.geometry.size(bsh.geometry.Points.ZERO, bsh.geometry.Points.ZERO),
     )
     let kind = tree.nodes[id].kind
     renderer_emit(mut st, .Create { id: id, kind: kind })

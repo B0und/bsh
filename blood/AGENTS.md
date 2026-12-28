@@ -76,6 +76,12 @@ and script issues.
 - When changing `verify.py`, `prepare.py` or the shared guard, run
   `python3 blood/test_tooling.py` (standard-library unit tests, no Blood
   binary needed) as well as the guarded checks affected by the change.
+- `unit_check.py` holds the public API of the migrated `core` modules
+  (`geometry`, `input`, `measure`) to typed units: `verify.py full` runs it,
+  and `python3 blood/unit_check.py` checks it alone. Bare floats that are
+  genuinely unitless (times, scale factors, ratios) are listed with a reason in
+  `blood/core/unitless.txt`; lengths, angles and fractions use the types from
+  `core/units.blood`.
 - `python3 verify.py full` must pass before handoff when the workspace is healthy.
   When changing CLI, compiler, JS or renderer paths, also run the CLI counter
   check from [README.md](README.md#cli-and-reference-bundle). Report concrete

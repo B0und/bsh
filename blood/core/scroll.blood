@@ -1066,7 +1066,7 @@ pub struct ScrollState {
     /// Vertical offset.
     pub y: bsh.geometry.Points = bsh.geometry.Points.ZERO
     /// Size of scrollable content (unzoomed).
-    pub content: bsh.geometry.Size = bsh.geometry.Size { width: 0.0, height: 0.0 }
+    pub content: bsh.geometry.Size = bsh.geometry.Size { width: bsh.geometry.Points.ZERO, height: bsh.geometry.Points.ZERO }
     /// How far the content is zoomed (1 unless it zooms).
     pub zoom: f32 = 1.0
     /// The backend draws, hit tests and pinches zoomed content.
@@ -1172,7 +1172,7 @@ pub struct ScrollHost {
     /// Scroll state.
     pub state: ScrollState = ScrollState {}
     /// Viewport size.
-    pub size: bsh.geometry.Size = bsh.geometry.Size { width: 0.0, height: 0.0 }
+    pub size: bsh.geometry.Size = bsh.geometry.Size { width: bsh.geometry.Points.ZERO, height: bsh.geometry.Points.ZERO }
     /// Clock used by operations (ms).
     pub clock: f64 = 0.0
     /// Whether the view is attached to a window.
@@ -1484,10 +1484,10 @@ pub fn thumb_scroll(d: bsh.geometry.Points, range: bsh.geometry.Points, travel: 
 
 /// The visible part's right and bottom edges in a view of `size`.
 pub fn visible_edges(size: bsh.geometry.Size, visible: bsh.geometry.Bounds) -> Option<(bsh.geometry.Points, bsh.geometry.Points)> {
-    let left = std.f32.max(visible.origin.x, 0.0)
-    let top = std.f32.max(visible.origin.y, 0.0)
-    let right = std.f32.min(visible.origin.x + visible.size.width, size.width)
-    let bottom = std.f32.min(visible.origin.y + visible.size.height, size.height)
+    let left = std.f32.max(visible.origin.x.value, 0.0)
+    let top = std.f32.max(visible.origin.y.value, 0.0)
+    let right = std.f32.min(visible.origin.x.value + visible.size.width.value, size.width.value)
+    let bottom = std.f32.min(visible.origin.y.value + visible.size.height.value, size.height.value)
     if right > left && bottom > top {
         .Some((bsh.geometry.Points.new(right), bsh.geometry.Points.new(bottom)))
     } else {
@@ -1502,9 +1502,9 @@ pub fn visible_bar_shift(size: bsh.geometry.Size, visible: bsh.geometry.Bounds, 
         .None => Offset {}
         .Some((right, bottom)) => {
             if horizontal {
-                Offset { x: bsh.geometry.Points.ZERO, y: bsh.geometry.Points.new(bottom.value - size.height) }
+                Offset { x: bsh.geometry.Points.ZERO, y: bsh.geometry.Points.new(bottom.value - size.height.value) }
             } else {
-                Offset { x: bsh.geometry.Points.new(right.value - size.width), y: bsh.geometry.Points.ZERO }
+                Offset { x: bsh.geometry.Points.new(right.value - size.width.value), y: bsh.geometry.Points.ZERO }
             }
         }
     }
@@ -1580,9 +1580,9 @@ pub fn reading_order<T>(axis: Axis, mut children: Vec<T>, origin: (T) -> bsh.geo
     while i < n {
         let at = origin(children[i])
         let (k0, k1) = if axis is .Horizontal {
-            (total_order_key(at.x), total_order_key(at.y))
+            (total_order_key(at.x.value), total_order_key(at.y.value))
         } else {
-            (total_order_key(at.y), total_order_key(at.x))
+            (total_order_key(at.y.value), total_order_key(at.x.value))
         }
         entries.push(ReadingKey { k0: k0, k1: k1, index: i })
         i += 1
@@ -1645,11 +1645,11 @@ priv fn ScrollState.max_f(s: ScrollState, size: bsh.geometry.Size) -> (f32, f32)
     let z = s.zoom
     (
         std.f32.max(
-            s.content.width * z + inset.left.value + inset.right.value - size.width,
+            s.content.width.value * z + inset.left.value + inset.right.value - size.width.value,
             0.0,
         ),
         std.f32.max(
-            s.content.height * z + inset.top.value + inset.bottom.value - size.height,
+            s.content.height.value * z + inset.top.value + inset.bottom.value - size.height.value,
             0.0,
         ),
     )
@@ -1677,11 +1677,11 @@ pub fn ScrollState.centered(s: ScrollState, size: bsh.geometry.Size) -> Offset {
     }
     let inset = s.behavior.content_inset
     let free_x = std.f32.max(
-        (size.width - inset.left.value - inset.right.value - s.content.width * s.zoom) / 2.0,
+        (size.width.value - inset.left.value - inset.right.value - s.content.width.value * s.zoom) / 2.0,
         0.0,
     )
     let free_y = std.f32.max(
-        (size.height - inset.top.value - inset.bottom.value - s.content.height * s.zoom) / 2.0,
+        (size.height.value - inset.top.value - inset.bottom.value - s.content.height.value * s.zoom) / 2.0,
         0.0,
     )
     Offset {
@@ -1773,7 +1773,7 @@ pub fn ScrollState.goal(s: ScrollState) -> bsh.geometry.Points {
 
 /// The viewport's length along the main axis in a view of `size`.
 priv fn ScrollState.viewport(s: ScrollState, size: bsh.geometry.Size) -> bsh.geometry.Points {
-    if s.horizontal { bsh.geometry.Points.new(size.width) } else { bsh.geometry.Points.new(size.height) }
+    if s.horizontal { bsh.geometry.Points.new(size.width.value) } else { bsh.geometry.Points.new(size.height.value) }
 }
 
 /// The leading content inset along the main axis.
@@ -1854,7 +1854,7 @@ priv fn ScrollState.thumb_f(s: ScrollState, size: bsh.geometry.Size, visible: bs
         return .None
     }
     let thick = INDICATOR_THICK.value
-    let (w, h) = (size.width, size.height)
+    let (w, h) = (size.width.value, size.height.value)
     let (right_p, bottom_p) = match visible_edges(size, visible) {
         .Some(v) => v
         .None => return .None
@@ -1873,7 +1873,7 @@ priv fn ScrollState.thumb_f(s: ScrollState, size: bsh.geometry.Size, visible: bs
     let after: f32 = 0.0
     if s.horizontal {
         dim = w
-        total = s.content.width + inset.left.value + inset.right.value
+        total = s.content.width.value + inset.left.value + inset.right.value
         offset = s.x.value
         if s.mirrored {
             before = bar_r
@@ -1884,7 +1884,7 @@ priv fn ScrollState.thumb_f(s: ScrollState, size: bsh.geometry.Size, visible: bs
         }
     } else {
         dim = h
-        total = s.content.height + inset.top.value + inset.bottom.value
+        total = s.content.height.value + inset.top.value + inset.bottom.value
         offset = s.y.value
         before = bar_t
         after = bar_b
@@ -1909,8 +1909,8 @@ priv fn ScrollState.thumb_f(s: ScrollState, size: bsh.geometry.Size, visible: bs
         rh = len
     }
     let rect = bsh.geometry.Bounds {
-        origin: bsh.geometry.point(x, y),
-        size: bsh.geometry.size(rw, rh),
+        origin: bsh.geometry.point(bsh.geometry.Points.new(x), bsh.geometry.Points.new(y)),
+        size: bsh.geometry.size(bsh.geometry.Points.new(rw), bsh.geometry.Points.new(rh)),
     }
     .Some((rect, dim - before - after - 2.0 * INDICATOR_MARGIN - len))
 }
@@ -1947,16 +1947,16 @@ pub fn ScrollState.grabs_thumb_within(
     let len: f32 = 0.0
     let edge: f32 = 0.0
     if s.horizontal {
-        along = at.x
-        across = at.y
-        start = rect.origin.x
-        len = rect.size.width
+        along = at.x.value
+        across = at.y.value
+        start = rect.origin.x.value
+        len = rect.size.width.value
         edge = bottom_p.value - bar_b
     } else {
-        along = at.y
-        across = at.x
-        start = rect.origin.y
-        len = rect.size.height
+        along = at.y.value
+        across = at.x.value
+        start = rect.origin.y.value
+        len = rect.size.height.value
         edge = right_p.value - bar_r
     }
     across >= edge - THUMB_GRAB && across <= edge
@@ -2508,8 +2508,8 @@ pub fn ScrollHost.zoom_to(
         1.0
     }
     let at = Offset {
-        x: bsh.geometry.Points.new(h.size.width / 2.0),
-        y: bsh.geometry.Points.new(h.size.height / 2.0),
+        x: bsh.geometry.Points.new(h.size.width.value / 2.0),
+        y: bsh.geometry.Points.new(h.size.height.value / 2.0),
     }
     let from_scale = h.state.zoom
     let now_c = h.state.content_at(h.size, at)
@@ -2645,14 +2645,14 @@ priv fn ScrollHost.drag(mut h: ScrollHost, dx: f32, dy: f32, since_begin: bool) 
             raw.x.value,
             range.0.x.value,
             std.f32.max(range.1.x.value, range.0.x.value),
-            h.size.width,
+            h.size.width.value,
             bounces,
         )),
         y: bsh.geometry.Points.new(drag_position(
             raw.y.value,
             range.0.y.value,
             std.f32.max(range.1.y.value, range.0.y.value),
-            h.size.height,
+            h.size.height.value,
             bounces,
         )),
     }
@@ -3095,7 +3095,7 @@ pub fn ScrollHost.desktop_key_scroll(mut h: ScrollHost, m: KeyMove, horizontal: 
 pub fn ScrollHost.key_scroll(mut h: ScrollHost, m: KeyMove, horizontal: bool) {
     let axis = if h.state.zooms() { horizontal } else { h.state.horizontal }
     let flip = if h.state.zooms() { false } else { horizontal && h.state.mirrored }
-    let viewport = if axis { h.size.width } else { h.size.height }
+    let viewport = if axis { h.size.width.value } else { h.size.height.value }
     let base = h.state.headed()
     let range = h.state.range(h.size)
     let moved = match m {
@@ -3489,8 +3489,8 @@ pub fn ScrollHost.cancel_input(mut h: ScrollHost) {
     }
     if new_zoom != old_zoom {
         let center = Offset {
-            x: bsh.geometry.Points.new(h.size.width / 2.0),
-            y: bsh.geometry.Points.new(h.size.height / 2.0),
+            x: bsh.geometry.Points.new(h.size.width.value / 2.0),
+            y: bsh.geometry.Points.new(h.size.height.value / 2.0),
         }
         let c = h.state.content_at(h.size, center)
         h.zoom_at(new_zoom, c, center)

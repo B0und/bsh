@@ -609,7 +609,7 @@ pub struct Node {
     parent: u32 = 0
     children: Vec<u32> = []
     style: Style = Style {}
-    frame: bsh.geometry.Bounds = bsh.geometry.bounds(bsh.geometry.point(0.0, 0.0), bsh.geometry.size(0.0, 0.0))
+    frame: bsh.geometry.Bounds = bsh.geometry.bounds(bsh.geometry.point(bsh.geometry.Points.ZERO, bsh.geometry.Points.ZERO), bsh.geometry.size(bsh.geometry.Points.ZERO, bsh.geometry.Points.ZERO))
     content: str = ""
     spans: Vec<Span> = []
     pointer_events: PointerEvents = .Auto

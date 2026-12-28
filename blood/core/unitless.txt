@@ -1,0 +1,42 @@
+# Public API of bsh.geometry, bsh.input and bsh.measure with bare floats that
+# have no unit, as nsh-core's unitless.txt does (docs/dev/geometry.md).
+# One item per line with its reason. Apart from these, the public API of the
+# scanned modules takes and returns the typed units from core/units.blood.
+
+geometry::Point.magnitude ->                               # distance in points computed in f64 (original geometry API)
+geometry::Point.scale(factor)                              # unitless scale factor
+geometry::Point.div(factor)                                # unitless divisor
+geometry::Size.scale(factor)                               # unitless scale factor
+geometry::Size.div(factor)                                 # unitless divisor
+geometry::Bounds.scale(factor)                             # unitless scale factor
+geometry::Bounds.div(factor)                               # unitless divisor
+
+input::LONG_PRESS                                         # time (milliseconds)
+input::SCROLL_PRESS_DELAY                                 # time (milliseconds)
+input::TAP_FEEDBACK                                       # time (milliseconds)
+input::TOUCHPAD_IDLE                                      # time (milliseconds)
+input::WHEEL_LATCH                                        # time (milliseconds)
+input::ZOOM_STEP                                          # scale factor for one wheel notch
+input::NodeMeta.long_press_delay                          # time (milliseconds)
+input::InputMeta.set_long_press_delay(value)              # time (milliseconds)
+input::Press.long_delay                                   # time (milliseconds)
+input::Press.new(long_delay)                              # time (milliseconds)
+input::PointerTracker.down_time                           # time (milliseconds)
+input::PointerTracker.click_interval                      # time (milliseconds)
+input::PointerTracker.set_click_interval(interval)        # time (milliseconds)
+input::PointerTracker.long_press_due ->                   # time (milliseconds)
+input::PointerTracker.down(time)                          # time (milliseconds)
+input::PointerTracker.move_pointer(time)                  # time (milliseconds)
+input::PointerTracker.tick(now)                           # time (milliseconds)
+input::PointerTracker.up(time)                            # time (milliseconds)
+input::TapCounter.press(time)                             # time (milliseconds)
+input::TapCounter.press(interval)                         # time (milliseconds)
+input::TapCounter.tapped(time)                            # time (milliseconds)
+input::tap_feedback_delay(elapsed)                        # time (milliseconds)
+input::tap_feedback_delay ->                              # time (milliseconds)
+
+measure::LINE_HEIGHT_FACTOR                               # unitless line-height ratio
+measure::CHARACTER_ADVANCE_FACTOR                         # unitless character advance ratio
+measure::TextStyle.line_height_multiple                   # unitless line-height multiplier
+measure::TextStyle.multiple(multiple)                     # unitless line-height multiplier
+measure::TextStyle.with_multiple(multiple)                # unitless line-height multiplier

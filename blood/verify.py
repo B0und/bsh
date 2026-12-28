@@ -209,7 +209,17 @@ def cli_main_present(blood_dir, members):
 
 def cmd_full(args):
     blood, env = find_blood(), make_env()
-    ok = run_blood_steps(blood, BLOOD_DIR, env, args.timeout)
+    import unit_check
+
+    unit_errors = unit_check.check()
+    if unit_errors:
+        for error in unit_errors:
+            print(f"FAIL unit check: {error}", file=sys.stderr)
+        ok = False
+    else:
+        print(f"ok: public units typed in {', '.join(unit_check.SCANNED)}")
+        ok = True
+    ok = run_blood_steps(blood, BLOOD_DIR, env, args.timeout) and ok
     try:
         present = cli_main_present(BLOOD_DIR, read_members())
     except VerifyError as exc:

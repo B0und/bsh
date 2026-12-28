@@ -104,6 +104,6 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
 }
 
 pub fn main() -> u8 {
-    let window = bsh.geometry.size(420.0, 600.0)
-    provide { ui.WindowHost } { ui.run("Native Shell counter", window.width, window.height, initial(), draw, on) }
+    let window = bsh.geometry.size(bsh.geometry.px(420.0), bsh.geometry.px(600.0))
+    provide { ui.WindowHost } { ui.run("Native Shell counter", window.width.value, window.height.value, initial(), draw, on) }
 }
