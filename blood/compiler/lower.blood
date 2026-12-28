@@ -8,12 +8,6 @@ namespace bsh.compiler
 
 const NO_NODE: u64 = 0xffff_ffff_ffff_ffffu64
 
-const PRIMITIVE_NAMES: [str; 17] = [
-    "View", "Text", "Scroll", "Overlay", "Shader", "ShaderEffect",
-    "ShaderTransition", "ScreenEffect", "ScreenTransition", "Image", "WebView",
-    "Video", "List", "Canvas", "Input", "Dialog", "InputAccessoryView",
-]
-
 @derive(Copy, Eq)
 enum BindKind { Import, Const, Mutable }
 
@@ -87,9 +81,164 @@ priv fn is_reserved_attr_name(w: str) -> bool {
         || w == "package" || w == "private" || w == "protected" || w == "public"
 }
 
-/// Replace reserved JSX attribute names (such as `else=` and `class=`) with
-/// same-length ordinary identifiers before parsing. Spans stay byte-identical;
-/// code generation still reads the original source text.
+/// Parse-tree grammar accepts only entity-like `&` inside quoted JSX
+/// attribute values, while TypeScript and the reference lowering keep a raw
+/// `&` as text (for example `label="S&P 500"`). Replace only an ampersand the
+/// grammar rejects with a same-length ordinary byte; spans and the original
+/// source used for generated output stay intact.
+priv fn jsx_char_ref_valid(src: str, at: u64) -> bool {
+    let bytes: [u8] = src
+    let n = bytes.len
+    let i = at + 1u64
+    if i >= n { return false }
+    if bytes[i] == 35u8 {
+        i += 1u64
+        if i >= n { return false }
+        if bytes[i] == 120u8 || bytes[i] == 88u8 {
+            i += 1u64
+            let digits: u64 = 0
+            while i < n && digits < 6u64 && hex_value(bytes[i]) >= 0i64 {
+                i += 1u64
+                digits += 1u64
+            }
+            return digits > 0u64 && i < n && bytes[i] == 59u8
+        }
+        let digits: u64 = 0
+        while i < n && digits < 5u64 && bytes[i] >= 48u8 && bytes[i] <= 57u8 {
+            i += 1u64
+            digits += 1u64
+        }
+        return digits > 0u64 && i < n && bytes[i] == 59u8
+    }
+    let letters: u64 = 0
+    while i < n && letters < 30u64 {
+        let b = bytes[i]
+        if !((b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)) { break }
+        i += 1u64
+        letters += 1u64
+    }
+    letters > 0u64 && i < n && bytes[i] == 59u8
+}
+
+priv fn needs_amp_sanitize(src: str, at: u64) -> bool {
+    let bytes: [u8] = src
+    if at + 1u64 >= bytes.len { return false }
+    let next = bytes[at + 1u64]
+    let entity_like = next == 35u8
+        || (next >= 65u8 && next <= 90u8) || (next >= 97u8 && next <= 122u8)
+    entity_like && !jsx_char_ref_valid(src, at)
+}
+
+priv fn collect_amp_candidates(src: str) -> Vec<u64> {
+    let bytes: [u8] = src
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < bytes.len {
+        if bytes[i] == 38u8 && !jsx_char_ref_valid(src, i) { out.push(i) }
+        i += 1u64
+    }
+    out
+}
+
+priv fn contains_pos(list: Vec<u64>, pos: u64) -> bool {
+    let i: u64 = 0
+    while i < list.len() {
+        if list.get_view(i) is .Some(v) { if v == pos { return true } }
+        i += 1u64
+    }
+    false
+}
+
+priv fn replace_positions(src: str, positions: Vec<u64>) -> str {
+    let sorted = positions.clone()
+    sorted.sort()
+    let out = ""
+    let seg: u64 = 0
+    let i: u64 = 0
+    while i < sorted.len() {
+        if sorted.get_view(i) is .Some(pos) {
+            if pos > seg { out.push(src[seg..pos]) }
+            out.push_byte(95u8)
+            seg = pos + 1u64
+        }
+        i += 1u64
+    }
+    if seg < src.len { out.push(src[seg..src.len]) }
+    out
+}
+
+/// The JavaScript grammar's JSX text rule rejects a raw `&` that does not begin
+/// an entity (for example `S&P 500`), while TypeScript and the reference
+/// lowering keep it as text. Retry only after a parse error, replacing the
+/// nearest rejected `&` bytes and keeping each replacement only when it moves
+/// the error; if the source is genuinely invalid its original diagnostic stays
+/// intact. Tree-sitter spans are unchanged, and lowering reads the original
+/// source for values.
+priv fn parse_jsx_source(src: str) -> Tree needs { Parser } fails { CompileError } {
+    let tree_opt: Option<Tree> = try {
+        .Some(parse(src)?)
+    } catch {
+        CompileError { message, offset } => {
+            let first_message = message.clone()
+            let first_offset = offset
+            let candidates = collect_amp_candidates(src)
+            let fixed: Vec<u64> = []
+            let tried: Vec<u64> = []
+            let error_offset = offset
+            while tried.len() < candidates.len() {
+                let best: u64 = NO_NODE
+                let best_rank: u64 = NO_NODE
+                let ci: u64 = 0
+                while ci < candidates.len() {
+                    if candidates.get_view(ci) is .Some(pos) {
+                        if !contains_pos(tried, pos) {
+                            let dist: u64 = if pos > error_offset {
+                                pos - error_offset
+                            } else {
+                                error_offset - pos
+                            }
+                            if dist <= 64u64 && dist < best_rank {
+                                best = pos.to_owned()
+                                best_rank = dist
+                            }
+                        }
+                    }
+                    ci += 1u64
+                }
+                if best == NO_NODE { break }
+                tried.push(best)
+                let trial: Vec<u64> = fixed.clone()
+                trial.push(best)
+                let trial_src = replace_positions(src, trial)
+                let trial_tree: Option<Tree> = try {
+                    .Some(parse(trial_src)?)
+                } catch {
+                    CompileError { offset: next_offset, .. } => {
+                        if next_offset != error_offset {
+                            fixed.push(best)
+                            error_offset = next_offset
+                        }
+                        .None
+                    },
+                }
+                match trial_tree {
+                    .Some(tree) => return tree,
+                    .None => {},
+                }
+            }
+            fail err(first_message, first_offset)
+        },
+    }
+    match tree_opt {
+        .Some(tree) => tree,
+        .None => fail err("Could not parse JavaScript", 0),
+    }
+}
+
+/// Replace invalid raw `&` in quoted strings and reserved JSX attribute names
+/// (such as `else=` and `class=`) with same-length ordinary bytes before
+/// parsing. Spans stay byte-identical; code generation still reads the original
+/// source text.
 priv fn sanitize_reserved_attrs(src: str) -> str {
     let bytes: [u8] = src
     let n = bytes.len
@@ -108,11 +257,23 @@ priv fn sanitize_reserved_attrs(src: str) -> str {
             }
             if escaped {
                 escaped = false
+                if quote_b != 96u8 && b == 38u8 && needs_amp_sanitize(src, i) {
+                    if i > seg { out.push(src[seg..i]) }
+                    out.push_byte(95u8)
+                    seg = i + 1u64
+                }
                 i += 1u64
                 continue
             }
             if b == 92u8 {
                 escaped = true
+                i += 1u64
+                continue
+            }
+            if quote_b != 96u8 && b == 38u8 && needs_amp_sanitize(src, i) {
+                if i > seg { out.push(src[seg..i]) }
+                out.push_byte(95u8)
+                seg = i + 1u64
                 i += 1u64
                 continue
             }
@@ -169,7 +330,7 @@ priv fn sanitize_reserved_attrs(src: str) -> str {
 /// Lower every JSX element in `src`.
 pub fn lower(src: str) -> str needs { Parser } fails { CompileError } {
     let parse_src = sanitize_reserved_attrs(src)
-    let tree = parse(parse_src)?
+    let tree = parse_jsx_source(parse_src)?
     let bindings = collect_bindings(src, tree)
     let ctx = Ctx { alias: choose_alias(src) }
     let rewritten = rewrite_node(src, tree, bindings, 0u64, mut ctx)?
@@ -207,7 +368,11 @@ priv fn choose_alias(src: str) -> str {
 priv fn Ctx.helper(c: Ctx, name: str) -> str {
     let out = c.alias.clone()
     out.push(".")
-    out.push(name)
+    let registered: str = match bsh.api.find_rt_export(name) {
+        .Some(spec) => spec.name.clone(),
+        .None => name.clone(),
+    }
+    out.push(registered)
     out
 }
 
@@ -726,10 +891,8 @@ priv fn best_tag_candidate(tag: str, bindings: Vec<Binding>, pos: u64) -> str {
         }
         bi += 1u64
     }
-    let pi: u64 = 0
-    while pi < PRIMITIVE_NAMES.len() {
-        candidates.push(PRIMITIVE_NAMES[pi].clone())
-        pi += 1u64
+    for primitive in bsh.api.PRIMITIVES {
+        candidates.push(primitive.export.clone())
     }
     let ci: u64 = 0
     while ci < candidates.len() {
@@ -763,73 +926,41 @@ priv fn best_tag_candidate(tag: str, bindings: Vec<Binding>, pos: u64) -> str {
 }
 
 priv fn module_of(name: str) -> str {
-    if name == "View" || name == "Text" || name == "Scroll" || name == "Overlay"
-        || name == "Shader" || name == "ShaderEffect" || name == "ShaderTransition"
-        || name == "ScreenEffect" || name == "ScreenTransition" || name == "Image"
-        || name == "WebView" || name == "Video" || name == "List" || name == "Canvas" {
-        return "nsh"
+    for primitive in bsh.api.PRIMITIVES {
+        if primitive.export == name { return primitive.module.clone() }
     }
-    if name == "Input" || name == "Dialog" { return "nsh/base" }
-    if name == "InputAccessoryView" { return "nsh/mobile" }
     ""
 }
 
 priv fn primitive_kind(module: str, export_name: str) -> u8 {
-    if module == "nsh" {
-        if export_name == "List" { return 2u8 }
-        if export_name == "Canvas" { return 3u8 }
-        if export_name == "View" || export_name == "Text" || export_name == "Scroll"
-            || export_name == "Overlay" || export_name == "Shader" || export_name == "ShaderEffect"
-            || export_name == "ShaderTransition" || export_name == "ScreenEffect"
-            || export_name == "ScreenTransition" || export_name == "Image"
-            || export_name == "WebView" || export_name == "Video" {
-            return 1u8
-        }
-        return 0u8
+    match bsh.api.find_primitive(module, export_name) {
+        .Some(primitive) => match primitive.kind {
+            .Host => 1u8,
+            .List => 2u8,
+            .Component => 3u8,
+        },
+        .None => 0u8,
     }
-    if module == "nsh/base" {
-        if export_name == "Input" { return 1u8 }
-        if export_name == "Dialog" { return 3u8 }
-        return 0u8
-    }
-    if module == "nsh/mobile" && export_name == "InputAccessoryView" { return 3u8 }
-    0u8
 }
 
 priv fn primitive_core(module: str, export_name: str) -> str {
-    if module == "nsh" {
-        if export_name == "View" { return "view" }
-        if export_name == "Text" { return "text" }
-        if export_name == "Scroll" { return "scroll" }
-        if export_name == "Overlay" { return "overlay" }
-        if export_name == "Shader" { return "shader" }
-        if export_name == "ShaderEffect" { return "shadereffect" }
-        if export_name == "ShaderTransition" { return "shadertransition" }
-        if export_name == "ScreenEffect" { return "screeneffect" }
-        if export_name == "ScreenTransition" { return "screentransition" }
-        if export_name == "Image" { return "image" }
-        if export_name == "WebView" { return "webview" }
-        if export_name == "Video" { return "video" }
+    match bsh.api.find_primitive(module, export_name) {
+        .Some(primitive) => match primitive.kind {
+            .Host => primitive.tag.clone(),
+            _ => "",
+        },
+        .None => "",
     }
-    if module == "nsh/base" && export_name == "Input" { return "input" }
-    ""
 }
 
 priv fn core_name(core: str) -> str {
-    if core == "view" { return "View" }
-    if core == "text" { return "Text" }
-    if core == "scroll" { return "Scroll" }
-    if core == "overlay" { return "Overlay" }
-    if core == "shader" { return "Shader" }
-    if core == "shadereffect" { return "ShaderEffect" }
-    if core == "shadertransition" { return "ShaderTransition" }
-    if core == "screeneffect" { return "ScreenEffect" }
-    if core == "screentransition" { return "ScreenTransition" }
-    if core == "image" { return "Image" }
-    if core == "webview" { return "WebView" }
-    if core == "video" { return "Video" }
-    if core == "input" { return "Input" }
-    core.clone()
+    match bsh.api.find_primitive_by_tag(core) {
+        .Some(primitive) => match primitive.kind {
+            .Host => primitive.export.clone(),
+            _ => core.clone(),
+        },
+        .None => core.clone(),
+    }
 }
 
 // ---- Bindings and imports ----

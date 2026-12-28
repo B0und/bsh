@@ -118,3 +118,57 @@ test "unshown text is an error" {
         assert msg.contains("<Text>Hi</Text>")
     }
 }
+
+test "raw ampersands in JSX attribute strings survive parsing and lowering" {
+    provide { Parser } {
+        let src = "const DotKey = (p) => p;\nexport const a = <DotKey color={1} label=\"S&P 500\" hollow />;\nexport const b = <DotKey src=\"https://example.com/a?x=1&y=2\" label=\"A &amp; B\" />;"
+        let out = lower(src)?
+        assert out.contains("label: \"S&P 500\", hollow: true")
+        assert out.contains("src: \"https://example.com/a?x=1&y=2\"")
+        assert out.contains("label: \"A & B\"")
+    }
+}
+
+test "primitive mappings follow the API registry and keep custom components" {
+    provide { Parser } {
+        for primitive in bsh.api.PRIMITIVES {
+            let exported = primitive.export
+            let module = primitive.module
+            let local = if exported == "InputAccessoryView" { "Accessory" } else { exported.clone() }
+            let import_spec = if local == exported { exported.clone() } else { "${exported} as ${local}" }
+            let src = "const value = () => 1;\nimport { ${import_spec} } from \"${module}\";\nexport const a = <${local} foo={value()} />;"
+            let out = lower(src)?
+            match primitive.kind {
+                .Host => assert out.contains("__nsh_rt.element(${quote(primitive.tag)})"),
+                .List => assert out.contains("__nsh_rt.component(__nsh_rt.list,"),
+                .Component => assert out.contains("__nsh_rt.component(${local},"),
+            }
+        }
+        let custom = lower("import { View } from \"./custom\";\nexport const a = <View foo=\"bar\" />;")?
+        assert custom.contains("__nsh_rt.component(View,")
+        let shadow = lower("import { View } from \"nsh\";\nexport function Outer() { const View = (p) => p; return <View foo=\"bar\" />; }")?
+        assert shadow.contains("__nsh_rt.component(View,")
+    }
+}
+
+test "raw ampersands in JSX text survive without changing bitwise expressions" {
+    provide { Parser } {
+        let src = "import { Text } from \"nsh\";\nconst flags = 6;\nconst mask = 3;\nexport const a = <Text>S&P 500</Text>;\nexport const b = <Text>R & D</Text>;\nexport const c = <Text>{flags&mask ? \"on\" : \"off\"}</Text>;"
+        let out = lower(src)?
+        assert out.contains("\"S&P 500\"")
+        assert out.contains("\"R & D\"")
+        assert out.contains("flags&mask")
+    }
+}
+
+test "invalid JSX diagnostics stay parse errors" {
+    provide { Parser } {
+        let message = try {
+            let _ = lower("const a = <View>\nconst b = 1;")?
+            ""
+        } catch {
+            CompileError { message, .. } => message,
+        }
+        assert message == "Invalid JavaScript or JSX"
+    }
+}

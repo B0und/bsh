@@ -2,6 +2,7 @@ Package {
     name: "bsh.compiler"
     caps: [.Process]
     test_caps: [.Process, .Fs, .Env]
+    deps: [Dep { name: "bsh.api" }]
     ffi: Ffi {
         symbols: ["bsh_parse_*"]
         common: Link {
