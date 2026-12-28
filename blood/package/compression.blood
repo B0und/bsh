@@ -1,0 +1,213 @@
+/// Zstandard transport encoding for NSH format 2 packages, ported from
+/// `nsh-package/src/package.rs`.
+///
+/// A format 2 package stores its files' bytes either raw or as one zstd
+/// frame. The package signature and identity are always those of the raw
+/// encoding (the files' bytes), not of how they are stored: [`compress`]
+/// and [`decompress`] only change the transport encoding and preserve the
+/// exact signed bytes and signature. They validate the container, header
+/// and file hashes but do not authenticate the package; verify the
+/// [`VerificationHandoff`] from `parse_format2`/`parse_package` with the
+/// release key before trusting any content.
+///
+/// The C bindings need libzstd and these manifest additions in
+/// `package/package.blood`:
+/// `ffi.symbols: ["bsh_zstd_*"]`,
+/// `common: Link { c_sources: ["compression_zstd.c"], libs: ["sodium", "zstd"] }`.
+namespace bsh.package
+
+/// The zstd level packages are compressed at (built once, downloaded often).
+pub const ZSTD_LEVEL: i32 = 19
+
+/// The largest zstd window packages are compressed with and devices
+/// decompress with before a package's signature is checked: 8 MiB.
+pub const ZSTD_WINDOW_LOG: u32 = 23
+
+/// The largest zstd window in bytes ([`ZSTD_WINDOW_LOG`]).
+pub const ZSTD_MAX_WINDOW: u64 = 1u64 << 23u64
+
+/// The magic number every standard zstd frame starts with (RFC 8878).
+/// Legacy and skippable frames, which have others, are refused.
+pub const ZSTD_MAGIC: [u8; 4] = [0x28u8, 0xb5u8, 0x2fu8, 0xfdu8]
+
+/// The most a compressed payload may decompress to. A package is read
+/// whole, so a larger payload is written uncompressed.
+pub const MAX_PAYLOAD: u64 = 512u64 << 20u64
+
+/// `ZSTD_getFrameContentSize` sentinel: the frame does not record its size.
+pub const ZSTD_CONTENTSIZE_UNKNOWN: u64 = 0xffff_ffff_ffff_ffffu64
+
+/// `ZSTD_getFrameContentSize` sentinel: the frame header could not be read.
+pub const ZSTD_CONTENTSIZE_ERROR: u64 = 0xffff_ffff_ffff_fffeu64
+
+/// Narrow libzstd frame bindings (see `compression_zstd.c`). Raw C calls
+/// stay private; callers cross through the checked frame/package functions
+/// below.
+pub shareable extern service Zstd {
+    priv fn compress_bound(src_len: std.ffi.CSize) -> std.ffi.CSize = "bsh_zstd_compress_bound";
+    priv fn compress_frame(src: [u8], mut dst: [u8]) -> i64 = "bsh_zstd_compress_frame";
+    priv fn decompress_exact(src: [u8], mut dst: [u8]) -> i32 = "bsh_zstd_decompress_exact";
+    priv fn frame_content_size(src: [u8]) -> u64 = "bsh_zstd_frame_content_size";
+    priv fn find_frame_compressed_size(src: [u8]) -> u64 = "bsh_zstd_find_frame_compressed_size";
+}
+
+priv fn compression_error(message: str) -> FormatError {
+    FormatError.Format { message: message.clone() }
+}
+
+/// One zstd frame of `payload`, recording its size, at [`ZSTD_LEVEL`] and
+/// within a window of [`ZSTD_WINDOW_LOG`] (8 MiB).
+pub fn zstd_frame(payload: [u8]) -> Vec<u8> needs { Zstd } fails { FormatError } {
+    if payload.len > MAX_PAYLOAD {
+        fail compression_error("zstd: payload is ${payload.len} bytes, more than ${MAX_PAYLOAD}")
+    }
+    let bound: u64 = Zstd.compress_bound(std.ffi.CSize.from_u64(payload.len)).to_u64()
+    if bound == 0u64 {
+        fail compression_error("zstd: frame size cannot be bounded")
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(bound)
+    let written: i64 = Zstd.compress_frame(payload, mut out.slice_mut(0u64, bound))
+    if written < 0i64 {
+        fail compression_error("zstd: frame compression failed (${written})")
+    }
+    let len: u64 = written.to_u64()
+    if len > bound {
+        fail compression_error("zstd: frame compression failed")
+    }
+    out.truncate(len)
+    out.into_vec()
+}
+
+/// Checks that `frame`, a compressed payload not believed yet, is what a
+/// device decompresses before the signature is checked: one standard zstd
+/// frame, nothing after it, whose header records `size` as its content
+/// size and a window of at most [`ZSTD_WINDOW_LOG`]. Cheap: only its
+/// header and block headers are read.
+pub fn check_frame(frame: [u8], size: u64) needs { Zstd } fails { FormatError } {
+    if frame.len() < 4u64
+        || frame[0] != ZSTD_MAGIC[0]
+        || frame[1] != ZSTD_MAGIC[1]
+        || frame[2] != ZSTD_MAGIC[2]
+        || frame[3] != ZSTD_MAGIC[3]
+    {
+        fail compression_error("the payload is not a zstd frame")
+    }
+    let content: u64 = Zstd.frame_content_size(frame)
+    if content == ZSTD_CONTENTSIZE_UNKNOWN || content == ZSTD_CONTENTSIZE_ERROR {
+        fail compression_error("the payload's frame does not record its size")
+    }
+    if content != size {
+        fail compression_error("the payload's frame records another size than the file table")
+    }
+    if frame.len() < 5u64 {
+        fail compression_error("the payload's frame does not record its size")
+    }
+    // Frame header descriptor (RFC 8878 3.1.1.1.1): a single-segment
+    // frame's window is its content; others have a window descriptor.
+    let descriptor: u64 = frame[4].to_u64()
+    let window: u64 = if (descriptor & 0x20u64) != 0u64 {
+        content
+    } else {
+        if frame.len() < 6u64 {
+            fail compression_error("the payload is not a zstd frame")
+        }
+        let byte: u64 = frame[5].to_u64()
+        let base: u64 = 1u64 << (10u64 + (byte >> 3u64))
+        base + base / 8u64 * (byte & 7u64)
+    }
+    if window > ZSTD_MAX_WINDOW {
+        fail compression_error("the payload's frame needs a window of ${window} bytes, more than ${ZSTD_MAX_WINDOW}")
+    }
+    let compressed_size: u64 = Zstd.find_frame_compressed_size(frame)
+    if compressed_size != frame.len {
+        fail compression_error("the payload is not one zstd frame")
+    }
+}
+
+/// Decompresses a frame already checked by [`check_frame`] into `dst`,
+/// which must be exactly `size` bytes.
+priv fn decompress_checked_into(frame: [u8], size: u64, mut dst: [u8]) needs { Zstd } fails { FormatError } {
+    if dst.len != size {
+        fail compression_error("the payload: destination size does not match the file table")
+    }
+    let rc: i32 = Zstd.decompress_exact(frame, mut dst)
+    if rc == -7i32 || rc == -9i32 {
+        fail compression_error("the payload does not decompress to the file table's size")
+    }
+    if rc != 0i32 {
+        fail compression_error("the payload: zstd decompression failed (${rc})")
+    }
+    ()
+}
+
+/// Checks `frame` and decompresses it to exactly `size` bytes, never
+/// allocating more than `size` or the frame's 8 MiB window.
+pub fn decompress_frame(frame: [u8], size: u64) -> Vec<u8> needs { Zstd } fails { FormatError } {
+    if size > MAX_PAYLOAD {
+        fail compression_error("the payload: decompressed size ${size} exceeds ${MAX_PAYLOAD}")
+    }
+    // Check the frame header before allocating the declared output.
+    check_frame(frame, size)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(size)
+    decompress_checked_into(frame, size, mut out.slice_mut(0u64, size))?
+    out.into_vec()
+}
+
+/// A package with its files' bytes compressed, from either encoding. The
+/// signature, header and identity stay; a compressed package is returned
+/// as it is. A format 1 package (for runtimes before [`FORMAT_2_MIN_RUNTIME`])
+/// cannot be compressed without signing it again and is refused. The
+/// package's structure and hashes are validated, not its signature.
+pub fn compress(bytes: [u8]) -> Vec<u8> needs { Zstd } fails { FormatError } {
+    let parsed: ParsedPackage = parse_package(bytes)?
+    if parsed.handoff.format == FORMAT_1 {
+        fail compression_error("the package is for runtimes before ${FORMAT_2_MIN_RUNTIME}, which read no compressed packages")
+    }
+    let flags: u16 = std.bytes.load_u16_le(bytes, 6u64)
+    if (flags & FLAG_ZSTD) != 0u16 {
+        return bytes.to_vec()
+    }
+    let header_len: u64 = std.bytes.load_u32_le(bytes, 8u64).to_u64()
+    let payload_start: u64 = PACKAGE_PREFIX + header_len
+    let signed: [u8] = parsed.handoff.signed_bytes
+    let header: [u8] = signed[PACKAGE_PREFIX..payload_start]
+    let payload: [u8] = signed[payload_start..]
+    if payload.len > MAX_PAYLOAD {
+        fail compression_error("its files are ${payload.len} bytes, more than a compressed package holds (${MAX_PAYLOAD})")
+    }
+    let frame: Vec<u8> = zstd_frame(payload)?
+    write_package(FORMAT_2, FLAG_ZSTD, header, frame.view_of(), parsed.handoff.signature)
+}
+
+/// A package in its raw encoding: the files' bytes as they are. A
+/// compressed format 2 package's signature, header and identity stay; a
+/// package that is not compressed is returned as it is. The package's
+/// structure and hashes are validated, not its signature.
+pub fn decompress(bytes: [u8]) -> Vec<u8> needs { Zstd } fails { FormatError } {
+    let parsed: ParsedPackage = parse_package(bytes)?
+    if parsed.handoff.format != FORMAT_2 {
+        return bytes.to_vec()
+    }
+    let flags: u16 = std.bytes.load_u16_le(bytes, 6u64)
+    if (flags & FLAG_ZSTD) == 0u16 {
+        return bytes.to_vec()
+    }
+    let signature: [u8; 64] = parsed.handoff.signature
+    let out: Vec<u8> = parsed.handoff.signed_bytes
+    out.push_bytes(signature)
+    out
+}
+
+/// The size of a package's raw encoding (what [`decompress`] returns and
+/// its identity hashes), read from its container and header only: nothing
+/// is decompressed and its signature is not checked. A compressed package
+/// reports the size its file table declares, at most [`MAX_PAYLOAD`]; any
+/// other package reports its own size.
+pub fn raw_size(bytes: [u8]) -> u64 fails { FormatError } {
+    let stored: StoredView = read_stored(bytes)?
+    if stored.format != FORMAT_2 || (stored.flags & FLAG_ZSTD) == 0u16 {
+        return bytes.len
+    }
+    let size: u64 = declared_size(stored.header.files)?
+    PACKAGE_PREFIX + stored.header_len + SIGNATURE_SIZE + size
+}

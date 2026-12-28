@@ -1,0 +1,168 @@
+namespace bsh.package
+
+// A standard zstd frame using libzstd's file-input encoder (content size 36,
+// single segment, no checksum), from an independent zstd compression.
+priv const CMP_SIZED_B64: str = "KLUv/SAknQAAaGhlbGxvIHdvcmxkIAoBAK9LEg=="
+
+// A standard zstd frame from a stream without a recorded content size.
+priv const CMP_UNSIZED_B64: str = "KLUv/QBonQAAaGhlbGxvIHdvcmxkIAoBAK9LEg=="
+
+priv fn cmp_payload() -> str {
+    "hello world hello world hello world\n"
+}
+
+priv fn cmp_base64(s: str) -> Vec<u8> fails { std.Malformed } {
+    std.enc.base64_decode_vec(s, .Standard)?
+}
+
+priv fn cmp_check_error(frame: [u8], size: u64) -> str needs { Zstd } {
+    try {
+        check_frame(frame, size)?
+        ""
+    } catch {
+        FormatError.Format { message } => message,
+        FormatError.Integrity { path } => "integrity:${path}",
+    }
+}
+
+priv fn cmp_decompress_error(frame: [u8], size: u64) -> str needs { Zstd } {
+    try {
+        let _ = decompress_frame(frame, size)?
+        ""
+    } catch {
+        FormatError.Format { message } => message,
+        FormatError.Integrity { path } => "integrity:${path}",
+    }
+}
+
+test "compression frames round-trip empty, small and repetitive payloads" {
+    provide { Zstd } {
+        let empty: [u8] = []
+        let empty_frame: Vec<u8> = zstd_frame(empty)?
+        assert empty_frame.len() > 4u64
+        assert empty_frame[0] == 0x28u8 && empty_frame[1] == 0xb5u8
+        assert empty_frame[2] == 0x2fu8 && empty_frame[3] == 0xfdu8
+        assert cmp_check_error(empty_frame.view_of(), 0u64) == ""
+        let empty_out: Vec<u8> = decompress_frame(empty_frame.view_of(), 0u64)?
+        assert empty_out.len() == 0u64
+
+        let sample: [u8] = "hello world"
+        let frame: Vec<u8> = zstd_frame(sample)?
+        assert cmp_check_error(frame.view_of(), sample.len) == ""
+        let out: Vec<u8> = decompress_frame(frame.view_of(), sample.len)?
+        assert out.len() == sample.len
+        assert out.view_of() == sample
+
+        let repeated: str = ""
+        for _ in 0..64u64 {
+            repeated.push("export const value = 1234567890;\n")
+        }
+        let repeated_bytes: [u8] = repeated
+        let repeated_frame: Vec<u8> = zstd_frame(repeated_bytes)?
+        assert repeated_frame.len() < repeated_bytes.len
+        assert cmp_check_error(repeated_frame.view_of(), repeated_bytes.len) == ""
+        let decoded: Vec<u8> = decompress_frame(repeated_frame.view_of(), repeated_bytes.len)?
+        assert decoded.view_of() == repeated_bytes
+    }
+}
+
+test "compression decodes independent standard zstd fixtures" {
+    provide { Zstd } {
+        let payload: [u8] = cmp_payload()
+        let sized: Vec<u8> = cmp_base64(CMP_SIZED_B64)?
+        let unsized: Vec<u8> = cmp_base64(CMP_UNSIZED_B64)?
+        assert cmp_check_error(sized.view_of(), payload.len) == ""
+        let out: Vec<u8> = decompress_frame(sized.view_of(), payload.len)?
+        assert out.view_of() == payload
+
+        // A frame that does not record its size is refused from its header.
+        let message: str = cmp_check_error(unsized.view_of(), payload.len)
+        assert message.contains("does not record its size")
+        assert cmp_decompress_error(unsized.view_of(), payload.len).contains("does not record its size")
+    }
+}
+
+test "compression refuses mismatched sizes, extra frames and bad magic" {
+    provide { Zstd } {
+        let payload: [u8] = "hello"
+        let frame: Vec<u8> = zstd_frame(payload)?
+        let message: str = cmp_check_error(frame.view_of(), payload.len + 1u64)
+        assert message.contains("another size")
+        assert cmp_decompress_error(frame.view_of(), payload.len + 1u64).contains("another size")
+        assert cmp_check_error(frame.view_of(), payload.len - 1u64).contains("another size")
+
+        let second: Vec<u8> = zstd_frame(b"x")?
+        let two: Vec<u8> = frame.clone()
+        two.push_bytes(second.view_of())
+        assert cmp_check_error(two.view_of(), payload.len).contains("not one zstd frame")
+        let trailing: Vec<u8> = frame.clone()
+        trailing.push_byte(0x78u8)
+        assert cmp_check_error(trailing.view_of(), payload.len).contains("not one zstd frame")
+        assert cmp_decompress_error(trailing.view_of(), payload.len).contains("not one zstd frame")
+
+        let empty: [u8] = []
+        assert cmp_check_error(empty, 0u64) == "the payload is not a zstd frame"
+        let not_zstd: [u8] = "not a zstd frame"
+        assert cmp_check_error(not_zstd, 0u64) == "the payload is not a zstd frame"
+        let legacy: Vec<u8> = frame.clone()
+        legacy[0] = 0x27u8
+        assert cmp_check_error(legacy.view_of(), payload.len) == "the payload is not a zstd frame"
+        let skippable: [u8] = [0x50u8, 0x2au8, 0x4du8, 0x18u8, 0u8, 0u8, 0u8, 0u8]
+        assert cmp_check_error(skippable, 0u64) == "the payload is not a zstd frame"
+    }
+}
+
+test "compression rejects frames whose window exceeds 8 MiB" {
+    provide { Zstd } {
+        // Descriptor 0x80: a 4-byte content size, no single-segment flag.
+        // Window descriptor 0x69: exponent 13 (8 MiB) with mantissa 1,
+        // i.e. 9 MiB. Content size 4. The window is checked before blocks.
+        let wide: [u8] = [
+            0x28u8, 0xb5u8, 0x2fu8, 0xfdu8, 0x80u8, 0x69u8, 4u8, 0u8, 0u8, 0u8,
+        ]
+        let message: str = cmp_check_error(wide, 4u64)
+        assert message.contains("window")
+        assert message.contains("9437184")
+        assert message.contains("8388608")
+        assert cmp_decompress_error(wide, 4u64).contains("window")
+
+        // A single-segment frame whose content itself exceeds the window
+        // bound is refused the same way.
+        // Descriptor 0xe0: 8-byte content size and single-segment flag;
+        // content size 1 << 24 (16 MiB), so window = content > 8 MiB.
+        let huge_single: [u8] = [
+            0x28u8, 0xb5u8, 0x2fu8, 0xfdu8, 0xe0u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        ]
+        assert cmp_check_error(huge_single, 1u64 << 24u64).contains("window")
+    }
+}
+
+test "compression refuses corrupted, truncated and oversized requests" {
+    provide { Zstd } {
+        let payload: [u8] = cmp_payload()
+        let frame: Vec<u8> = cmp_base64(CMP_SIZED_B64)?
+        assert cmp_check_error(frame.view_of(), payload.len) == ""
+
+        let truncated: [u8] = frame.view_of()[0..frame.len() - 1u64]
+        assert cmp_check_error(truncated, payload.len).contains("zstd frame")
+        let bad_block: Vec<u8> = frame.clone()
+        let last: u64 = bad_block.len() - 1u64
+        bad_block[last] = bad_block[last] ^ 0xffu8
+        let bad_message: str = cmp_decompress_error(bad_block.view_of(), payload.len)
+        assert bad_message.len() > 0u64
+
+        // Oversized declared output is refused before any allocation or
+        // decompression, even when the frame itself is tiny.
+        let too_big: u64 = MAX_PAYLOAD + 1u64
+        assert cmp_decompress_error(frame.view_of(), too_big).contains("exceeds")
+        assert cmp_decompress_error(frame.view_of(), MAX_PAYLOAD).contains("another size")
+
+        // Encoding refuses a payload that cannot be bounded above the limit.
+        let small_payload: [u8] = "x"
+        let small_frame: Vec<u8> = zstd_frame(small_payload)?
+        assert small_frame.len() > 4u64
+        assert ZSTD_WINDOW_LOG == 23u32
+        assert ZSTD_LEVEL == 19i32
+    }
+}

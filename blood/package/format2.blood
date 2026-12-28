@@ -1,0 +1,208 @@
+/// NSH package format 2 parsing and exact signed framing, ported from
+/// `nsh-package/src/package.rs`.
+///
+/// Format 2 packages store the files' bytes either raw or as one zstd frame
+/// (`FLAG_ZSTD`). The header JSON, file table and signature are those of the
+/// raw encoding: a compressed package's signature and identity cover the
+/// decompressed payload with the compressed flag cleared. This module parses
+/// and validates the unauthenticated container, decompresses with bounded
+/// sizes, and returns [`VerificationHandoff`] carrying the exact signed bytes
+/// (raw framing) and the format 2 signature context, never an authentication
+/// decision.
+namespace bsh.package
+
+/// The second package format: the payload is raw or one zstd frame.
+pub const FORMAT_2: u16 = 2
+
+/// Format 2's flag: the payload is stored as one zstd frame.
+pub const FLAG_ZSTD: u16 = 1
+
+/// What format 2's signature is over: a context of its own, so a signature
+/// of one format never verifies as the other's.
+pub const PACKAGE_CONTEXT_V2: str = "nsh-package-v2"
+
+/// The first release that reads format 2. Packages whose minimum runtime is
+/// older are written in format 1, which every runtime reads.
+pub const FORMAT_2_MIN_RUNTIME: str = "0.11.0"
+
+/// The container and strictly parsed header, read without believing or
+/// decompressing the payload.
+priv struct StoredView {
+    format: u16
+    flags: u16
+    header: Header
+    header_len: u64
+    signed_end: u64
+}
+
+priv fn fmt2_error(message: str) -> FormatError {
+    FormatError.Format { message: message.clone() }
+}
+
+priv fn read_stored(bytes: [u8]) -> StoredView fails { FormatError } {
+    if bytes.len < PACKAGE_PREFIX + SIGNATURE_SIZE {
+        fail fmt2_error("bad magic")
+    }
+    if bytes[0] != 'N' || bytes[1] != 'S' || bytes[2] != 'H' || bytes[3] != 'P' {
+        fail fmt2_error("bad magic")
+    }
+    let format: u16 = std.bytes.load_u16_le(bytes, 4u64)
+    let flags: u16 = std.bytes.load_u16_le(bytes, 6u64)
+    if format == FORMAT_1 {
+        // Format 1 has no flags: they were never read, and are signed.
+    } else if format == FORMAT_2 {
+        // A flag this runtime does not know may change what the bytes are.
+        if (flags & FLAG_ZSTD) != flags {
+            fail fmt2_error("flags ${flags}, this runtime knows ${FLAG_ZSTD}")
+        }
+    } else {
+        fail fmt2_error("format ${format}, this runtime reads ${FORMAT_1} and ${FORMAT_2}")
+    }
+    let header_len: u64 = std.bytes.load_u32_le(bytes, 8u64).to_u64()
+    let signed_end: u64 = bytes.len - SIGNATURE_SIZE
+    let header_end: u64 = PACKAGE_PREFIX + header_len
+    if header_len > MAX_HEADER || header_end > signed_end {
+        fail fmt2_error("header length out of range")
+    }
+    let header_bytes: [u8] = bytes[PACKAGE_PREFIX..header_end]
+    let header: Header = parse_header(header_bytes)?
+    StoredView { format: format, flags: flags, header: header, header_len: header_len, signed_end: signed_end }
+}
+
+priv fn copy_signature(bytes: [u8], at: u64) -> [u8; 64] {
+    let signature: [u8; 64] = [0u8; 64]
+    for i in 0..64u64 {
+        signature[i] = bytes[at + i]
+    }
+    signature
+}
+
+/// The size of the files' bytes, as the file table adds it up: what a
+/// compressed payload must decompress to, at most [`MAX_PAYLOAD`].
+priv fn declared_size(files: [FileEntry]) -> u64 fails { FormatError } {
+    let total: u64 = 0u64
+    for file in files {
+        total = try {
+            total.checked_add(file.size)?
+        } catch {
+            std.Overflow { .. } => fail fmt2_error("the files add up to more than a compressed package holds (${MAX_PAYLOAD} bytes)"),
+        }
+        if total > MAX_PAYLOAD {
+            fail fmt2_error("the files add up to more than a compressed package holds (${MAX_PAYLOAD} bytes)")
+        }
+    }
+    total
+}
+
+priv fn validate_content(header: Header, payload: [u8]) fails { FormatError } {
+    check_tiling(header.files, payload.len)?
+    check_assets(header.files)?
+    let seen_source: bool = false
+    for file in header.files {
+        let data: [u8] = check_file_data(payload, file)?
+        if file.known_kind() is .Some(.Source) {
+            try {
+                std.bytes.validate_utf8(data)?
+            } catch {
+                std.Malformed { .. } => fail fmt2_error("source is not UTF-8"),
+            }
+            seen_source = true
+        }
+    }
+    if !seen_source {
+        fail fmt2_error("no bundle source")
+    }
+}
+
+/// A complete package: the prefix, header, payload and trailing signature.
+priv fn write_package(format: u16, flags: u16, header: [u8], payload: [u8], signature: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        PACKAGE_PREFIX + header.len + payload.len + SIGNATURE_SIZE,
+    )
+    out.push_bytes([78u8, 83u8, 72u8, 80u8])
+    out.push_u16_le(format)
+    out.push_u16_le(flags)
+    out.push_u32_le(header.len.to_u32())
+    out.push_bytes(header)
+    out.push_bytes(payload)
+    out.push_bytes(signature)
+    out.into_vec()
+}
+
+/// Parses and structurally validates a format 2 package, compressed or not.
+/// This never checks a signature or certificate; callers must authenticate
+/// [`ParsedPackage.handoff`] before trusting its header or selected content.
+///
+/// For a compressed package the handoff's `signed_bytes` are the raw format 2
+/// encoding (flags cleared and payload decompressed), exactly what the
+/// package signature covers; `flags` is the raw flags value (0) and `context`
+/// is `nsh-package-v2`.
+pub fn parse_format2(bytes: [u8]) -> ParsedPackage needs { Zstd } fails { FormatError } {
+    let stored: StoredView = read_stored(bytes)?
+    if stored.format != FORMAT_2 {
+        fail fmt2_error("format ${stored.format}, this parser reads format ${FORMAT_2}")
+    }
+    let header_end: u64 = PACKAGE_PREFIX + stored.header_len
+    let signed_end: u64 = stored.signed_end
+    let flags: u16 = stored.flags
+    let compressed: bool = (flags & FLAG_ZSTD) != 0u16
+    // Format 2 defines only FLAG_ZSTD; clearing it leaves raw flags 0.
+    let raw_flags: u16 = 0u16
+    let signature: [u8; 64] = copy_signature(bytes, signed_end)
+    let signed_bytes: Vec<u8> = if compressed {
+        let size: u64 = declared_size(stored.header.files)?
+        let stored_payload: [u8] = bytes[header_end..signed_end]
+        // Validate the frame header and bounds before allocating the
+        // decompressed payload.
+        check_frame(stored_payload, size)?
+        // Build the raw signed bytes in one allocation: the exact prefix
+        // and header with the compressed flag cleared, then decompress the
+        // payload directly into the tail.
+        let total: u64 = PACKAGE_PREFIX + stored.header_len + size
+        let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(total)
+        out.copy_from_slice(0u64, bytes[0..header_end], 0u64, header_end)
+        out.put_u16_le(6u64, raw_flags)
+        decompress_checked_into(stored_payload, size, mut out.slice_mut(header_end, total))?
+        let payload: [u8] = out.view_range(header_end, total)
+        validate_content(stored.header, payload)?
+        out.into_vec()
+    } else {
+        let payload: [u8] = bytes[header_end..signed_end]
+        validate_content(stored.header, payload)?
+        bytes[0..signed_end].to_vec()
+    }
+    let certificate = CertificateWire {
+        body: stored.header.certificate.body.clone(),
+        signer: stored.header.certificate.signer.clone(),
+        signature: stored.header.certificate.signature.clone(),
+    }
+    let handoff = VerificationHandoff {
+        context: PACKAGE_CONTEXT_V2,
+        format: FORMAT_2,
+        flags: raw_flags,
+        signed_bytes: signed_bytes,
+        signature: signature,
+        certificate: certificate,
+    }
+    ParsedPackage { header: stored.header, handoff: handoff, payload_start: header_end }
+}
+
+/// Parses and validates a package of either format: format 1 or format 2
+/// (raw or compressed). Authentication stays the caller's job via
+/// [`ParsedPackage.handoff`].
+pub fn parse_package(bytes: [u8]) -> ParsedPackage needs { Zstd } fails { FormatError } {
+    if bytes.len < PACKAGE_PREFIX + SIGNATURE_SIZE {
+        fail fmt2_error("bad magic")
+    }
+    if bytes[0] != 'N' || bytes[1] != 'S' || bytes[2] != 'H' || bytes[3] != 'P' {
+        fail fmt2_error("bad magic")
+    }
+    let format: u16 = std.bytes.load_u16_le(bytes, 4u64)
+    if format == FORMAT_1 {
+        parse_format1(bytes)?
+    } else if format == FORMAT_2 {
+        parse_format2(bytes)?
+    } else {
+        fail fmt2_error("format ${format}, this runtime reads ${FORMAT_1} and ${FORMAT_2}")
+    }
+}

@@ -1,0 +1,598 @@
+namespace bsh.package
+
+priv const F2_SEED_B64: str = "nWGxne/9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A="
+priv const F2_PUBLIC_B64: str = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
+
+priv fn f2_hash(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+priv fn f2_entry(path: str, kind: str, offset: u64, size: u64, sha256: str) -> str {
+    "{\"path\":\"${path}\",\"kind\":\"${kind}\",\"offset\":${offset},\"size\":${size},\"sha256\":\"${sha256}\"}"
+}
+
+priv fn f2_header_with(extra: str, files: str) -> str {
+    "{\"app\":{\"id\":\"com.example.demo\",\"name\":\"Demo\",\"version\":\"1.0.0\",\"build\":1},\"capabilities\":null,\"bytecodeVersion\":\"bc-1\",\"minRuntime\":\"0.11.0\",\"createdAt\":1,\"certificate\":{\"body\":\"\",\"signer\":\"\",\"signature\":\"\"},\"files\":${files}${extra}}"
+}
+
+priv fn f2_source_entry(source: str, offset: u64) -> str {
+    let bytes: [u8] = source
+    f2_entry("bundle.js", "source", offset, bytes.len, f2_hash(bytes))
+}
+
+priv fn f2_base_header(source: str) -> str {
+    let entry: str = f2_source_entry(source, 0u64)
+    f2_header_with("", "[${entry}]")
+}
+
+priv fn f2_prefix(format: u16, flags: u16, header_len: u32) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        PACKAGE_PREFIX + header_len.to_u64() + SIGNATURE_SIZE,
+    )
+    out.push_bytes([78u8, 83u8, 72u8, 80u8])
+    out.push_u16_le(format)
+    out.push_u16_le(flags)
+    out.push_u32_le(header_len)
+    out
+}
+
+priv fn f2_signed_format(format: u16, header: [u8], payload: [u8], flags: u16) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PACKAGE_PREFIX + header.len + payload.len)
+    out.push_bytes([78u8, 83u8, 72u8, 80u8])
+    out.push_u16_le(format)
+    out.push_u16_le(flags)
+    out.push_u32_le(header.len.to_u32())
+    out.push_bytes(header)
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+priv fn f2_signed_bytes(header: [u8], payload: [u8]) -> Vec<u8> {
+    f2_signed_format(FORMAT_2, header, payload, 0u16)
+}
+
+priv fn f2_package(signed: [u8], signature: [u8; 64]) -> Vec<u8> {
+    let out: Vec<u8> = signed.to_vec()
+    out.push_bytes(signature)
+    out
+}
+
+priv fn f2_pack_flags(header: str, payload: [u8], flags: u16, signature: [u8; 64]) -> Vec<u8> {
+    let header_bytes: [u8] = header
+    let signed: Vec<u8> = f2_signed_format(FORMAT_2, header_bytes, payload, flags)
+    f2_package(signed.view_of(), signature)
+}
+
+priv fn f2_pack(header: str, payload: [u8], signature: [u8; 64]) -> Vec<u8> {
+    f2_pack_flags(header, payload, 0u16, signature)
+}
+
+priv fn f2_zeros() -> [u8; 64] {
+    [0u8; 64]
+}
+
+priv fn f2_err(bytes: [u8]) -> str needs { Zstd } {
+    try {
+        let _ = parse_format2(bytes)?
+        ""
+    } catch {
+        FormatError.Format { message } => message,
+        FormatError.Integrity { path } => "integrity:${path}",
+    }
+}
+
+priv fn f2_parse_error(bytes: [u8]) -> str needs { Zstd } {
+    try {
+        let _ = parse_package(bytes)?
+        ""
+    } catch {
+        FormatError.Format { message } => message,
+        FormatError.Integrity { path } => "integrity:${path}",
+    }
+}
+
+priv fn f2_compress_error(bytes: [u8]) -> str needs { Zstd } {
+    try {
+        let _ = compress(bytes)?
+        ""
+    } catch {
+        FormatError.Format { message } => message,
+        FormatError.Integrity { path } => "integrity:${path}",
+    }
+}
+
+priv fn f2_raw_size_error(bytes: [u8]) -> str {
+    try {
+        let _ = raw_size(bytes)?
+        ""
+    } catch {
+        FormatError.Format { message } => message,
+        FormatError.Integrity { path } => "integrity:${path}",
+    }
+}
+
+priv fn f2_repeated_source(count: u64) -> str {
+    let source: str = ""
+    for _ in 0..count {
+        source.push("export const rows = [1, 2, 3, 4, 5];\n")
+    }
+    source
+}
+
+// A format 2 package produced with the system zstd and libsodium (the
+// same signing framing as nsh-package): raw and compressed encodings.
+priv fn f2_fixture_raw() -> Vec<u8> fails { std.Malformed } {
+    let s: str = ""
+    s.push("TlNIUAIAAABiAQAAeyJhcHAiOnsiaWQiOiJjb20uZXhhbXBsZS5kZW1vIiwibmFtZSI6IkRlbW8iLCJ2ZXJzaW9u")
+    s.push("IjoiMS4wLjAiLCJidWlsZCI6MX0sImNhcGFiaWxpdGllcyI6bnVsbCwiYnl0ZWNvZGVWZXJzaW9uIjoiYmMtMSIs")
+    s.push("Im1pblJ1bnRpbWUiOiIwLjExLjAiLCJjcmVhdGVkQXQiOjEsImNlcnRpZmljYXRlIjp7ImJvZHkiOiIiLCJzaWdu")
+    s.push("ZXIiOiIiLCJzaWduYXR1cmUiOiIifSwiZmlsZXMiOlt7InBhdGgiOiJidW5kbGUuanMiLCJraW5kIjoic291cmNl")
+    s.push("Iiwib2Zmc2V0IjowLCJzaXplIjoyMzIsInNoYTI1NiI6Ijg0ZTY0MmEyYzE2NGE2OTFiZmUzYjQ0YzE3MTIwNTQ5")
+    s.push("NjA1OTA0MjkyOWFlNjZiZWQ0YjZjMGZmNzNkZjc3OGQifV19ZXhwb3J0IGNvbnN0IGZvcm1hdDIgPSB0cnVlOwpl")
+    s.push("eHBvcnQgY29uc3QgZm9ybWF0MiA9IHRydWU7CmV4cG9ydCBjb25zdCBmb3JtYXQyID0gdHJ1ZTsKZXhwb3J0IGNv")
+    s.push("bnN0IGZvcm1hdDIgPSB0cnVlOwpleHBvcnQgY29uc3QgZm9ybWF0MiA9IHRydWU7CmV4cG9ydCBjb25zdCBmb3Jt")
+    s.push("YXQyID0gdHJ1ZTsKZXhwb3J0IGNvbnN0IGZvcm1hdDIgPSB0cnVlOwpleHBvcnQgY29uc3QgZm9ybWF0MiA9IHRy")
+    s.push("dWU7CvDkiA2lBPksPa34GJQfPHhRUTziqxSmOLiSPBmgYb7sDcVI3zQ/sTodGNyl9c5zRM2mx8FMyGlEEHCNCwXs")
+    s.push("JAs=")
+    std.enc.base64_decode_vec(s, .Standard)?
+}
+
+priv fn f2_fixture_compressed() -> Vec<u8> fails { std.Malformed } {
+    let s: str = ""
+    s.push("TlNIUAIAAQBiAQAAeyJhcHAiOnsiaWQiOiJjb20uZXhhbXBsZS5kZW1vIiwibmFtZSI6IkRlbW8iLCJ2ZXJzaW9u")
+    s.push("IjoiMS4wLjAiLCJidWlsZCI6MX0sImNhcGFiaWxpdGllcyI6bnVsbCwiYnl0ZWNvZGVWZXJzaW9uIjoiYmMtMSIs")
+    s.push("Im1pblJ1bnRpbWUiOiIwLjExLjAiLCJjcmVhdGVkQXQiOjEsImNlcnRpZmljYXRlIjp7ImJvZHkiOiIiLCJzaWdu")
+    s.push("ZXIiOiIiLCJzaWduYXR1cmUiOiIifSwiZmlsZXMiOlt7InBhdGgiOiJidW5kbGUuanMiLCJraW5kIjoic291cmNl")
+    s.push("Iiwib2Zmc2V0IjowLCJzaXplIjoyMzIsInNoYTI1NiI6Ijg0ZTY0MmEyYzE2NGE2OTFiZmUzYjQ0YzE3MTIwNTQ5")
+    s.push("NjA1OTA0MjkyOWFlNjZiZWQ0YjZjMGZmNzNkZjc3OGQifV19KLUv/SDoLQEA8GV4cG9ydCBjb25zdCBmb3JtYXQy")
+    s.push("ID0gdHJ1ZTsKZQEAHgGlnPDkiA2lBPksPa34GJQfPHhRUTziqxSmOLiSPBmgYb7sDcVI3zQ/sTodGNyl9c5zRM2m")
+    s.push("x8FMyGlEEHCNCwXsJAs=")
+    std.enc.base64_decode_vec(s, .Standard)?
+}
+
+test "format 2 raw handoff carries exact signed bytes and verifies in context v2" {
+    provide { Sodium, Zstd } {
+        let key = SecretKey.from_base64(F2_SEED_B64)?
+        let public_key = PublicKey.from_base64(F2_PUBLIC_B64)?
+        assert public_key == key.public()
+        let source: str = "export const answer = 42;\n"
+        let header: str = f2_base_header(source)
+        let header_bytes: [u8] = header
+        let payload: [u8] = source
+        let signed: Vec<u8> = f2_signed_bytes(header_bytes, payload)
+        let signature: [u8; 64] = key.sign(PACKAGE_CONTEXT_V2, signed.view_of())
+        let package: Vec<u8> = f2_package(signed.view_of(), signature)
+        let parsed = parse_format2(package.view_of())?
+        assert parsed.header.app.id == "com.example.demo"
+        assert parsed.header.app.name == "Demo"
+        assert parsed.header.app.version == "1.0.0"
+        assert parsed.header.app.build == 1
+        assert parsed.header.min_runtime() == "0.11.0"
+        assert parsed.header.bytecode_version == "bc-1"
+        assert parsed.header.files.len() == 1
+        assert parsed.header.files[0].path == "bundle.js"
+        assert parsed.header.files[0].kind is .Some(.Source)
+        assert parsed.handoff.context == PACKAGE_CONTEXT_V2
+        assert parsed.handoff.context == "nsh-package-v2"
+        assert parsed.handoff.format == FORMAT_2
+        assert parsed.handoff.flags == 0u16
+        assert parsed.handoff.signed_bytes.len() == signed.len()
+        assert parsed.handoff.signed_bytes.view_of() == signed.view_of()
+        assert std.enc.hex_str(parsed.handoff.signature[0..64]) == std.enc.hex_str(signature[0..64])
+        assert public_key.verify(parsed.handoff.context, parsed.handoff.signed_bytes, parsed.handoff.signature[0..64])
+        assert !public_key.verify(PACKAGE_CONTEXT_V1, parsed.handoff.signed_bytes, parsed.handoff.signature[0..64])
+        let content = select_content(parsed, "bc-1")?
+        assert content.source == source
+        assert content.bytecode is .None
+        assert content.source_map is .None
+        assert content.assets.len() == 0u64
+        assert content.ignored.len() == 0u64
+    }
+}
+
+test "format 2 compressed package shares signed bytes, header and identity with raw" {
+    provide { Sodium, Zstd } {
+        let key = SecretKey.from_base64(F2_SEED_B64)?
+        let public_key = PublicKey.from_base64(F2_PUBLIC_B64)?
+        let source: str = f2_repeated_source(64u64)
+        let header: str = f2_base_header(source)
+        let header_bytes: [u8] = header
+        let payload: [u8] = source
+        let raw_signed: Vec<u8> = f2_signed_bytes(header_bytes, payload)
+        let signature: [u8; 64] = key.sign(PACKAGE_CONTEXT_V2, raw_signed.view_of())
+        let raw: Vec<u8> = f2_package(raw_signed.view_of(), signature)
+        let compressed: Vec<u8> = compress(raw.view_of())?
+        assert compressed.len() < raw.len()
+        assert std.bytes.load_u16_le(compressed.view_of(), 4u64) == FORMAT_2
+        assert std.bytes.load_u16_le(compressed.view_of(), 6u64) == FLAG_ZSTD
+        assert compressed[6] == 1u8 && compressed[7] == 0u8
+
+        let parsed = parse_format2(compressed.view_of())?
+        assert parsed.handoff.context == PACKAGE_CONTEXT_V2
+        assert parsed.handoff.format == FORMAT_2
+        assert parsed.handoff.flags == 0u16
+        assert parsed.handoff.signed_bytes.view_of() == raw_signed.view_of()
+        assert std.enc.hex_str(parsed.handoff.signature[0..64]) == std.enc.hex_str(signature[0..64])
+        assert public_key.verify(parsed.handoff.context, parsed.handoff.signed_bytes, parsed.handoff.signature[0..64])
+        let content = select_content(parsed, "bc-1")?
+        assert content.source == source
+
+        // Raw and compressed encodings have the same identity and raw size.
+        let decoded: Vec<u8> = decompress(compressed.view_of())?
+        assert decoded.view_of() == raw.view_of()
+        assert f2_hash(decoded.view_of()) == f2_hash(raw.view_of())
+        assert raw_size(compressed.view_of())? == raw.len()
+        assert raw_size(raw.view_of())? == raw.len()
+
+        // Converting either way is stable; compression keeps the header exact.
+        let compressed_again: Vec<u8> = compress(raw.view_of())?
+        assert compressed_again.view_of() == compressed.view_of()
+        let compressed_same: Vec<u8> = compress(compressed.view_of())?
+        assert compressed_same.view_of() == compressed.view_of()
+        let decoded_raw: Vec<u8> = decompress(raw.view_of())?
+        assert decoded_raw.view_of() == raw.view_of()
+        let header_len: u64 = std.bytes.load_u32_le(raw.view_of(), 8u64).to_u64()
+        let raw_header: [u8] = raw.view_of()[PACKAGE_PREFIX..PACKAGE_PREFIX + header_len]
+        let compressed_header: [u8] = compressed.view_of()[PACKAGE_PREFIX..PACKAGE_PREFIX + header_len]
+        assert raw_header == compressed_header
+        let raw_parsed = parse_format2(decoded_raw.view_of())?
+        assert raw_parsed.handoff.signed_bytes.view_of() == raw_signed.view_of()
+    }
+}
+
+test "format 2 empty source compresses, decompresses and parses" {
+    provide { Zstd } {
+        let header: str = f2_base_header("")
+        let payload: [u8] = []
+        let zeros: [u8; 64] = f2_zeros()
+        let raw: Vec<u8> = f2_pack(header, payload, zeros)
+        let compressed: Vec<u8> = compress(raw.view_of())?
+        assert std.bytes.load_u16_le(compressed.view_of(), 6u64) == FLAG_ZSTD
+        let parsed = parse_format2(compressed.view_of())?
+        assert parsed.header.files.len() == 1
+        assert parsed.handoff.flags == 0u16
+        assert parsed.handoff.signed_bytes.view_of() == raw.view_of()[0..raw.len() - SIGNATURE_SIZE]
+        let content = select_content(parsed, "bc-1")?
+        assert content.source == ""
+        let decoded: Vec<u8> = decompress(compressed.view_of())?
+        assert decoded.view_of() == raw.view_of()
+        assert raw_size(compressed.view_of())? == raw.len()
+    }
+}
+
+test "format 2 parsing is unverified until the host authenticates the handoff" {
+    provide { Sodium, Zstd } {
+        let key = SecretKey.from_base64(F2_SEED_B64)?
+        let public_key = key.public()
+        let source: str = "1"
+        let header: str = f2_base_header(source)
+        let payload: [u8] = source
+        let zeros: [u8; 64] = f2_zeros()
+        let package: Vec<u8> = f2_pack(header, payload, zeros)
+        let parsed = parse_format2(package.view_of())?
+        assert parsed.header.app.id == "com.example.demo"
+        assert !public_key.verify(parsed.handoff.context, parsed.handoff.signed_bytes, parsed.handoff.signature[0..64])
+
+        let signed: Vec<u8> = f2_signed_bytes(header, payload)
+        let signature: [u8; 64] = key.sign(PACKAGE_CONTEXT_V2, signed.view_of())
+        let forged: Vec<u8> = f2_package(signed.view_of(), signature)
+        let last: u64 = forged.len() - 1u64
+        forged[last] = forged[last] ^ 1u8
+        let forged_parsed = parse_format2(forged.view_of())?
+        assert !public_key.verify(forged_parsed.handoff.context, forged_parsed.handoff.signed_bytes, forged_parsed.handoff.signature[0..64])
+        // Changing signed header bytes keeps the structure valid but fails
+        // authentication because the signature covers the exact header bytes.
+        let changed_header: str = header.replace("\"createdAt\":1", "\"createdAt\":2")
+        let changed: Vec<u8> = f2_pack(changed_header, payload, signature)
+        let changed_parsed = parse_format2(changed.view_of())?
+        assert changed_parsed.handoff.signed_bytes.view_of() != signed.view_of()
+        assert !public_key.verify(changed_parsed.handoff.context, changed_parsed.handoff.signed_bytes, changed_parsed.handoff.signature[0..64])
+    }
+}
+
+test "format 2 container rejects unsupported formats, flags and header bounds" {
+    provide { Zstd } {
+        let source: str = "1"
+        let header: str = f2_base_header(source)
+        let payload: [u8] = source
+        let zeros: [u8; 64] = f2_zeros()
+        let good: Vec<u8> = f2_pack(header, payload, zeros)
+        assert f2_err(good.view_of()) == ""
+
+        assert f2_err(b"") == "bad magic"
+        assert f2_err(b"NSHP") == "bad magic"
+        let bad_magic: [u8] = [0u8; 76]
+        assert f2_err(bad_magic) == "bad magic"
+        let bad_magic_byte: Vec<u8> = good.clone()
+        bad_magic_byte[0] = 'X'
+        assert f2_err(bad_magic_byte.view_of()) == "bad magic"
+
+        let format_3: Vec<u8> = good.clone()
+        format_3[4] = 3u8
+        format_3[5] = 0u8
+        assert f2_err(format_3.view_of()).contains("format 3")
+        assert f2_parse_error(format_3.view_of()).contains("format 3")
+
+        let format_1: Vec<u8> = good.clone()
+        format_1[4] = 1u8
+        format_1[5] = 0u8
+        assert f2_err(format_1.view_of()).contains("format 1")
+
+        for flag_byte in [2u8, 3u8, 0x80u8] {
+            let other: Vec<u8> = good.clone()
+            other[6] = flag_byte
+            other[7] = 0u8
+            assert f2_err(other.view_of()).contains("flags")
+            assert f2_parse_error(other.view_of()).contains("flags")
+        }
+        for flag_byte in [2u8, 3u8, 0x80u8] {
+            let other: Vec<u8> = good.clone()
+            other[6] = 0u8
+            other[7] = flag_byte
+            assert f2_err(other.view_of()).contains("flags")
+        }
+
+        // Header length beyond MAX_HEADER or the bytes present is refused.
+        let too_big_prefix = f2_prefix(FORMAT_2, 0u16, (MAX_HEADER + 1u64).to_u32())
+        too_big_prefix.push_bytes(zeros)
+        assert f2_err(too_big_prefix.view_of()) == "header length out of range"
+        let out_of_range_prefix = f2_prefix(FORMAT_2, 0u16, 100u32)
+        out_of_range_prefix.push_bytes(zeros)
+        assert f2_err(out_of_range_prefix.view_of()) == "header length out of range"
+
+        // Format 2 passed to the format 1 parser is refused too.
+        let as_format_1: str = try {
+            let _ = parse_format1(good.view_of())?
+            ""
+        } catch {
+            FormatError.Format { message } => message,
+            FormatError.Integrity { path } => "integrity:${path}",
+        }
+        assert as_format_1.contains("format 2")
+    }
+}
+
+test "format 2 parse_package dispatches format 1 with its own context and flags" {
+    provide { Zstd } {
+        let source: str = "1"
+        let header: str = f2_base_header(source)
+        let header_bytes: [u8] = header
+        let payload: [u8] = source
+        let signed: Vec<u8> = f2_signed_format(FORMAT_1, header_bytes, payload, 0x8001u16)
+        let package: Vec<u8> = f2_package(signed.view_of(), f2_zeros())
+        let parsed = parse_package(package.view_of())?
+        assert parsed.handoff.context == PACKAGE_CONTEXT_V1
+        assert parsed.handoff.format == FORMAT_1
+        assert parsed.handoff.flags == 0x8001u16
+        assert parsed.handoff.signed_bytes.view_of() == signed.view_of()
+        let content = select_content(parsed, "bc-1")?
+        assert content.source == source
+        assert raw_size(package.view_of())? == package.len()
+        let same: Vec<u8> = decompress(package.view_of())?
+        assert same.view_of() == package.view_of()
+        assert f2_compress_error(package.view_of()).contains("before")
+    }
+}
+
+test "format 2 raw package validates tiling, hashes, source and critical fields" {
+    provide { Zstd } {
+        let source: str = "1"
+        let header: str = f2_base_header(source)
+        let payload: [u8] = source
+        let zeros: [u8; 64] = f2_zeros()
+        let good: Vec<u8> = f2_pack(header, payload, zeros)
+        assert f2_err(good.view_of()) == ""
+
+        let extra_payload: Vec<u8> = f2_pack(header, b"1hidden", zeros)
+        assert f2_err(extra_payload.view_of()) == "the file table does not match the data"
+        let mismatched: Vec<u8> = f2_pack(header, b"2", zeros)
+        assert f2_err(mismatched.view_of()) == "integrity:bundle.js"
+
+        let asset_entry: str = f2_entry("dot.png", "asset", 0u64, 1u64, f2_hash(b"x"))
+        let no_source_header: str = f2_header_with("", "[${asset_entry}]")
+        let no_source: Vec<u8> = f2_pack(no_source_header, b"x", zeros)
+        assert f2_err(no_source.view_of()) == "no bundle source"
+
+        let bad_source: [u8] = [0xffu8]
+        let bad_entry: str = f2_entry("bundle.js", "source", 0u64, 1u64, f2_hash(bad_source))
+        let bad_header: str = f2_header_with("", "[${bad_entry}]")
+        let bad_source_pack: Vec<u8> = f2_pack(bad_header, bad_source, zeros)
+        assert f2_err(bad_source_pack.view_of()) == "source is not UTF-8"
+
+        let unknown_entry: str = f2_entry("extra.bin", "chunk", 1u64, 1u64, f2_hash(b"x"))
+        let unknown_header: str = f2_header_with(",\"future\":1", "[${f2_source_entry(source, 0u64)},${unknown_entry}]")
+        let unknown_pack: Vec<u8> = f2_pack(unknown_header, b"1x", zeros)
+        let unknown_parsed = parse_format2(unknown_pack.view_of())?
+        assert unknown_parsed.header.unknown_fields == ["future"]
+        let unknown_content = select_content(unknown_parsed, "bc-1")?
+        assert unknown_content.source == source
+        assert unknown_content.ignored == ["header field `future`", "file `extra.bin`"]
+
+        let critical_header: str = f2_header_with(",\"future\":1,\"critical\":[\"future\"]", "[${f2_source_entry(source, 0u64)}]")
+        let critical_pack: Vec<u8> = f2_pack(critical_header, payload, zeros)
+        assert f2_err(critical_pack.view_of()).contains("`future`")
+    }
+}
+
+test "format 2 compressed package validates frame header, decompressed content and bounds" {
+    provide { Zstd } {
+        let source: str = "hello"
+        let header: str = f2_base_header(source)
+        let payload: [u8] = source
+        let zeros: [u8; 64] = f2_zeros()
+        let frame: Vec<u8> = zstd_frame(payload)?
+        let good: Vec<u8> = f2_pack_flags(header, frame.view_of(), FLAG_ZSTD, zeros)
+        let parsed = parse_format2(good.view_of())?
+        assert parsed.handoff.context == PACKAGE_CONTEXT_V2
+        assert parsed.handoff.flags == 0u16
+        let content = select_content(parsed, "bc-1")?
+        assert content.source == source
+
+        // Another content of the same size fails its file hash.
+        let other_frame: Vec<u8> = zstd_frame(b"world")?
+        let other: Vec<u8> = f2_pack_flags(header, other_frame.view_of(), FLAG_ZSTD, zeros)
+        assert f2_err(other.view_of()) == "integrity:bundle.js"
+
+        // A frame of another size fails its header size check.
+        let bigger_frame: Vec<u8> = zstd_frame(b"hello!")?
+        let bigger: Vec<u8> = f2_pack_flags(header, bigger_frame.view_of(), FLAG_ZSTD, zeros)
+        assert f2_err(bigger.view_of()).contains("another size")
+
+        // Not a frame, legacy magic, trailing bytes and two frames are refused.
+        let not_frame: Vec<u8> = f2_pack_flags(header, b"not a zstd frame", FLAG_ZSTD, zeros)
+        assert f2_err(not_frame.view_of()) == "the payload is not a zstd frame"
+        let legacy_frame: Vec<u8> = frame.clone()
+        legacy_frame[0] = 0x27u8
+        let legacy: Vec<u8> = f2_pack_flags(header, legacy_frame.view_of(), FLAG_ZSTD, zeros)
+        assert f2_err(legacy.view_of()) == "the payload is not a zstd frame"
+        let trailing_frame: Vec<u8> = frame.clone()
+        trailing_frame.push_byte(0x78u8)
+        let trailing: Vec<u8> = f2_pack_flags(header, trailing_frame.view_of(), FLAG_ZSTD, zeros)
+        assert f2_err(trailing.view_of()).contains("not one zstd frame")
+        let second_frame: Vec<u8> = zstd_frame(b"")?
+        let two_frames: Vec<u8> = frame.clone()
+        two_frames.push_bytes(second_frame.view_of())
+        let two: Vec<u8> = f2_pack_flags(header, two_frames.view_of(), FLAG_ZSTD, zeros)
+        assert f2_err(two.view_of()).contains("not one zstd frame")
+
+        // A frame needing a window larger than 8 MiB is refused before decoding.
+        let wide: [u8] = [
+            0x28u8, 0xb5u8, 0x2fu8, 0xfdu8, 0x80u8, 0x69u8, 5u8, 0u8, 0u8, 0u8,
+        ]
+        let wide_pack: Vec<u8> = f2_pack_flags(header, wide, FLAG_ZSTD, zeros)
+        assert f2_err(wide_pack.view_of()).contains("window")
+
+        // A frame that does not record its size is refused from its header.
+        let unsized: [u8] = [
+            0x28u8, 0xb5u8, 0x2fu8, 0xfdu8, 0x00u8, 0x68u8, 0x9du8, 0u8, 0u8, 0x68u8,
+            0x68u8, 0x65u8, 0x6cu8, 0x6cu8, 0x6fu8, 0x20u8, 0x77u8, 0x6fu8, 0x72u8, 0x6cu8,
+            0x64u8, 0x20u8, 0x0au8, 0x01u8, 0u8, 0xafu8, 0x4bu8, 0x12u8,
+        ]
+        let unsized_pack: Vec<u8> = f2_pack_flags(header, unsized, FLAG_ZSTD, zeros)
+        assert f2_err(unsized_pack.view_of()).contains("does not record its size")
+
+        // Compressed invalid source UTF-8 still fails after decompression.
+        let invalid_frame: Vec<u8> = zstd_frame([0xffu8])?
+        let invalid_entry: str = f2_entry("bundle.js", "source", 0u64, 1u64, f2_hash([0xffu8]))
+        let invalid_header: str = f2_header_with("", "[${invalid_entry}]")
+        let invalid_pack: Vec<u8> = f2_pack_flags(invalid_header, invalid_frame.view_of(), FLAG_ZSTD, zeros)
+        assert f2_err(invalid_pack.view_of()) == "source is not UTF-8"
+
+        // The file table's declared size is bounded before decompression.
+        let bomb_entry: str = f2_entry("bundle.js", "source", 0u64, MAX_PAYLOAD + 1u64, f2_hash(b"x"))
+        let bomb_header: str = f2_header_with("", "[${bomb_entry}]")
+        let small_frame: Vec<u8> = zstd_frame(b"x")?
+        let bomb: Vec<u8> = f2_pack_flags(bomb_header, small_frame.view_of(), FLAG_ZSTD, zeros)
+        assert f2_err(bomb.view_of()).contains("more than")
+        assert f2_raw_size_error(bomb.view_of()).contains("more than")
+
+        let overflow_entry: str = f2_entry("extra.bin", "asset", 1u64, std.u64.MAX, "")
+        let overflow_header: str = f2_header_with(
+            "",
+            "[${f2_source_entry(source, 0u64)},${overflow_entry}]",
+        )
+        let overflow: Vec<u8> = f2_pack_flags(overflow_header, small_frame.view_of(), FLAG_ZSTD, zeros)
+        assert f2_err(overflow.view_of()).contains("more than")
+
+        // raw_size reads the declared size from the header without decoding.
+        let declared_header_len: u64 = std.bytes.load_u32_le(good.view_of(), 8u64).to_u64()
+        let expected_raw_size: u64 = PACKAGE_PREFIX + declared_header_len + SIGNATURE_SIZE + payload.len
+        assert raw_size(good.view_of())? == expected_raw_size
+        assert f2_raw_size_error(b"NSHP not a package").len() > 0u64
+    }
+}
+
+test "format 2 compression refuses format 1 and preserves malformed failures" {
+    provide { Zstd } {
+        let source: str = "1"
+        let header: str = f2_base_header(source)
+        let header_bytes: [u8] = header
+        let payload: [u8] = source
+        let signed: Vec<u8> = f2_signed_format(FORMAT_1, header_bytes, payload, 0u16)
+        let package: Vec<u8> = f2_package(signed.view_of(), f2_zeros())
+        assert f2_compress_error(package.view_of()).contains("before")
+
+        let malformed: Vec<u8> = f2_pack_flags(header, payload, FLAG_ZSTD, f2_zeros())
+        assert f2_err(malformed.view_of()).len() > 0u64
+        assert f2_compress_error(malformed.view_of()).len() > 0u64
+    }
+}
+
+test "format 2 fixture produced outside Blood parses, verifies and decompresses" {
+    provide { Sodium, Zstd } {
+        let raw: Vec<u8> = f2_fixture_raw()?
+        let compressed: Vec<u8> = f2_fixture_compressed()?
+        let public_key = PublicKey.from_base64(F2_PUBLIC_B64)?
+        let parsed = parse_format2(compressed.view_of())?
+        assert parsed.header.app.id == "com.example.demo"
+        assert parsed.header.min_runtime() == "0.11.0"
+        assert parsed.handoff.context == PACKAGE_CONTEXT_V2
+        assert parsed.handoff.format == FORMAT_2
+        assert parsed.handoff.flags == 0u16
+        assert parsed.handoff.signed_bytes.view_of() == raw.view_of()[0..raw.len() - SIGNATURE_SIZE]
+        assert public_key.verify(parsed.handoff.context, parsed.handoff.signed_bytes, parsed.handoff.signature[0..64])
+        let content = select_content(parsed, "bc-1")?
+        assert content.source.len() == 232u64
+        assert content.source.starts_with("export const format2 = true;\n")
+        let decoded: Vec<u8> = decompress(compressed.view_of())?
+        assert decoded.view_of() == raw.view_of()
+        assert raw_size(compressed.view_of())? == raw.len()
+    }
+}
+
+test "format 2 compressed package selects bytecode, source map and assets by version" {
+    provide { Zstd } {
+        let payload: Vec<u8> = []
+        let source: [u8] = "1"
+        let off_source: u64 = payload.len()
+        payload.push_bytes(source)
+        let bytecode: [u8] = [0x1cu8, 0x02u8, 0x03u8]
+        let off_bytecode: u64 = payload.len()
+        payload.push_bytes(bytecode)
+        let map: str = "{\"version\":3}"
+        let map_bytes: [u8] = map
+        let off_map: u64 = payload.len()
+        payload.push_bytes(map_bytes)
+        let asset: [u8] = [0x89u8, 0x50u8]
+        let off_asset: u64 = payload.len()
+        payload.push_bytes(asset)
+        let extra: [u8] = "x"
+        let off_extra: u64 = payload.len()
+        payload.push_bytes(extra)
+
+        let e_source: str = f2_entry("bundle.js", "source", off_source, source.len, f2_hash(source))
+        let e_bytecode: str = f2_entry("bundle.nshc", "bytecode", off_bytecode, bytecode.len, f2_hash(bytecode))
+        let e_map: str = f2_entry("bundle.js.map", "sourceMap", off_map, map_bytes.len, f2_hash(map_bytes))
+        let e_asset: str = f2_entry("dot.png", "asset", off_asset, asset.len, f2_hash(asset))
+        let e_extra: str = f2_entry("extra.bin", "chunk", off_extra, extra.len, f2_hash(extra))
+        let header: str = f2_header_with(
+            ",\"future\":true",
+            "[${e_source},${e_bytecode},${e_map},${e_asset},${e_extra}]",
+        )
+        let raw: Vec<u8> = f2_pack(header, payload.view_of(), f2_zeros())
+        let compressed: Vec<u8> = compress(raw.view_of())?
+        let parsed = parse_format2(compressed.view_of())?
+        let content = select_content(parsed, "bc-1")?
+        assert content.source == "1"
+        let selected_bytecode: Vec<u8> = match content.bytecode {
+            .Some(bytes) => bytes,
+            .None => fail FormatError.Format { message: "bytecode missing" },
+        }
+        assert selected_bytecode.view_of() == bytecode
+        let selected_map: str = match content.source_map {
+            .Some(text) => text,
+            .None => fail FormatError.Format { message: "source map missing" },
+        }
+        assert selected_map == map
+        assert content.assets.len() == 1u64
+        assert content.assets[0].0 == "dot.png"
+        assert content.assets[0].1.view_of() == asset
+        assert content.ignored == ["header field `future`", "file `extra.bin`"]
+
+        let other_parsed = parse_format2(compressed.view_of())?
+        let other = select_content(other_parsed, "bc-other")?
+        assert other.source == "1"
+        assert other.bytecode is .None
+        assert other.assets.len() == 1u64
+    }
+}
