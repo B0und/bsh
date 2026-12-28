@@ -995,3 +995,81 @@ globalThis.parts = { items, host, made: () => made };
         assert cx.text(dom_test_global(cx, "madeText")) == "4"
     }
 }
+
+test "dynamic reconciliation keeps the sibling following its old range" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        dom_test_install(cx)
+        cx.eval(r#"
+import { mount, signal } from "nsh";
+import { append, element, insert } from "nsh:rt";
+const current = signal([]);
+let host;
+let a;
+let b;
+let c;
+let footer;
+function App() {
+  host = element("view");
+  a = element("view");
+  b = element("view");
+  c = element("view");
+  footer = element("text");
+  current.set([a]);
+  insert(host, () => current());
+  append(host, footer);
+  return host;
+}
+mount(() => App());
+globalThis.parts = { host, a, b, c, footer, current };
+"#)?
+        let parts = dom_test_global(cx, "parts")
+        let host = Native.node_id(cx, cx.get(parts, "host"))
+        let a = Native.node_id(cx, cx.get(parts, "a"))
+        let b = Native.node_id(cx, cx.get(parts, "b"))
+        let c = Native.node_id(cx, cx.get(parts, "c"))
+        let footer = Native.node_id(cx, cx.get(parts, "footer"))
+        let before = dom_test_children(cx, host)
+        assert before.len() == 2
+        assert before[0] == a
+        assert before[1] == footer
+        Native.truncate(cx, Native.get(cx, STATE, "ops"), 0)
+        cx.eval("globalThis.parts.current.set([globalThis.parts.a, globalThis.parts.b])")?
+        let after = dom_test_children(cx, host)
+        assert after.len() == 3
+        assert after[0] == a
+        assert after[1] == b
+        assert after[2] == footer
+        assert dom_has_node(cx, a)
+        assert dom_test_ops_len(cx) == 1
+        assert dom_test_tag_at(cx, 0) == "insert"
+        Native.truncate(cx, Native.get(cx, STATE, "ops"), 0)
+        cx.eval("globalThis.parts.current.set([globalThis.parts.b, globalThis.parts.a])")?
+        let swapped = dom_test_children(cx, host)
+        assert swapped.len() == 3
+        assert swapped[0] == b
+        assert swapped[1] == a
+        assert swapped[2] == footer
+        assert dom_has_node(cx, a)
+        assert dom_has_node(cx, b)
+        assert dom_test_ops_len(cx) == 1
+        assert dom_test_tag_at(cx, 0) == "insert"
+        Native.truncate(cx, Native.get(cx, STATE, "ops"), 0)
+        cx.eval(r#"
+globalThis.parts.current.set([
+  globalThis.parts.b, globalThis.parts.a, globalThis.parts.c,
+])
+"#)?
+        let grown = dom_test_children(cx, host)
+        assert grown.len() == 4
+        assert grown[0] == b
+        assert grown[1] == a
+        assert grown[2] == c
+        assert grown[3] == footer
+        assert dom_test_ops_len(cx) == 1
+        assert dom_test_tag_at(cx, 0) == "insert"
+    }
+}

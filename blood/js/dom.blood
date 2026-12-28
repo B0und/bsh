@@ -997,105 +997,374 @@ priv fn dom_materialize(cx: Cx, items: Vec<DomItem>, reuse: u32) -> Option<Vec<u
     .Some(ids)
 }
 
+/// Writes the order held by a local child linked list (node 0 is the
+/// sentinel whose next is the first child and previous is the last).
+priv fn dom_list_write(cx: Cx, parent: u32, next: Map<u32, u32>) needs { Native } {
+    let out_ids: Vec<u32> = []
+    let cursor: u32 = 0
+    match next.lookup(0) {
+        .Some(first) => { cursor = first }
+        .None => {}
+    }
+    let guard: u32 = 0
+    while cursor != 0 && guard < DOM_MAX_NODE_ID {
+        out_ids.push(cursor)
+        match next.lookup(cursor) {
+            .Some(value) => { cursor = value }
+            .None => { cursor = 0 }
+        }
+        guard += 1
+    }
+    dom_write_children(cx, parent, out_ids)
+}
+
+/// Inserts or moves `id` before `before` (0 appends) in one parent's
+/// reconciled child list, emitting the insert op only when it moves.
+priv fn dom_list_insert(
+    cx: Cx, parent: u32, id: u32, before: u32,
+    mut next: Map<u32, u32>, mut prev: Map<u32, u32>,
+) -> u32 needs { Native } {
+    if !dom_has_node(cx, parent) || !dom_has_node(cx, id) {
+        return Native.raise(cx, "nsh: not a node")
+    }
+    if id == parent || dom_is_ancestor(cx, id, parent) {
+        return Native.raise(cx, "nsh: a node cannot be inserted into itself")
+    }
+    if before == id {
+        return 0
+    }
+    let anchor: u32 = 0
+    if before != 0 && next.lookup(before).is_some() {
+        anchor = before
+    }
+    if next.lookup(id).is_some() {
+        let cur_next: u32 = 0
+        match next.lookup(id) {
+            .Some(value) => { cur_next = value }
+            .None => {}
+        }
+        if cur_next == anchor {
+            return 0
+        }
+        let old_prev: u32 = 0
+        let old_next: u32 = 0
+        match prev.lookup(id) {
+            .Some(value) => { old_prev = value }
+            .None => {}
+        }
+        match next.lookup(id) {
+            .Some(value) => { old_next = value }
+            .None => {}
+        }
+        next.insert(old_prev, old_next)
+        prev.insert(old_next, old_prev)
+        let _ = next.remove(id)
+        let _ = prev.remove(id)
+    } else {
+        if dom_parent(cx, id) != 0 {
+            dom_detach(cx, id)
+        }
+    }
+    if anchor != 0 {
+        let anchor_prev: u32 = 0
+        match prev.lookup(anchor) {
+            .Some(value) => { anchor_prev = value }
+            .None => {}
+        }
+        prev.insert(id, anchor_prev)
+        next.insert(id, anchor)
+        next.insert(anchor_prev, id)
+        prev.insert(anchor, id)
+    } else {
+        let last: u32 = 0
+        match prev.lookup(0) {
+            .Some(value) => { last = value }
+            .None => {}
+        }
+        prev.insert(id, last)
+        next.insert(id, 0)
+        next.insert(last, id)
+        prev.insert(0, id)
+    }
+    dom_set_parent(cx, id, parent)
+    dom_emit(cx, "insert", parent, cx.num(id), cx.num(anchor))
+    0
+}
+
+priv fn dom_list_detach(
+    cx: Cx, parent: u32, id: u32,
+    mut next: Map<u32, u32>, mut prev: Map<u32, u32>,
+) needs { Native } {
+    if !dom_has_node(cx, parent) || !dom_has_node(cx, id)
+        || dom_parent(cx, id) != parent
+    {
+        return
+    }
+    if next.lookup(id).is_some() {
+        let old_prev: u32 = 0
+        let old_next: u32 = 0
+        match prev.lookup(id) {
+            .Some(value) => { old_prev = value }
+            .None => {}
+        }
+        match next.lookup(id) {
+            .Some(value) => { old_next = value }
+            .None => {}
+        }
+        next.insert(old_prev, old_next)
+        prev.insert(old_next, old_prev)
+        let _ = next.remove(id)
+        let _ = prev.remove(id)
+    }
+    dom_set_parent(cx, id, 0)
+    dom_emit(cx, "remove", parent, cx.num(id), cx.num(0))
+}
+
+priv fn dom_list_delete(
+    cx: Cx, parent: u32, id: u32,
+    mut next: Map<u32, u32>, mut prev: Map<u32, u32>,
+) needs { Native } {
+    if !dom_has_node(cx, parent) || !dom_has_node(cx, id)
+        || dom_parent(cx, id) != parent
+    {
+        return
+    }
+    if next.lookup(id).is_some() {
+        let old_prev: u32 = 0
+        let old_next: u32 = 0
+        match prev.lookup(id) {
+            .Some(value) => { old_prev = value }
+            .None => {}
+        }
+        match next.lookup(id) {
+            .Some(value) => { old_next = value }
+            .None => {}
+        }
+        next.insert(old_prev, old_next)
+        prev.insert(old_next, old_prev)
+        let _ = next.remove(id)
+        let _ = prev.remove(id)
+    }
+    dom_set_parent(cx, id, 0)
+    dom_emit(cx, "remove", parent, cx.num(id), cx.num(0))
+    dom_emit(cx, "delete", id, cx.num(0), cx.num(0))
+    dom_clear_subtree(cx, id)
+}
+
+/// Solid's `reconcileArrays`: changes `parent`'s children from `old` to `new`
+/// (the nodes of one dynamic insert, before `marker`) with common
+/// prefix/suffix matching, an indexed changed middle and few moves. The
+/// child list is rewritten once; nodes outside the old range keep their place.
 priv fn dom_reconcile(cx: Cx, parent: u32, old: Vec<u32>, new: Vec<u32>, marker: u32) -> u32 needs { Native } {
     let mark = Native.mark(cx)
     defer Native.release(cx, mark)
     let children = dom_read_children(cx, parent)
-    let i: u64 = 0
-    while i < old.len() {
-        let id = old[i]
-        if !new.contains(id) {
-            if dom_has_node(cx, parent) && dom_has_node(cx, id)
-                && dom_parent(cx, id) == parent
-            {
-                let pos: u64 = children.len()
-                let k: u64 = 0
-                while k < children.len() {
-                    if children[k] == id {
-                        pos = k
-                        break
-                    }
-                    k += 1
-                }
-                if pos < children.len() {
-                    let _ = children.remove_copy(pos) catch { std.NotFound { .. } => 0u32 }
-                }
-                dom_set_parent(cx, id, 0)
-                dom_emit(cx, "remove", parent, cx.num(id), cx.num(0))
-                dom_emit(cx, "delete", id, cx.num(0), cx.num(0))
-                dom_clear_subtree(cx, id)
-            }
-        }
-        i += 1
+    let next: Map<u32, u32> = Map.new()
+    let prev: Map<u32, u32> = Map.new()
+    let first: u32 = 0
+    let last: u32 = 0
+    if children.len() > 0 {
+        first = children[0]
+        last = children[children.len() - 1]
     }
-    let anchor: u32 = 0
-    if marker != 0 && dom_has_node(cx, marker) && dom_parent(cx, marker) == parent {
-        anchor = marker
+    next.insert(0, first)
+    prev.insert(0, last)
+    let ci: u64 = 0
+    while ci < children.len() {
+        let id = children[ci]
+        let next_id: u32 = 0
+        let prev_id: u32 = 0
+        if ci + 1 < children.len() {
+            next_id = children[ci + 1]
+        }
+        if ci > 0 {
+            prev_id = children[ci - 1]
+        }
+        next.insert(id, next_id)
+        prev.insert(id, prev_id)
+        ci += 1
     }
-    let k = new.len()
-    while k > 0 {
-        k -= 1
-        let id = new[k]
-        if !dom_has_node(cx, parent) || !dom_has_node(cx, id) {
-            dom_write_children(cx, parent, children)
-            return Native.raise(cx, "nsh: not a node")
+    let after: u32 = 0
+    if old.len() > 0 {
+        let old_last = old[old.len() - 1]
+        match next.lookup(old_last) {
+            .Some(sibling) => { after = sibling }
+            .None => {}
         }
-        if id == parent || dom_is_ancestor(cx, id, parent) {
-            dom_write_children(cx, parent, children)
-            return Native.raise(cx, "nsh: a node cannot be inserted into itself")
-        }
-        let at: u32 = anchor
-        if at != 0 && (at == id || !dom_has_node(cx, at) || dom_parent(cx, at) != parent) {
-            at = 0
-        }
-        let skip = false
-        if dom_parent(cx, id) == parent {
-            let pos: u64 = children.len()
-            let idx: u64 = 0
-            while idx < children.len() {
-                if children[idx] == id {
-                    pos = idx
-                    break
-                }
-                idx += 1
-            }
-            let next: u32 = 0
-            if pos + 1 < children.len() {
-                next = children[pos + 1]
-            }
-            if next == at {
-                skip = true
-            } else if pos < children.len() {
-                let _ = children.remove_copy(pos) catch { std.NotFound { .. } => 0u32 }
-            }
+    }
+    if after == 0 && marker != 0 && dom_has_node(cx, marker)
+        && dom_parent(cx, marker) == parent
+    {
+        after = marker
+    }
+    let fresh_set: Map<u32, bool> = Map.new()
+    let bi: u64 = 0
+    while bi < new.len() {
+        fresh_set.insert(new[bi], true)
+        bi += 1
+    }
+    let kept: Vec<u32> = []
+    let oi: u64 = 0
+    while oi < old.len() {
+        let id = old[oi]
+        if fresh_set.lookup(id).is_some() {
+            kept.push(id)
         } else {
-            if dom_parent(cx, id) != 0 {
-                dom_detach(cx, id)
-            }
+            dom_list_delete(cx, parent, id, mut next, mut prev)
         }
-        if skip {
-            anchor = id
+        oi += 1
+    }
+    if after != 0 && next.lookup(after).is_none() {
+        after = 0
+        if marker != 0 && dom_has_node(cx, marker)
+            && dom_parent(cx, marker) == parent
+        {
+            after = marker
+        }
+    }
+    let a = kept
+    let b = new
+    let b_len = b.len()
+    let a_start: u64 = 0
+    let b_start: u64 = 0
+    let a_end = a.len()
+    let b_end = b_len
+    let positions: Map<u32, u64> = Map.new()
+    let has_positions = false
+    while a_start < a_end || b_start < b_end {
+        if a_start < a_end && b_start < b_end && a[a_start] == b[b_start] {
+            a_start += 1
+            b_start += 1
             continue
         }
-        if at != 0 {
-            let pos: u64 = children.len()
-            let idx: u64 = 0
-            while idx < children.len() {
-                if children[idx] == at {
-                    pos = idx
-                    break
-                }
-                idx += 1
-            }
-            children.insert(pos, id) catch { std.NotFound { .. } => { children.push(id) } }
-        } else {
-            children.push(id)
+        while a_end > a_start && b_end > b_start
+            && a[a_end - 1] == b[b_end - 1]
+        {
+            a_end -= 1
+            b_end -= 1
         }
-        dom_set_parent(cx, id, parent)
-        dom_emit(cx, "insert", parent, cx.num(id), cx.num(at))
-        anchor = id
+        if a_end == a_start {
+            let target: u32 = 0
+            if b_end < b_len {
+                target = b[b_end]
+            } else {
+                target = after
+            }
+            while b_start < b_end {
+                let status = dom_list_insert(
+                    cx, parent, b[b_start], target, mut next, mut prev,
+                )
+                if status != 0 {
+                    dom_list_write(cx, parent, next)
+                    return status
+                }
+                b_start += 1
+            }
+        } else if b_end == b_start {
+            while a_start < a_end {
+                let id = a[a_start]
+                if !has_positions || positions.lookup(id).is_none() {
+                    dom_list_detach(cx, parent, id, mut next, mut prev)
+                }
+                a_start += 1
+            }
+        } else if a[a_start] == b[b_end - 1]
+            && b[b_start] == a[a_end - 1]
+        {
+            a_end -= 1
+            let node: u32 = 0
+            match next.lookup(a[a_end]) {
+                .Some(value) => { node = value }
+                .None => {}
+            }
+            let first_next: u32 = 0
+            match next.lookup(a[a_start]) {
+                .Some(value) => { first_next = value }
+                .None => {}
+            }
+            let status = dom_list_insert(
+                cx, parent, b[b_start], first_next, mut next, mut prev,
+            )
+            if status != 0 {
+                dom_list_write(cx, parent, next)
+                return status
+            }
+            b_start += 1
+            a_start += 1
+            b_end -= 1
+            let status2 = dom_list_insert(
+                cx, parent, b[b_end], node, mut next, mut prev,
+            )
+            if status2 != 0 {
+                dom_list_write(cx, parent, next)
+                return status2
+            }
+        } else {
+            if !has_positions {
+                has_positions = true
+                let mi: u64 = b_start
+                while mi < b_end {
+                    positions.insert(b[mi], mi)
+                    mi += 1
+                }
+            }
+            let found = positions.lookup(a[a_start])
+            match found {
+                .Some(index) if b_start < index && index < b_end => {
+                    let scan = a_start
+                    let sequence: u64 = 1
+                    loop {
+                        scan += 1
+                        if !(scan < a_end && scan < b_end) {
+                            break
+                        }
+                        match positions.lookup(a[scan]) {
+                            .Some(at) if at == index + sequence => {
+                                sequence += 1
+                            }
+                            _ => break
+                        }
+                    }
+                    if sequence > index - b_start {
+                        let node = a[a_start]
+                        while b_start < index {
+                            let status = dom_list_insert(
+                                cx, parent, b[b_start], node, mut next, mut prev,
+                            )
+                            if status != 0 {
+                                dom_list_write(cx, parent, next)
+                                return status
+                            }
+                            b_start += 1
+                        }
+                    } else {
+                        let status = dom_list_insert(
+                            cx, parent, b[b_start], a[a_start], mut next, mut prev,
+                        )
+                        if status != 0 {
+                            dom_list_write(cx, parent, next)
+                            return status
+                        }
+                        if positions.lookup(a[a_start]).is_none() {
+                            dom_list_detach(
+                                cx, parent, a[a_start], mut next, mut prev,
+                            )
+                        }
+                        b_start += 1
+                        a_start += 1
+                    }
+                }
+                .Some(_) => {
+                    a_start += 1
+                }
+                .None => {
+                    dom_list_detach(cx, parent, a[a_start], mut next, mut prev)
+                    a_start += 1
+                }
+            }
+        }
     }
-    dom_write_children(cx, parent, children)
+    dom_list_write(cx, parent, next)
     0
 }
 
