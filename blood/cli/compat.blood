@@ -1,0 +1,714 @@
+/// Ordered compatibility script runner for `bsh compat`.
+///
+/// The runner decodes a `tests/compat` script with `bsh.testing.decode_step`
+/// and drives one live JS engine in script order. Assertions are evaluated by
+/// `bsh.testing.check_step` over the engine's render tree; text assertions use
+/// a screen view filtered for hidden, clipped and off-screen nodes as
+/// `nsh-testing`'s `Screen::shown`/`texts` do. Each line produces one
+/// acknowledgement/outcome, so the Python driver never has to replay action
+/// prefixes in separate CLI starts. Unsupported actions block later stateful
+/// checks instead of being faked.
+namespace bsh.cli
+
+priv struct CompatPreludeLine {
+    line: u64
+    verb: str
+    raw: str
+}
+
+priv struct CompatScriptStep {
+    line: u64
+    raw: str
+    verb: str
+    arg: str
+}
+
+struct CompatOutcome {
+    line: u64
+    kind: str
+    verb: str
+    status: str
+    detail: str
+    case_id: str
+}
+
+struct CompatCounts {
+    assertions_pass: u64 = 0
+    assertions_fail: u64 = 0
+    assertions_blocked: u64 = 0
+    assertions_unsupported: u64 = 0
+    actions_pass: u64 = 0
+    actions_fail: u64 = 0
+    actions_blocked: u64 = 0
+    actions_unsupported: u64 = 0
+    metadata: u64 = 0
+    preconditions_pass: u64 = 0
+    preconditions_unsupported: u64 = 0
+}
+
+pub struct CompatRun {
+    pub mode: str
+    pub outcomes: Vec<CompatOutcome>
+    pub counts: CompatCounts
+    pub engine_opens: u64
+    pub bundle_loads: u64
+}
+
+priv fn compat_split_word(line: str) -> (str, str) {
+    let at: Option<u64> = std.text.find_sub_in(line, 0u64, line.len(), " ")
+    match at {
+        .Some(value) => (line[0..value].clone(), std.text.trim(line[value + 1u64..])),
+        .None => (line.clone(), ""),
+    }
+}
+
+priv fn compat_parse_script(
+    text: str,
+) -> (bsh.testing.CompatPrelude, Vec<CompatPreludeLine>, Vec<CompatScriptStep>) fails { CliFailure } {
+    let lines: Vec<str> = std.text.lines(text)
+    let prelude_lines: Vec<CompatPreludeLine> = []
+    let steps: Vec<CompatScriptStep> = []
+    let prelude_text = ""
+    let in_prelude = true
+    let i: u64 = 0
+    while i < lines.len() {
+        let line_no = i
+        let trimmed = std.text.trim(lines[i].clone())
+        i += 1u64
+        if trimmed.len() == 0 || trimmed.starts_with("#") {
+            continue
+        }
+        if in_prelude
+            && (trimmed.starts_with("viewport ")
+                || trimmed.starts_with("platform ")
+                || trimmed.starts_with("fontscale "))
+        {
+            let (verb, _) = compat_split_word(trimmed)
+            prelude_lines.push(CompatPreludeLine {
+                line: line_no,
+                verb: verb,
+                raw: trimmed.clone(),
+            })
+            prelude_text.push(trimmed)
+            prelude_text.push("\n")
+            continue
+        }
+        in_prelude = false
+        let (verb, arg) = compat_split_word(trimmed)
+        let _validated = try {
+            bsh.testing.decode_step(trimmed)?
+        } catch {
+            bsh.testing.CompatError { message } => fail CliFailure {
+                message: "script line ${line_no + 1u64}: $message",
+            },
+        }
+        steps.push(CompatScriptStep {
+            line: line_no,
+            raw: trimmed.clone(),
+            verb: verb,
+            arg: arg,
+        })
+    }
+    let parsed = try {
+        bsh.testing.decode_script(prelude_text)?
+    } catch {
+        bsh.testing.CompatError { message } => fail CliFailure { message: message },
+    }
+    (parsed.prelude, prelude_lines, steps)
+}
+
+priv fn compat_copy_tree(tree: bsh.render.Tree) -> bsh.render.Tree {
+    let out = bsh.render.Tree.new()
+    out.nodes.truncate(0u64)
+    let i: u64 = 0
+    while i < tree.nodes.len() {
+        out.nodes.push(bsh.render.Node {
+            kind: tree.nodes[i].kind,
+            parent: tree.nodes[i].parent,
+            children: tree.nodes[i].children.clone(),
+            style: tree.nodes[i].style.clone(),
+            frame: tree.nodes[i].frame,
+            content: tree.nodes[i].content.clone(),
+            spans: tree.nodes[i].spans.clone(),
+            pointer_events: tree.nodes[i].pointer_events,
+            on_press: tree.nodes[i].on_press,
+            test_id: tree.nodes[i].test_id.clone(),
+            label: tree.nodes[i].label.clone(),
+            max_lines: tree.nodes[i].max_lines,
+            live: tree.nodes[i].live,
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn compat_mark_shown(
+    tree: bsh.render.Tree,
+    id: u32,
+    parent_x: f32,
+    parent_y: f32,
+    clip: bsh.geometry.Bounds,
+    clip_active: bool,
+    hidden: bool,
+    mut shown: Vec<bool>,
+    depth: u64,
+) {
+    let idx = id.to_u64()
+    if idx >= tree.nodes.len() || depth > tree.nodes.len() + 2u64 {
+        return
+    }
+    let live = tree.nodes[idx].live
+    let display = tree.nodes[idx].style.display
+    if !live || hidden || display == .None {
+        return
+    }
+    let frame = tree.nodes[idx].frame
+    let abs = bsh.geometry.bounds(
+        bsh.geometry.point(parent_x + frame.origin.x, parent_y + frame.origin.y),
+        frame.size,
+    )
+    let nonempty = !bsh.geometry.Bounds.is_empty(abs)
+    let inside = !clip_active
+        || (!bsh.geometry.Bounds.is_empty(clip) && bsh.geometry.Bounds.intersects(clip, abs))
+    if nonempty && inside {
+        shown[idx] = true
+    }
+    let clips = tree.nodes[idx].style.paint.clip && idx != 1u64
+    let next_clip: bsh.geometry.Bounds = if clips {
+        if clip_active {
+            bsh.geometry.Bounds.intersect(clip, abs)
+        } else {
+            abs
+        }
+    } else {
+        clip
+    }
+    let next_active = clip_active || clips
+    let kids = tree.nodes[idx].children.clone()
+    for child in kids {
+        compat_mark_shown(
+            tree,
+            child,
+            abs.origin.x,
+            abs.origin.y,
+            next_clip,
+            next_active,
+            false,
+            mut shown,
+            depth + 1u64,
+        )
+    }
+}
+
+/// A copy of `tree` whose `live` flag is false on views not on screen:
+/// hidden subtrees, empty frames, views clipped by an `overflow: hidden`
+/// ancestor and views outside the viewport. `bsh.testing`'s text checks read
+/// this tree so `expect`/`absent` see only texts the user sees.
+fn compat_screen_tree(tree: bsh.render.Tree, viewport: bsh.geometry.Size) -> bsh.render.Tree {
+    let out = compat_copy_tree(tree)
+    let shown: Vec<bool> = Vec.filled(out.nodes.len(), false)
+    let clip = bsh.geometry.bounds(
+        bsh.geometry.point(0.0, 0.0),
+        viewport,
+    )
+    compat_mark_shown(tree, 1u32, 0.0, 0.0, clip, true, false, mut shown, 0u64)
+    let i: u64 = 0
+    while i < out.nodes.len() {
+        if !shown[i] {
+            out.nodes[i].live = false
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn compat_is_assertion_verb(verb: str) -> bool {
+    match verb {
+        "expect" | "absent" | "frame" | "prop" | "noprop" | "style" | "nostyle"
+        | "listens" | "drawing" | "nodrawing" | "animated" | "log" | "statusbar"
+        | "origin" => true,
+        _ => false,
+    }
+}
+
+priv fn compat_supported_assertion_verb(verb: str) -> bool {
+    match verb {
+        // These checks read only the render tree. Host prop/style/event
+        // assertions need a CompatHost observation sidecar the Blood engine
+        // does not expose yet; they stay unsupported instead of falsely
+        // passing against an empty host.
+        "expect" | "absent" | "frame" => true,
+        _ => false,
+    }
+}
+
+priv fn compat_assertion_unavailable_detail(verb: str) -> str {
+    match verb {
+        "prop" | "noprop" | "style" | "nostyle" | "listens" =>
+            "host observations are unavailable: the Blood engine exposes no CompatHost sidecar",
+        _ => "assertion verb is not implemented by the Blood harness",
+    }
+}
+
+priv fn compat_tap_selector_supported(raw: str) -> bool {
+    let s = std.text.trim(raw)
+    if s.len() == 0 || s.contains(" >> ") {
+        return false
+    }
+    if s.starts_with("span:")
+        || s.starts_with("parent:")
+        || s.starts_with("below:")
+        || s.starts_with("scroll:")
+        || s.starts_with("role:")
+        || s.starts_with("view:")
+    {
+        return false
+    }
+    if s.starts_with("id:") || s.starts_with("label:") || s.starts_with("text:") {
+        return true
+    }
+    !s.contains(":")
+}
+
+priv fn compat_record(
+    mut outcomes: Vec<CompatOutcome>,
+    mut counts: CompatCounts,
+    line: u64,
+    kind: str,
+    verb: str,
+    status: str,
+    detail: str,
+    case_id: str,
+) {
+    outcomes.push(CompatOutcome {
+        line: line,
+        kind: kind.clone(),
+        verb: verb.clone(),
+        status: status.clone(),
+        detail: detail.clone(),
+        case_id: case_id.clone(),
+    })
+    if kind == "assertion" {
+        if status == "pass" {
+            counts.assertions_pass += 1
+        } else if status == "fail" {
+            counts.assertions_fail += 1
+        } else if status == "blocked" {
+            counts.assertions_blocked += 1
+        } else {
+            counts.assertions_unsupported += 1
+        }
+    } else if kind == "action" {
+        if status == "pass" {
+            counts.actions_pass += 1
+        } else if status == "fail" {
+            counts.actions_fail += 1
+        } else if status == "blocked" {
+            counts.actions_blocked += 1
+        } else {
+            counts.actions_unsupported += 1
+        }
+    } else if kind == "metadata" {
+        counts.metadata += 1
+    } else if kind == "precondition" {
+        if status == "pass" {
+            counts.preconditions_pass += 1
+        } else {
+            counts.preconditions_unsupported += 1
+        }
+    }
+}
+
+priv fn compat_process_step(
+    mut engine: bsh.js.Engine,
+    viewport: bsh.geometry.Size,
+    info: CompatScriptStep,
+    diverged: str,
+    mut outcomes: Vec<CompatOutcome>,
+    mut counts: CompatCounts,
+    case_id: str,
+) -> str needs { bsh.js.Native } {
+    let line = info.line
+    let raw = info.raw.clone()
+    let verb = info.verb.clone()
+    let arg = info.arg.clone()
+    let state = diverged.clone()
+    let step = try {
+        bsh.testing.decode_step(raw.clone())?
+    } catch {
+        bsh.testing.CompatError { message } => {
+            let detail = "decode error: $message"
+            if compat_is_assertion_verb(verb) {
+                compat_record(mut outcomes, mut counts, line, "assertion", verb, "fail", detail, case_id)
+            } else {
+                compat_record(mut outcomes, mut counts, line, "action", verb, "unsupported", detail, case_id)
+                if state.len() == 0u64 {
+                    state = "malformed step at line ${line + 1u64}: $message"
+                }
+            }
+            return state
+        },
+    }
+
+    if verb == "covers" {
+        compat_record(mut outcomes, mut counts, line, "metadata", verb, "skipped", "", case_id)
+        return state
+    }
+
+    if compat_is_assertion_verb(verb) {
+        if state.len() > 0u64 {
+            compat_record(mut outcomes, mut counts, line, "assertion", verb, "blocked", state.clone(), case_id)
+            return state
+        }
+        if compat_supported_assertion_verb(verb) {
+            let tree_copy = if verb == "expect" || verb == "absent" {
+                compat_screen_tree(engine.tree, viewport)
+            } else {
+                compat_copy_tree(engine.tree)
+            }
+            let scene = bsh.testing.CompatScene.new(move tree_copy)
+            let failure: Option<str> = try {
+                let _ = bsh.testing.check_step(step, scene)?
+                .None
+            } catch {
+                bsh.testing.CompatFailure { message } => .Some(message),
+            }
+            match failure {
+                .None => compat_record(mut outcomes, mut counts, line, "assertion", verb, "pass", "", case_id),
+                .Some(message) => compat_record(mut outcomes, mut counts, line, "assertion", verb, "fail", message, case_id),
+            }
+        } else {
+            compat_record(
+                mut outcomes,
+                mut counts,
+                line,
+                "assertion",
+                verb,
+                "unsupported",
+                compat_assertion_unavailable_detail(verb),
+                case_id,
+            )
+        }
+        return state
+    }
+
+    if verb == "tap" {
+        if state.len() > 0u64 {
+            compat_record(mut outcomes, mut counts, line, "action", verb, "blocked", state.clone(), case_id)
+            return state
+        }
+        if !compat_tap_selector_supported(arg) {
+            let message = "unsupported tap selector at line ${line + 1u64}: ${arg}"
+            compat_record(mut outcomes, mut counts, line, "action", verb, "unsupported", message.clone(), case_id)
+            if state.len() == 0u64 {
+                state = message
+            }
+            return state
+        }
+        let selector = match step {
+            .Tap { selector } => selector,
+            _ => "",
+        }
+        let filtered = compat_screen_tree(engine.tree, viewport)
+        let pick = select_pressable(filtered, selector.clone())
+        match pick {
+            .None => {
+                let message = "no pressable view matches `${selector}`"
+                compat_record(mut outcomes, mut counts, line, "action", verb, "fail", message.clone(), case_id)
+                if state.len() == 0u64 {
+                    state = "previous action failed: ${message}"
+                }
+            }
+            .Many { count } => {
+                let message = "`${selector}` matches ${count} pressable views"
+                compat_record(mut outcomes, mut counts, line, "action", verb, "fail", message.clone(), case_id)
+                if state.len() == 0u64 {
+                    state = "previous action failed: ${message}"
+                }
+            }
+            .One { id } => {
+                let press_error: Option<str> = try {
+                    let batch = engine.press(id)?
+                    let _ = batch.items.len()
+                    .None
+                } catch {
+                    bsh.js.JsError { message } => .Some(message),
+                }
+                match press_error {
+                    .None => compat_record(mut outcomes, mut counts, line, "action", verb, "pass", "", case_id),
+                    .Some(message) => {
+                        let detail = "press failed: $message"
+                        compat_record(mut outcomes, mut counts, line, "action", verb, "fail", detail.clone(), case_id)
+                        if state.len() == 0u64 {
+                            state = "previous action failed: ${detail}"
+                        }
+                    }
+                }
+            }
+        }
+        return state
+    }
+
+    if verb == "wait" {
+        if state.len() > 0u64 {
+            compat_record(mut outcomes, mut counts, line, "action", verb, "blocked", state.clone(), case_id)
+            return state
+        }
+        let millis: u64 = match step {
+            .Wait { millis } => millis,
+            _ => 0u64,
+        }
+        let advance_error: Option<str> = try {
+            let batch = engine.advance(millis)?
+            let _ = batch.items.len()
+            .None
+        } catch {
+            bsh.js.JsError { message } => .Some(message),
+        }
+        match advance_error {
+            .None => compat_record(mut outcomes, mut counts, line, "action", verb, "pass", "", case_id),
+            .Some(message) => {
+                let detail = "advance failed: $message"
+                compat_record(mut outcomes, mut counts, line, "action", verb, "fail", detail.clone(), case_id)
+                if state.len() == 0u64 {
+                    state = "previous action failed: ${detail}"
+                }
+            }
+        }
+        return state
+    }
+
+    if state.len() > 0u64 {
+        compat_record(mut outcomes, mut counts, line, "action", verb, "blocked", state.clone(), case_id)
+    } else {
+        let message = "unsupported action at line ${line + 1u64}: ${raw}"
+        compat_record(mut outcomes, mut counts, line, "action", verb, "unsupported", message.clone(), case_id)
+        state = message
+    }
+    state
+}
+
+priv fn compat_run_one_engine(
+    source: str,
+    viewport: bsh.geometry.Size,
+    prelude_lines: Vec<CompatPreludeLine>,
+    steps: Vec<CompatScriptStep>,
+    case_id: str,
+    mut outcomes: Vec<CompatOutcome>,
+    mut counts: CompatCounts,
+) -> () needs { bsh.js.Native } fails { CliFailure } {
+    let engine = try {
+        bsh.js.Engine.open(viewport)?
+    } catch {
+        bsh.js.JsError { message } => fail CliFailure { message: "cannot open engine: $message" },
+    }
+    defer engine.close()
+    let evaluated = try {
+        engine.eval(source)?
+    } catch {
+        bsh.js.JsError { message } => fail CliFailure {
+            message: "JavaScript evaluation failed: $message",
+        },
+    }
+    let _ = evaluated.items.len()
+    let diverged = ""
+    for prelude in prelude_lines {
+        if prelude.verb == "viewport" {
+            compat_record(
+                mut outcomes,
+                mut counts,
+                prelude.line,
+                "precondition",
+                prelude.verb,
+                "pass",
+                "applied at open",
+                case_id,
+            )
+        } else {
+            let detail = "unsupported precondition: ${prelude.raw}"
+            compat_record(
+                mut outcomes,
+                mut counts,
+                prelude.line,
+                "precondition",
+                prelude.verb,
+                "unsupported",
+                detail,
+                case_id,
+            )
+            if diverged.len() == 0u64 {
+                diverged = "unsupported precondition at line ${prelude.line + 1u64}: ${prelude.raw}"
+            }
+        }
+    }
+    for info in steps {
+        diverged = compat_process_step(
+            mut engine,
+            viewport,
+            info,
+            diverged,
+            mut outcomes,
+            mut counts,
+            case_id,
+        )
+    }
+}
+
+priv fn compat_case_id(raw: str) -> str {
+    let (_, arg) = compat_split_word(raw)
+    if arg.starts_with("id:") {
+        return arg[3u64..].clone()
+    }
+    arg.clone()
+}
+
+fn compat_case_groups(steps: Vec<CompatScriptStep>) -> Vec<(u64, u64)> {
+    let starts: Vec<u64> = []
+    let i: u64 = 0
+    while i < steps.len() {
+        if steps[i].raw.starts_with("tap id:case-") {
+            starts.push(i)
+        }
+        i += 1u64
+    }
+    let ranges: Vec<(u64, u64)> = []
+    let g: u64 = 0
+    while g < starts.len() {
+        let start = starts[g]
+        let end = if g + 1u64 < starts.len() {
+            starts[g + 1u64]
+        } else {
+            steps.len()
+        }
+        ranges.push((start, end))
+        g += 1u64
+    }
+    ranges
+}
+
+pub fn compat_run_script_source(
+    source: str,
+    script_text: str,
+    isolate_cases: bool,
+) -> CompatRun needs { bsh.js.Native } fails { CliFailure } {
+    let (prelude, prelude_lines, steps) = compat_parse_script(script_text)?
+    if isolate_cases && prelude_lines.len() > 0u64 {
+        fail CliFailure {
+            message: "case isolation requires a script without startup prelude overrides",
+        }
+    }
+    let viewport = bsh.geometry.size(prelude.viewport_width, prelude.viewport_height)
+    let outcomes: Vec<CompatOutcome> = []
+    let counts = CompatCounts {}
+    let engine_opens: u64 = 0
+    if isolate_cases {
+        let ranges = compat_case_groups(steps)
+        if ranges.len() == 0u64 || ranges[0u64].0 != 0u64 {
+            fail CliFailure {
+                message: "case isolation requires the script to start with a `tap id:case-*` block",
+            }
+        }
+        for range in ranges {
+            let group: Vec<CompatScriptStep> = []
+            let i = range.0
+            while i < range.1 {
+                group.push(steps[i].clone())
+                i += 1u64
+            }
+            let case_id = compat_case_id(steps[range.0].raw.clone())
+            compat_run_one_engine(
+                source,
+                viewport,
+                [],
+                group,
+                case_id,
+                mut outcomes,
+                mut counts,
+            )?
+            engine_opens += 1
+        }
+        CompatRun {
+            mode: "diagnostic-cases",
+            outcomes: outcomes,
+            counts: counts,
+            engine_opens: engine_opens,
+            bundle_loads: 1u64,
+        }
+    } else {
+        compat_run_one_engine(
+            source,
+            viewport,
+            prelude_lines,
+            steps,
+            "",
+            mut outcomes,
+            mut counts,
+        )?
+        engine_opens = 1
+        CompatRun {
+            mode: "ordered",
+            outcomes: outcomes,
+            counts: counts,
+            engine_opens: engine_opens,
+            bundle_loads: 1u64,
+        }
+    }
+}
+
+priv fn compat_quote(value: str) -> str {
+    std.json.encode(value)
+}
+
+pub fn run_compat(
+    explicit: Option<str>,
+    args: CompatArgs,
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    bsh.compiler.Parser,
+    bsh.js.Native,
+} {
+    let kind = entry_kind(args.entry)
+    if kind is .Unsupported {
+        return usage_report("entry must be a .tsx or .js file: ${args.entry}")
+    }
+    let source: str = try {
+        match kind {
+            .Bundle => {
+                let tool = resolve_esbuild(explicit)?
+                bundle_source(tool, args.entry)?
+            }
+            .Direct => read_source(args.entry)?,
+            .Unsupported => fail CliFailure { message: "unsupported entry type: ${args.entry}" },
+        }
+    } catch {
+        CliFailure { message } => return report_error(message),
+    }
+    let script_text: str = try {
+        read_source(args.script)?
+    } catch {
+        CliFailure { message } => return report_error(message),
+    }
+    let run: CompatRun = try {
+        compat_run_script_source(source, script_text, args.isolate_cases)?
+    } catch {
+        CliFailure { message } => return report_error(message),
+    }
+    let start = "BSH_COMPAT_START {\"version\":1,\"mode\":${compat_quote(run.mode)},\"outcomes\":${run.outcomes.len()}}\n"
+    let _ = write_stdout(start)
+    for outcome in run.outcomes {
+        let line = "BSH_COMPAT_LINE {\"version\":1,\"line\":${outcome.line},\"kind\":${compat_quote(outcome.kind)},\"verb\":${compat_quote(outcome.verb)},\"status\":${compat_quote(outcome.status)},\"detail\":${compat_quote(outcome.detail)}"
+        let json = line
+        if outcome.case_id.len() > 0u64 {
+            json.push(",\"case\":")
+            json.push(compat_quote(outcome.case_id))
+        }
+        json.push("}\n")
+        let _ = write_stdout(json)
+    }
+    let done = "BSH_COMPAT_DONE {\"version\":1,\"mode\":${compat_quote(run.mode)},\"outcomes\":${run.outcomes.len()},\"engine_opens\":${run.engine_opens},\"bundle_loads\":${run.bundle_loads},\"assertions_pass\":${run.counts.assertions_pass},\"assertions_fail\":${run.counts.assertions_fail},\"assertions_blocked\":${run.counts.assertions_blocked},\"assertions_unsupported\":${run.counts.assertions_unsupported},\"actions_pass\":${run.counts.actions_pass},\"actions_fail\":${run.counts.actions_fail},\"actions_blocked\":${run.counts.actions_blocked},\"actions_unsupported\":${run.counts.actions_unsupported},\"metadata\":${run.counts.metadata},\"preconditions_pass\":${run.counts.preconditions_pass},\"preconditions_unsupported\":${run.counts.preconditions_unsupported}}\n"
+    let _ = write_stdout(done)
+    0u8
+}

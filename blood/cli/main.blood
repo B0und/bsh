@@ -1,0 +1,454 @@
+namespace bsh.cli
+
+const MAX_VIEWPORT: u32 = 100000u32
+const MAX_ADVANCE_MS: u64 = 86400000u64
+
+priv struct CliFailure {
+    message: str
+}
+
+@derive(Copy, Eq)
+priv enum EntryKind { Bundle, Direct, Unsupported }
+
+priv enum Action {
+    Press { selector: str }
+    Advance { millis: u64 }
+}
+
+/// `bsh`: build and headless-test Native Shell applications.
+@derive(cli.Command)
+@cli.Command(name: "bsh", about: "Build and test Native Shell applications with Blood", version: "0.1.0")
+priv struct Cli {
+    @cli.Command(last_wins: true, value_name: "PATH", help: "esbuild executable for TSX entries (default: BSH_ESBUILD, then PATH)")
+    priv esbuild: Option<str>
+    priv cmd: Subcommand
+}
+
+@derive(cli.Command)
+priv enum Subcommand {
+    @cli.Command(help: "Bundle a TSX entry, or copy a JavaScript entry, to an output file")
+    Build(BuildArgs),
+    @cli.Command(help: "Run a bundled app headlessly, press controls, advance time, and dump the tree")
+    Test(TestArgs),
+    @cli.Command(help: "Run a compatibility script in order in one live engine and print line outcomes")
+    Compat(CompatArgs),
+}
+
+@derive(cli.Command)
+priv struct BuildArgs {
+    @cli.Command(positional: true, value_name: "ENTRY", help: "TSX entry to bundle or JavaScript source to copy")
+    entry: str
+    @cli.Command(short: "o", value_name: "FILE", help: "Output JavaScript file")
+    output: str
+}
+
+@derive(cli.Command)
+priv struct CompatArgs {
+    @cli.Command(positional: true, value_name: "ENTRY", help: "TSX entry to bundle or bundled JavaScript source to run")
+    entry: str
+    @cli.Command(value_name: "FILE", help: "Compatibility script to run in one live engine")
+    script: str
+    @cli.Command(help: "Diagnostic only: isolate each `tap id:case-*` block in a fresh engine (no startup prelude)")
+    isolate_cases: bool = false
+}
+
+@derive(cli.Command)
+priv struct TestArgs {
+    @cli.Command(positional: true, value_name: "ENTRY", help: "TSX entry to bundle or bundled JavaScript source to run")
+    entry: str
+    @cli.Command(help: "Print mount item counts for open and every action")
+    trace: bool = false
+    @cli.Command(value_name: "TEXT", help: "Press the unique visible pressable matching a label, test id, or descendant text (repeatable)")
+    press: Vec<str>
+    @cli.Command(value_name: "MS", help: "Advance the headless clock by MS milliseconds (repeatable; actions run in argv order)")
+    advance: Vec<u64>
+    @cli.Command(default: "390", value_name: "N", help: "Viewport width in points")
+    width: u32
+    @cli.Command(default: "844", value_name: "N", help: "Viewport height in points")
+    height: u32
+}
+
+priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn report_error(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bsh: $message")
+    1u8
+}
+
+priv fn usage_report(move message: str) -> u8 needs { std.sys.Stdio } {
+    cli.report(cli.refuse(message))
+}
+
+priv fn entry_kind(path: str) -> EntryKind {
+    if path.ends_with(".tsx") || path.ends_with(".ts") || path.ends_with(".jsx") {
+        .Bundle
+    } else if path.ends_with(".js") || path.ends_with(".mjs") || path.ends_with(".cjs") {
+        .Direct
+    } else {
+        .Unsupported
+    }
+}
+
+/// Scans the validated argv for `--press` and `--advance` in the order given.
+priv fn scan_actions(args: [str]) -> Vec<Action> {
+    let out: Vec<Action> = []
+    let i: u64 = 0
+    let n = args.len()
+    while i < n {
+        let token = args[i]
+        if token == "--press" {
+            if i + 1 < n {
+                out.push(Action.Press { selector: args[i + 1].clone() })
+                i += 2
+            } else {
+                break
+            }
+            continue
+        }
+        if token.starts_with("--press=") {
+            out.push(Action.Press { selector: token[8..].clone() })
+            i += 1
+            continue
+        }
+        if token == "--advance" {
+            if i + 1 < n {
+                let millis: u64 = try { std.num.parse_u64(args[i + 1])? } catch {
+                    std.Malformed { .. } => 0u64,
+                    std.Overflow => 0u64,
+                }
+                out.push(Action.Advance { millis })
+                i += 2
+            } else {
+                break
+            }
+            continue
+        }
+        if token.starts_with("--advance=") {
+            let millis: u64 = try { std.num.parse_u64(token[10..])? } catch {
+                std.Malformed { .. } => 0u64,
+                std.Overflow => 0u64,
+            }
+            out.push(Action.Advance { millis })
+            i += 1
+            continue
+        }
+        if token == "--esbuild"
+            || token == "-o"
+            || token == "--output"
+            || token == "--width"
+            || token == "--height" {
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn read_source(path: str) -> str needs { std.sys.Fs } fails { CliFailure } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: err_path } => {
+            fail CliFailure { message: "cannot read $err_path: $kind" }
+        },
+        std.Malformed { .. } => {
+            fail CliFailure { message: "source is not valid UTF-8: $path" }
+        },
+    }
+}
+
+priv fn bundle_source(tool: str, entry: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, bsh.compiler.Parser } fails { CliFailure } {
+    try {
+        bsh.compiler.bundle(tool, entry)?
+    } catch {
+        bsh.compiler.BundleError { message } => fail CliFailure { message },
+    }
+}
+
+priv fn validate_tool(path: str, shown: str) -> str needs { std.sys.Env, std.sys.Fs } fails { CliFailure } {
+    match std.sys.which(path, std.sys.WhichMode.BinaryOnly) {
+        .Some(found) => found,
+        .None => fail CliFailure { message: "esbuild is not an executable file: $shown" },
+    }
+}
+
+priv fn resolve_tool(raw: str, explicit: bool) -> str needs { std.sys.Env, std.sys.Fs } fails { CliFailure } {
+    let candidate = raw.trim()
+    if candidate.len() == 0 {
+        fail CliFailure { message: "esbuild path must not be empty" }
+    }
+    let has_separator = candidate.contains("/") || candidate.contains("\\")
+    if !has_separator {
+        let found: str = match std.sys.which(candidate, std.sys.WhichMode.BinaryOnly) {
+            .Some(found) => found,
+            .None => fail CliFailure { message: "cannot find esbuild executable: $candidate" },
+        }
+        return found
+    }
+    let flavor = std.path.host_flavor()
+    let absolute = std.path.is_abs_in(flavor, candidate)
+        || (flavor is .Windows && std.path.is_fully_qualified_win(candidate))
+    if !absolute {
+        if !explicit {
+            fail CliFailure {
+                message: "refusing relative esbuild path from BSH_ESBUILD: $candidate (use an absolute path or a command on PATH)"
+            }
+        }
+        let resolved = try {
+            std.path.resolve(candidate)?
+        } catch {
+            std.sys.IoError { kind, path: err_path } => {
+                fail CliFailure { message: "cannot resolve esbuild path $err_path: $kind" }
+            },
+        }
+        return validate_tool(resolved, raw)?
+    }
+    validate_tool(candidate, raw)?
+}
+
+/// The esbuild executable: explicit `--esbuild`, else `BSH_ESBUILD`, else a binary on PATH.
+/// PATH lookups never consider relative directories, and `BSH_ESBUILD` never accepts a
+/// relative path with separators; only an explicit `--esbuild` may name one.
+priv fn resolve_esbuild(explicit: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } fails { CliFailure } {
+    if explicit is .Some(raw) {
+        if raw.trim().len() == 0 {
+            fail CliFailure { message: "--esbuild requires a path" }
+        }
+        return resolve_tool(raw, true)?
+    }
+    if std.sys.Env.var("BSH_ESBUILD") is .Some(raw) {
+        if raw.trim().len() > 0 {
+            return resolve_tool(raw, false)?
+        }
+    }
+    match std.sys.which("esbuild", std.sys.WhichMode.BinaryOnly) {
+        .Some(found) => found,
+        .None => fail CliFailure {
+            message: "esbuild not found: pass --esbuild <PATH>, set BSH_ESBUILD, or add esbuild to PATH"
+        },
+    }
+}
+
+priv fn write_output(path: str, text: str) -> () needs { std.sys.Fs } fails { CliFailure } {
+    if path.len() == 0 {
+        fail CliFailure { message: "output path must not be empty" }
+    }
+    let parent: str = std.path.parent(path) ?? ""
+    if parent.len() > 0 && parent != "." && !std.path.is_root(parent) {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            std.sys.IoError { kind, path: err_path } => {
+                fail CliFailure { message: "cannot create output directory $err_path: $kind" }
+            },
+        }
+    }
+    try {
+        std.sys.write_text(path, text)?
+    } catch {
+        std.sys.IoError { kind, path: err_path } => {
+            fail CliFailure { message: "cannot write $err_path: $kind" }
+        },
+    }
+}
+
+priv fn perform_build(explicit: Option<str>, args: BuildArgs, kind: EntryKind) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, bsh.compiler.Parser } fails { CliFailure } {
+    let source: str = match kind {
+        .Bundle => {
+            let tool = resolve_esbuild(explicit)?
+            bundle_source(tool, args.entry)?
+        },
+        .Direct => read_source(args.entry)?,
+        .Unsupported => fail CliFailure { message: "unsupported entry type: ${args.entry}" },
+    }
+    write_output(args.output, source)?
+}
+
+priv fn run_build(explicit: Option<str>, args: BuildArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, bsh.compiler.Parser } {
+    let kind = entry_kind(args.entry)
+    if kind is .Unsupported {
+        return usage_report("entry must be a .tsx or .js file: ${args.entry}")
+    }
+    try {
+        perform_build(explicit, args, kind)?
+        0u8
+    } catch {
+        CliFailure { message } => report_error(message),
+    }
+}
+
+priv fn trace_line(step: str, items: u64) needs { std.sys.Stdio } {
+    let line = "── $step: $items items\n"
+    let _ = write_stdout(line)
+}
+
+priv fn test_app(explicit: Option<str>, args: TestArgs, kind: EntryKind, move actions: Vec<Action>) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, bsh.compiler.Parser, bsh.js.Native } fails { CliFailure } {
+    let source: str = match kind {
+        .Bundle => {
+            let tool = resolve_esbuild(explicit)?
+            bundle_source(tool, args.entry)?
+        },
+        .Direct => read_source(args.entry)?,
+        .Unsupported => fail CliFailure { message: "unsupported entry type: ${args.entry}" },
+    }
+    let viewport = bsh.geometry.size(args.width.to_f32(), args.height.to_f32())
+    let engine = try {
+        bsh.js.Engine.open(viewport)?
+    } catch {
+        bsh.js.JsError { message } => fail CliFailure { message: "cannot open engine: $message" },
+    }
+    defer engine.close()
+    let initial_count: u64 = {
+        let initial = try {
+            engine.eval(source)?
+        } catch {
+            bsh.js.JsError { message } => fail CliFailure { message: "JavaScript evaluation failed: $message" },
+        }
+        initial.items.len()
+    }
+    if args.trace {
+        trace_line("open(${args.entry})", initial_count)
+    }
+    for action in move actions {
+        match action {
+            Action.Press { selector } => {
+                let id: u32 = match select_pressable(engine.tree, selector) {
+                    .One { id } => id,
+                    .None => fail CliFailure { message: "no pressable view matches `$selector`" },
+                    .Many { count } => fail CliFailure { message: "`$selector` matches $count pressable views" },
+                }
+                let batch = try {
+                    engine.press(id)?
+                } catch {
+                    bsh.js.JsError { message } => fail CliFailure { message: "press failed: $message" },
+                }
+                let count = batch.items.len()
+                if args.trace {
+                    trace_line("press($selector)", count)
+                }
+            }
+            Action.Advance { millis } => {
+                let batch = try {
+                    engine.advance(millis)?
+                } catch {
+                    bsh.js.JsError { message } => fail CliFailure { message: "advance failed: $message" },
+                }
+                let count = batch.items.len()
+                if args.trace {
+                    trace_line("advance(${millis}ms)", count)
+                }
+            }
+        }
+    }
+    let dump = dump_tree(engine.tree)
+    let _ = write_stdout(dump)
+}
+
+priv fn run_test(explicit: Option<str>, args: TestArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, bsh.compiler.Parser, bsh.js.Native } {
+    if args.width == 0 || args.width > MAX_VIEWPORT {
+        return usage_report("--width must be between 1 and $MAX_VIEWPORT")
+    }
+    if args.height == 0 || args.height > MAX_VIEWPORT {
+        return usage_report("--height must be between 1 and $MAX_VIEWPORT")
+    }
+    for millis in args.advance {
+        if millis > MAX_ADVANCE_MS {
+            return usage_report("--advance must be at most $MAX_ADVANCE_MS milliseconds")
+        }
+    }
+    let kind = entry_kind(args.entry)
+    if kind is .Unsupported {
+        return usage_report("entry must be a .tsx or .js file: ${args.entry}")
+    }
+    let raw = std.os.args()
+    let actions = scan_actions(raw.view_of())
+    try {
+        test_app(explicit, args, kind, move actions)?
+        0u8
+    } catch {
+        CliFailure { message } => report_error(message),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, bsh.compiler.Parser, bsh.js.Native } {
+        let parsed: Cli = try {
+            cli.try_parse_env_as<Cli>("bsh", "")?
+        } catch {
+            usage => return cli.report(usage),
+        }
+        let explicit = move parsed.esbuild
+        match parsed.cmd {
+            .Build(args) => run_build(explicit, args),
+            .Test(args) => run_test(explicit, args),
+            .Compat(args) => run_compat(explicit, args),
+        }
+    }
+}
+
+test "parses build and test commands and repeated options" {
+    let b: Cli = cli.parse<Cli>(["build", "App.tsx", "-o", "bundle.js"])?
+    assert match b.cmd { .Build(args) => args.entry == "App.tsx" && args.output == "bundle.js", _ => false }
+    let t: Cli = cli.parse<Cli>(["test", "bundle.js", "--trace", "--press", "+1", "--press=-1", "--advance", "100", "--width", "420", "--height", "600", "--esbuild", "/opt/esbuild"])?
+    assert t.esbuild == .Some("/opt/esbuild")
+    assert match t.cmd {
+        .Test(args) => args.entry == "bundle.js"
+            && args.trace
+            && args.press.len() == 2
+            && args.press[0] == "+1"
+            && args.press[1] == "-1"
+            && args.advance.len() == 1
+            && args.advance[0] == 100
+            && args.width == 420
+            && args.height == 600,
+        _ => false
+    }
+}
+
+test "help lists commands and usage errors exit 2" {
+    let spec = cli.describe<Cli>("bsh")
+    let page = cli.help(spec, cli.ROOT_CMD, cli.HelpLevel.Long)
+    assert page.contains("build") && page.contains("test")
+    let message = try {
+        let _ = cli.parse<Cli>(["build"])?
+        ""
+    } catch {
+        cli.Usage { code, message: text, .. } => if code == 2u8 { text } else { "" },
+    }
+    assert message.contains("ENTRY") || message.contains("entry")
+}
+
+test "action scan preserves interleaved press and advance order" {
+    let actions = scan_actions(["test", "app.js", "--press", "+1", "--advance", "100", "--press=-1"])
+    assert actions.len() == 3
+    assert match actions[0] { .Press { selector } => selector == "+1", _ => false }
+    assert match actions[1] { .Advance { millis } => millis == 100, _ => false }
+    assert match actions[2] { .Press { selector } => selector == "-1", _ => false }
+}
+
+test "relative BSH_ESBUILD is refused while PATH lookup is not project-local" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("BSH_ESBUILD", "./node_modules/.bin/esbuild")
+        let refused = try {
+            let _ = resolve_esbuild(.None)?
+            false
+        } catch {
+            CliFailure { message } => message.contains("refusing relative"),
+        }
+        assert refused
+    }
+}
+
+test "entry kinds separate direct JS from TSX" {
+    assert entry_kind("bundle.js") is .Direct
+    assert entry_kind("App.tsx") is .Bundle
+    assert entry_kind("notes.txt") is .Unsupported
+}

@@ -1,0 +1,23 @@
+Package {
+    name: "bsh.cli"
+    entry: "bsh.cli.main"
+    caps: [.Env, .Fs, .Process, .Stdio]
+    test_caps: [.Env, .Fs, .Process, .Stdio]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "bsh" }
+        Dep {
+            name: "bsh.compiler"
+            caps: [.Process]
+            allow_ffi: true
+        }
+        Dep {
+            name: "bsh.js"
+            allow_ffi: true
+        }
+        Dep {
+            name: "bsh.testing"
+            caps: [.Fs]
+        }
+    ]
+}

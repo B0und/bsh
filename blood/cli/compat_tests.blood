@@ -1,0 +1,250 @@
+/// Tests for the ordered compatibility harness (`bsh compat`): visible,
+/// hidden and clipped screen text, action/assertion outcomes, diagnostic
+/// case isolation and the Hopper-style back navigation flow.
+namespace bsh.cli
+
+priv fn compat_test_node(
+    mut tree: bsh.render.Tree, parent: u32, kind: bsh.render.Kind,
+) -> u32 {
+    let id = tree.nodes.len().to_u32()
+    tree.nodes.push(bsh.render.Node { kind: kind, parent: parent, live: true })
+    tree.nodes[parent.to_u64()].children.push(id)
+    id
+}
+
+priv fn compat_test_frame(mut tree: bsh.render.Tree, id: u32, x: f32, y: f32, w: f32, h: f32) {
+    tree.nodes[id.to_u64()].frame = bsh.geometry.bounds(
+        bsh.geometry.point(x, y),
+        bsh.geometry.size(w, h),
+    )
+}
+
+priv fn compat_test_text(
+    mut tree: bsh.render.Tree, parent: u32, content: str, x: f32, y: f32, w: f32, h: f32,
+) -> u32 {
+    let id = compat_test_node(mut tree, parent, .Text)
+    tree.nodes[id.to_u64()].content = content.clone()
+    compat_test_frame(mut tree, id, x, y, w, h)
+    id
+}
+
+test "screen tree keeps visible text and drops hidden clipped and offscreen text" {
+    let tree = bsh.render.Tree.new()
+    compat_test_frame(mut tree, 1u32, 0.0, 0.0, 200.0, 100.0)
+    let page = compat_test_node(mut tree, 1u32, .View)
+    compat_test_frame(mut tree, page, 0.0, 0.0, 200.0, 100.0)
+    let _visible = compat_test_text(mut tree, page, "Visible", 0.0, 0.0, 100.0, 20.0)
+
+    let hidden = compat_test_node(mut tree, page, .View)
+    compat_test_frame(mut tree, hidden, 0.0, 20.0, 100.0, 20.0)
+    tree.nodes[hidden.to_u64()].style.display = .None
+    let _hidden_text = compat_test_text(mut tree, hidden, "Hidden", 0.0, 0.0, 100.0, 20.0)
+
+    let clipped = compat_test_node(mut tree, page, .View)
+    compat_test_frame(mut tree, clipped, 10.0, 40.0, 40.0, 40.0)
+    tree.nodes[clipped.to_u64()].style.paint.clip = true
+    let _inside = compat_test_text(mut tree, clipped, "Inside", 0.0, 0.0, 30.0, 10.0)
+    let _clipped_text = compat_test_text(mut tree, clipped, "Clipped", 80.0, 0.0, 50.0, 10.0)
+
+    let _offscreen = compat_test_text(mut tree, page, "Offscreen", 260.0, 0.0, 50.0, 10.0)
+    let dead = compat_test_node(mut tree, page, .View)
+    compat_test_frame(mut tree, dead, 0.0, 80.0, 20.0, 10.0)
+    tree.nodes[dead.to_u64()].live = false
+    let _dead_text = compat_test_text(mut tree, dead, "Dead", 0.0, 0.0, 20.0, 10.0)
+
+    let screen = compat_screen_tree(tree, bsh.geometry.size(200.0, 100.0))
+    let shown = bsh.testing.texts(screen)
+    assert shown.len() == 2u64
+    assert shown[0u64] == "Visible"
+    assert shown[1u64] == "Inside"
+    assert bsh.testing.shows(screen, "Visible")
+    assert !bsh.testing.shows(screen, "Hidden")
+    assert !bsh.testing.shows(screen, "Clipped")
+    assert !bsh.testing.shows(screen, "Offscreen")
+    assert !bsh.testing.shows(screen, "Dead")
+}
+
+priv const HOPPER_TEST_SOURCE: str = r#"
+import { append, component, element, insert, prop, setup } from "nsh:rt";
+import { mount, signal } from "nsh";
+import { Window } from "nsh/desktop";
+setup(null, null, null, null, "{}");
+function App() {
+    const log = signal(false);
+    return (() => {
+        const root = element("view");
+        prop(root, "style", { width: 390, height: 844 });
+        const page = element("view");
+        prop(page, "style", { width: 300, height: 200 });
+        const title = element("text");
+        prop(title, "style", { width: 200, height: 20 });
+        insert(title, () => log() ? "Hop log" : "Hop tests");
+        const hop = element("text");
+        prop(hop, "style", { width: 200, height: 20 });
+        insert(hop, () => log() ? "Hop 29" : "");
+        const details = element("view");
+        prop(details, "style", { width: 120, height: 30 });
+        prop(details, "accessibilityLabel", "Hop tests details");
+        prop(details, "onPress", () => log.set(true));
+        const back = element("view");
+        prop(back, "style", { width: 80, height: 30 });
+        prop(back, "accessibilityLabel", "Back");
+        prop(back, "onPress", () => log.set(false));
+        append(page, title);
+        append(page, hop);
+        append(page, details);
+        append(page, back);
+        append(root, page);
+        return root;
+    })();
+}
+mount(() => component(Window, { id: "main", get children() { return App; } }));
+"#
+
+test "ordered runner follows Hopper-like back navigation in one engine" {
+    provide { bsh.js.Native } {
+        let script = "# comment\n"
+        script.push("expect Hop tests\n")
+        script.push("tap label:Hop tests details\n")
+        script.push("expect Hop log\n")
+        script.push("expect Hop 29\n")
+        script.push("tap label:Back\n")
+        script.push("absent Hop 29\n")
+        script.push("absent Hop log\n")
+        script.push("covers [events] onPress\n")
+        let run = compat_run_script_source(HOPPER_TEST_SOURCE, script, false)?
+        assert run.mode == "ordered"
+        assert run.engine_opens == 1u64
+        assert run.bundle_loads == 1u64
+        assert run.outcomes.len() == 8u64
+        assert run.counts.assertions_pass == 5u64
+        assert run.counts.assertions_fail == 0u64
+        assert run.counts.assertions_blocked == 0u64
+        assert run.counts.actions_pass == 2u64
+        assert run.counts.metadata == 1u64
+        assert run.outcomes[1u64].verb == "tap"
+        assert run.outcomes[1u64].status == "pass"
+        assert run.outcomes[5u64].verb == "absent"
+        assert run.outcomes[5u64].status == "pass"
+    }
+}
+
+test "unsupported actions are reported separately and block later checks" {
+    provide { bsh.js.Native } {
+        let script = "expect Hop tests\n"
+        script.push("event label:\"Hop tests details\" onLoad\n")
+        script.push("expect Hop log\n")
+        script.push("covers [events] onPress\n")
+        let run = compat_run_script_source(HOPPER_TEST_SOURCE, script, false)?
+        assert run.counts.assertions_pass == 1u64
+        assert run.counts.assertions_blocked == 1u64
+        assert run.counts.assertions_fail == 0u64
+        assert run.counts.actions_unsupported == 1u64
+        assert run.counts.actions_blocked == 0u64
+        assert run.counts.metadata == 1u64
+        assert run.outcomes[1u64].kind == "action"
+        assert run.outcomes[1u64].status == "unsupported"
+        assert run.outcomes[2u64].status == "blocked"
+        assert run.outcomes[3u64].kind == "metadata"
+        assert run.outcomes[3u64].status == "skipped"
+    }
+}
+
+priv const CASE_TEST_SOURCE: str = r#"
+import { append, component, element, insert, prop, setup } from "nsh:rt";
+import { mount, signal } from "nsh";
+import { Window } from "nsh/desktop";
+setup(null, null, null, null, "{}");
+function App() {
+    const shown = signal("");
+    return (() => {
+        const root = element("view");
+        prop(root, "style", { width: 390, height: 844 });
+        const a = element("view");
+        prop(a, "testID", "case-a");
+        prop(a, "style", { width: 10, height: 10 });
+        prop(a, "onPress", () => shown.set("a"));
+        const b = element("view");
+        prop(b, "testID", "case-b");
+        prop(b, "style", { width: 10, height: 10 });
+        prop(b, "onPress", () => shown.set("b"));
+        const page = element("text");
+        prop(page, "style", { width: 200, height: 20 });
+        insert(page, () => shown() === "a" ? "A page" : shown() === "b" ? "B page" : "");
+        append(root, a);
+        append(root, b);
+        append(root, page);
+        return root;
+    })();
+}
+mount(() => component(Window, { id: "main", get children() { return App; } }));
+"#
+
+test "diagnostic case isolation resets at tap id:case boundaries" {
+    provide { bsh.js.Native } {
+        let script = "tap id:case-a\n"
+        script.push("expect A page\n")
+        script.push("event id:case-a onLoad\n")
+        script.push("expect A blocked\n")
+        script.push("tap id:case-b\n")
+        script.push("expect B page\n")
+        let ordered = compat_run_script_source(CASE_TEST_SOURCE, script, false)?
+        assert ordered.engine_opens == 1u64
+        assert ordered.outcomes[5u64].status == "blocked"
+        let diagnostic = compat_run_script_source(CASE_TEST_SOURCE, script, true)?
+        assert diagnostic.mode == "diagnostic-cases"
+        assert diagnostic.engine_opens == 2u64
+        assert diagnostic.bundle_loads == 1u64
+        assert diagnostic.outcomes[5u64].status == "pass"
+        assert diagnostic.outcomes[5u64].case_id == "case-b"
+        assert diagnostic.counts.assertions_pass == 2u64
+        assert diagnostic.counts.assertions_blocked == 1u64
+        assert diagnostic.counts.actions_unsupported == 1u64
+    }
+}
+
+test "case isolation rejects startup prelude overrides and malformed script steps" {
+    provide { bsh.js.Native } {
+        let refused = try {
+            let _ = compat_run_script_source(
+                CASE_TEST_SOURCE,
+                "viewport 390 844\ntap id:case-a\nexpect A page\n",
+                true,
+            )?
+            false
+        } catch {
+            CliFailure { message } => message.contains("startup prelude"),
+        }
+        assert refused
+        let malformed = try {
+            let _ = compat_run_script_source(CASE_TEST_SOURCE, "bogus thing\n", false)?
+            false
+        } catch {
+            CliFailure { message } => message.contains("unknown step"),
+        }
+        assert malformed
+    }
+}
+
+test "host-observation assertions are unsupported instead of false passing" {
+    provide { bsh.js.Native } {
+        let script = "tap id:case-a\n"
+        script.push("expect A page\n")
+        script.push("noprop id:case-a pan\n")
+        script.push("nostyle id:case-a pan\n")
+        script.push("prop id:case-a pan value\n")
+        script.push("style id:case-a pan value\n")
+        script.push("listens id:case-a onPressDown\n")
+        let run = compat_run_script_source(CASE_TEST_SOURCE, script, false)?
+        assert run.counts.assertions_pass == 1u64
+        assert run.counts.assertions_fail == 0u64
+        assert run.counts.assertions_unsupported == 5u64
+        let i: u64 = 2
+        while i < 7u64 {
+            assert run.outcomes[i].kind == "assertion"
+            assert run.outcomes[i].status == "unsupported"
+            assert run.outcomes[i].detail.contains("host observations")
+            i += 1u64
+        }
+    }
+}
