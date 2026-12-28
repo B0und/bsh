@@ -1,0 +1,266 @@
+/// Headless tests for the browser rendering boundary: typed style decoding,
+/// validation, incremental mount batches, events and relayout.
+namespace bsh.web
+
+priv fn test_packet() -> std.bytes.Bytes {
+    std.bytes.Bytes.new()
+}
+
+priv fn test_packet_u16(mut b: std.bytes.Bytes, value: u16) {
+    b.push_u16_le(value)
+}
+
+priv fn test_packet_u32(mut b: std.bytes.Bytes, value: u32) {
+    b.push_u32_le(value)
+}
+
+priv fn test_packet_str(mut b: std.bytes.Bytes, value: str) {
+    b.push_bytes(std.bytes.of_str(value).view_of())
+}
+
+priv fn test_style_start(count: u32) -> std.bytes.Bytes {
+    let b = test_packet()
+    test_packet_u32(mut b, count)
+    b
+}
+
+priv fn test_style_key(mut b: std.bytes.Bytes, key: str, tag: u8) {
+    test_packet_u16(mut b, key.len().to_u16())
+    test_packet_str(mut b, key)
+    b.push_byte(tag)
+}
+
+priv fn test_style_num(mut b: std.bytes.Bytes, key: str, value: f64) {
+    test_style_key(mut b, key, STYLE_VALUE_NUMBER)
+    b.push_u64_le(std.f64.to_bits(value))
+}
+
+priv fn test_style_text(mut b: std.bytes.Bytes, key: str, value: str) {
+    test_style_key(mut b, key, STYLE_VALUE_TEXT)
+    test_packet_u32(mut b, value.len().to_u32())
+    test_packet_str(mut b, value)
+}
+
+priv fn test_style_bool(mut b: std.bytes.Bytes, key: str, value: bool) {
+    test_style_key(mut b, key, STYLE_VALUE_BOOL)
+    if value {
+        b.push_byte(1u8)
+    } else {
+        b.push_byte(0u8)
+    }
+}
+
+priv fn test_style(color: str, font_size: f64, width: f64, height: f64) -> Vec<u8> {
+    let b = test_style_start(6u32)
+    test_style_text(mut b, "backgroundColor", color)
+    test_style_num(mut b, "fontSize", font_size)
+    test_style_num(mut b, "width", width)
+    test_style_num(mut b, "height", height)
+    test_style_num(mut b, "padding", 8.0)
+    test_style_text(mut b, "flexDirection", "column")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn test_percent_style(color: str, font_size: f64) -> Vec<u8> {
+    let b = test_style_start(6u32)
+    test_style_text(mut b, "backgroundColor", color)
+    test_style_num(mut b, "fontSize", font_size)
+    test_style_text(mut b, "width", "100%")
+    test_style_text(mut b, "height", "100%")
+    test_style_num(mut b, "padding", 8.0)
+    test_style_text(mut b, "flexDirection", "column")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn test_session() -> Session {
+    Session.new(bsh.geometry.size(320.0, 240.0))
+}
+
+priv fn test_build_counter(mut s: Session) -> u32 {
+    let view_style = test_percent_style("#f0f0f0", 14.0)
+    let text_style = test_style("#111111", 24.0, 200.0, 30.0)
+    let button_style = test_style("#00aa00", 16.0, 120.0, 40.0)
+    let codes = [
+        s.create(2u32, "view")
+        s.style(2u32, view_style.view_of())
+        s.create(3u32, "text")
+        s.text(3u32, "Count: 0")
+        s.style(3u32, text_style.view_of())
+        s.test_id(3u32, "count")
+        s.label(3u32, "Count label")
+        s.create(4u32, "view")
+        s.style(4u32, button_style.view_of())
+        s.press(4u32, true)
+        s.test_id(4u32, "inc")
+        s.create(5u32, "text")
+        s.text(5u32, "Increment")
+        s.insert(2u32, 3u32, 0u32)
+        s.insert(4u32, 5u32, 0u32)
+        s.insert(2u32, 4u32, 0u32)
+        s.insert(1u32, 2u32, 0u32)
+        s.commit()
+    ]
+    for code in codes {
+        if code != STATUS_OK {
+            return code
+        }
+    }
+    STATUS_OK
+}
+
+test "style packet decodes typed values and rejects malformed input" {
+    let b = test_style_start(3u32)
+    test_style_text(mut b, "backgroundColor", "#ff0000")
+    test_style_num(mut b, "padding", 8.0)
+    test_style_num(mut b, "opacity", 0.5)
+    let data = std.bytes.Bytes.into_vec(move b)
+    let style = decode_style_packet(data.view_of())?
+    match style.paint.background {
+        .Some(c) => assert c.to_rgb24() == 0xff0000u32
+        .None => assert false
+    }
+    assert style.padding.left == bsh.render.pt(8.0)
+    assert style.paint.opacity == 0.5
+
+    let bad = test_style_start(1u32)
+    test_style_key(mut bad, "opacity", STYLE_VALUE_NUMBER)
+    test_packet_u32(mut bad, 0u32)
+    let bad_vec = std.bytes.Bytes.into_vec(move bad)
+    assert (try decode_style_packet(bad_vec.view_of())).is_err()
+
+    let unknown = test_style_start(1u32)
+    test_style_num(mut unknown, "notAProp", 1.0)
+    let unknown_vec = std.bytes.Bytes.into_vec(move unknown)
+    let unknown_result = try decode_style_packet(unknown_vec.view_of())
+    assert unknown_result.is_err()
+
+    let trailing = test_style_start(1u32)
+    test_style_num(mut trailing, "opacity", 0.5)
+    trailing.push_byte(0u8)
+    let trailing_vec = std.bytes.Bytes.into_vec(move trailing)
+    assert (try decode_style_packet(trailing_vec.view_of())).is_err()
+
+    let utf8 = test_style_start(1u32)
+    test_style_key(mut utf8, "color", STYLE_VALUE_TEXT)
+    test_packet_u32(mut utf8, 1u32)
+    utf8.push_byte(0xffu8)
+    let utf8_vec = std.bytes.Bytes.into_vec(move utf8)
+    assert (try decode_style_packet(utf8_vec.view_of())).is_err()
+
+    let boolean = test_style_start(1u32)
+    test_style_bool(mut boolean, "opacity", true)
+    let boolean_vec = std.bytes.Bytes.into_vec(move boolean)
+    assert (try decode_style_packet(boolean_vec.view_of())).is_err()
+
+    let bad_bool = test_style_start(1u32)
+    test_style_key(mut bad_bool, "opacity", STYLE_VALUE_BOOL)
+    bad_bool.push_byte(2u8)
+    let bad_bool_vec = std.bytes.Bytes.into_vec(move bad_bool)
+    assert (try decode_style_packet(bad_bool_vec.view_of())).is_err()
+}
+
+test "json strings preserve UTF-8 and escape control characters" {
+    let out = ""
+    json_push_string(mut out, "a\"b\\c\n\tпривет😀")
+    assert out == "\"a\\\"b\\\\c\\n\\tпривет😀\""
+}
+
+test "css serialization mirrors typed style and reuses class names" {
+    let style = bsh.render.Style {}
+    style.set("display", bsh.render.StyleValue.Text("flex"))?
+    style.set("flexDirection", bsh.render.StyleValue.Text("column"))?
+    style.set("padding", bsh.render.StyleValue.Number(12.0))?
+    style.set("fontSize", bsh.render.StyleValue.Number(24.0))?
+    style.set("color", bsh.render.StyleValue.Text("#112233"))?
+    let css = style_css(style)
+    assert css.contains("padding-top:12.0px;")
+    assert css.contains("font-size:24.0px;")
+    assert css.contains("background-color") == false
+    let table = ClassTable.new("test")
+    let (name, fresh) = table.class_for(css)
+    assert fresh
+    assert name.starts_with("nsh-")
+    assert name.len() == 12u64
+    let (again, fresh_again) = table.class_for(css)
+    assert again == name
+    assert !fresh_again
+}
+
+test "session renders, routes press events and emits incremental text batches" {
+    let s = test_session()
+    assert test_build_counter(mut s) == STATUS_OK
+    let first = s.batch_out.clone()
+    assert first.contains("[\"c\",2,\"view\"]")
+    assert first.contains("[\"c\",3,\"text\"]")
+    assert first.contains("[\"i\",1,2,null]")
+    assert first.contains("[\"f\",2,0.0,0.0,320.0,240.0]")
+    assert first.contains("[\"e\",4,[\"onPress\"]]")
+    assert first.contains("[\"vp\",3,{\"testID\":\"count\"}]")
+    assert first.contains("[\"al\",3,\"Count label\"]")
+    assert first.contains("[\"t\",3,")
+    assert first.contains("Count: 0")
+    assert first.contains("[\"css\",\"nsh-")
+
+    assert s.press_event(4u32) == STATUS_OK
+    assert s.event_out == "{\"type\":\"press\",\"id\":4}"
+    assert s.press_event(3u32) == STATUS_NOT_PRESSABLE
+    assert s.error.contains("does not accept presses")
+
+    assert s.text(3u32, "Count: 1") == STATUS_OK
+    assert s.commit() == STATUS_OK
+    let second = s.batch_out.clone()
+    assert second.contains("[\"t\",3,")
+    assert second.contains("Count: 1")
+    assert !second.contains("[\"c\",")
+    assert !second.contains("[\"i\",")
+    assert !second.contains("[\"e\",")
+}
+
+test "input validation rejects bad values before staging and keeps tree atomic" {
+    let s = test_session()
+    assert test_build_counter(mut s) == STATUS_OK
+    assert s.create(6u32, "not-a-kind") == STATUS_INVALID_INPUT
+    assert s.error.contains("unknown node kind")
+    assert s.pending.len() == 0u64
+    assert s.pointer(2u32, "somewhere") == STATUS_INVALID_INPUT
+    assert s.pending.len() == 0u64
+
+    let bad_style = test_style_start(1u32)
+    test_style_num(mut bad_style, "opacity", 0.5)
+    let bad_vec = std.bytes.Bytes.into_vec(move bad_style)
+    // Missing value bytes makes the packet invalid.
+    let bad_truncated = bad_vec.slice(0u64, bad_vec.len() - 1u64)
+    let before = s.pending.len()
+    assert s.style(2u32, bad_truncated.view_of()) == STATUS_STYLE_ERROR
+    assert s.pending.len() == before
+    assert s.error.len() > 0u64
+
+    assert s.resize(-1.0, 10.0) == STATUS_INVALID_INPUT
+    assert s.viewport.width == 320.0
+
+    // A duplicate create is valid staging input; Tree.commit rejects the
+    // whole batch before mutating the tree.
+    assert s.create(3u32, "text") == STATUS_OK
+    assert s.commit() == STATUS_RENDER_ERROR
+    assert s.error.contains("duplicate node")
+    assert s.pending.len() == 0u64
+    assert s.tree.nodes[3u64].live
+    assert s.tree.nodes[3u64].kind == .Text
+    assert s.text(3u32, "Count: 2") == STATUS_OK
+    assert s.commit() == STATUS_OK
+    assert s.batch_out.contains("Count: 2")
+}
+
+test "resize relayouts and delete removes native nodes transitively" {
+    let s = test_session()
+    assert test_build_counter(mut s) == STATUS_OK
+    assert s.resize(400.0, 150.0) == STATUS_OK
+    assert s.batch_out.contains("[\"f\",2,0.0,0.0,400.0,150.0]")
+    assert s.delete(2u32) == STATUS_OK
+    assert s.commit() == STATUS_OK
+    assert s.batch_out.contains("[\"d\",2]")
+    assert !s.batch_out.contains("[\"c\",")
+    assert s.commit() == STATUS_OK
+    assert s.batch_out == "[]"
+    assert s.press_event(4u32) == STATUS_INVALID_INPUT
+}

@@ -1,0 +1,11 @@
+/// Error type shared by the boundary's decoders and serializers.
+namespace bsh.web
+
+@derive(Eq)
+pub struct WebError {
+    pub message: str
+}
+
+pub fn web_error(message: str) -> WebError {
+    WebError { message: message.clone() }
+}

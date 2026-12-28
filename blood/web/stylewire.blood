@@ -1,0 +1,419 @@
+/// Typed style-property packet decoder and CSS serializer for `bsh.render.Style`.
+///
+/// A packet is little-endian:
+///   u32 entry_count
+///   entry*:
+///     u16 key_len, key UTF-8 bytes
+///     u8 value_kind (0 number: f64, 1 text: u32 length + UTF-8, 2 bool: u8 0|1)
+///     value bytes
+namespace bsh.web
+
+priv fn style_read_u16(data: [u8], at: u64) -> Option<u16> {
+    if at + 2u64 > data.len() {
+        return .None
+    }
+    let lo = data[at].to_u16()
+    let hi = data[at + 1u64].to_u16()
+    .Some(lo | (hi << 8u16))
+}
+
+priv fn style_read_u32(data: [u8], at: u64) -> Option<u32> {
+    if at + 4u64 > data.len() {
+        return .None
+    }
+    let b0 = data[at].to_u32()
+    let b1 = data[at + 1u64].to_u32()
+    let b2 = data[at + 2u64].to_u32()
+    let b3 = data[at + 3u64].to_u32()
+    .Some(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
+}
+
+priv fn style_read_u64(data: [u8], at: u64) -> Option<u64> {
+    if at + 8u64 > data.len() {
+        return .None
+    }
+    let out = 0u64
+    let i = 0u64
+    while i < 8u64 {
+        out = out | (data[at + i].to_u64() << (i * 8u64))
+        i += 1u64
+    }
+    .Some(out)
+}
+
+priv fn style_slice_utf8(data: [u8], start: u64, end: u64) -> Option<str> {
+    if start > end || end > data.len() {
+        return .None
+    }
+    let part = data[start..end]
+    match try { std.text.from_utf8_slice(part)? } {
+        .Ok(text) => .Some(text)
+        .Err(_) => .None
+    }
+}
+
+/// Decode the whole style packet into a validated `Style`. Any malformed
+/// field or unsupported property rejects the packet without a partial style.
+pub fn decode_style_packet(data: [u8]) -> bsh.render.Style fails { WebError } {
+    if data.len() < 4u64 {
+        fail web_error("style packet: missing entry count")
+    }
+    let count = match style_read_u32(data, 0u64) {
+        .Some(v) => v
+        .None => fail web_error("style packet: truncated entry count")
+    }
+    if count > MAX_STYLE_ENTRIES {
+        fail web_error("style packet: too many entries ($count)")
+    }
+    let style = bsh.render.Style {}
+    let at = 4u64
+    let i = 0u32
+    while i < count {
+        let key_len = match style_read_u16(data, at) {
+            .Some(v) => v.to_u64()
+            .None => fail web_error("style packet: truncated key length")
+        }
+        at += 2u64
+        if key_len == 0u64 || key_len > MAX_STYLE_KEY_BYTES.to_u64() {
+            fail web_error("style packet: invalid key length $key_len")
+        }
+        if at + key_len > data.len() {
+            fail web_error("style packet: truncated key")
+        }
+        let key = match style_slice_utf8(data, at, at + key_len) {
+            .Some(v) => v
+            .None => fail web_error("style packet: key is not UTF-8")
+        }
+        at += key_len
+        if at >= data.len() {
+            fail web_error("style packet: missing value for '$key'")
+        }
+        let tag = data[at]
+        at += 1u64
+        let value: bsh.render.StyleValue = match tag {
+            STYLE_VALUE_NUMBER => {
+                if at + 8u64 > data.len() {
+                    fail web_error("style packet: truncated number for '$key'")
+                }
+                let bits = match style_read_u64(data, at) {
+                    .Some(v) => v
+                    .None => fail web_error("style packet: truncated number for '$key'")
+                }
+                at += 8u64
+                .Number(std.f64.from_bits(bits))
+            }
+            STYLE_VALUE_TEXT => {
+                if at + 4u64 > data.len() {
+                    fail web_error("style packet: truncated text length for '$key'")
+                }
+                let len = match style_read_u32(data, at) {
+                    .Some(v) => v.to_u64()
+                    .None => fail web_error("style packet: truncated text length for '$key'")
+                }
+                at += 4u64
+                if len > MAX_STYLE_TEXT_BYTES.to_u64() {
+                    fail web_error("style packet: text value for '$key' is too long")
+                }
+                if at + len > data.len() {
+                    fail web_error("style packet: truncated text for '$key'")
+                }
+                let text = match style_slice_utf8(data, at, at + len) {
+                    .Some(v) => v
+                    .None => fail web_error("style packet: value for '$key' is not UTF-8")
+                }
+                at += len
+                .Text(move text)
+            }
+            STYLE_VALUE_BOOL => {
+                if at >= data.len() {
+                    fail web_error("style packet: truncated bool for '$key'")
+                }
+                let raw = data[at]
+                at += 1u64
+                if raw > 1u8 {
+                    fail web_error("style packet: invalid bool for '$key'")
+                }
+                .Bool(raw == 1u8)
+            }
+            _ => fail web_error("style packet: unknown value type $tag for '$key'"),
+        }
+        let applied = try style.set(key, value)
+        match applied {
+            .Ok(_) => {}
+            .Err(err) => fail web_error("style '$key': ${err.message}")
+        }
+        i += 1u32
+    }
+    if at != data.len() {
+        fail web_error("style packet: trailing bytes")
+    }
+    move style
+}
+
+pub fn push_css_color(mut out: str, c: bsh.color.Hsla) {
+    let rgb = c.to_rgb()
+    let r: u32 = std.f32.round(std.f32.clamp(rgb.r, 0.0, 1.0) * 255.0).to_u32()
+    let g: u32 = std.f32.round(std.f32.clamp(rgb.g, 0.0, 1.0) * 255.0).to_u32()
+    let b: u32 = std.f32.round(std.f32.clamp(rgb.b, 0.0, 1.0) * 255.0).to_u32()
+    let a = std.f32.clamp(rgb.a, 0.0, 1.0)
+    out.push("rgba(")
+    std.text.push_u64(mut out, r.to_u64())
+    out.push_byte(44u8)
+    std.text.push_u64(mut out, g.to_u64())
+    out.push_byte(44u8)
+    std.text.push_u64(mut out, b.to_u64())
+    out.push_byte(44u8)
+    std.text.push_f64_shortest(mut out, a.to_f64())
+    out.push_byte(41u8)
+}
+
+priv fn push_css_len(mut out: str, value: bsh.geometry.Length) {
+    match value {
+        .Auto => out.push("auto")
+        .Definite(d) => match d {
+            .Absolute(a) => match a {
+                .Points(p) => {
+                    std.text.push_f64_shortest(mut out, p.value.to_f64())
+                    out.push("px")
+                }
+                .Rems(r) => {
+                    std.text.push_f64_shortest(mut out, r.value.to_f64() * 16.0)
+                    out.push("px")
+                }
+            }
+            .Fraction(p) => {
+                std.text.push_f64_shortest(mut out, p.value.to_f64() * 100.0)
+                out.push_byte(37u8)
+            }
+        }
+    }
+}
+
+priv fn push_css_edges(mut out: str, prop: str, e: bsh.render.Edges) {
+    out.push(prop)
+    out.push("-top:")
+    push_css_len(mut out, e.top)
+    out.push_byte(59u8)
+    out.push(prop)
+    out.push("-right:")
+    push_css_len(mut out, e.right)
+    out.push_byte(59u8)
+    out.push(prop)
+    out.push("-bottom:")
+    push_css_len(mut out, e.bottom)
+    out.push_byte(59u8)
+    out.push(prop)
+    out.push("-left:")
+    push_css_len(mut out, e.left)
+    out.push_byte(59u8)
+}
+
+priv fn push_css_opt_len(mut out: str, prop: str, value: bsh.geometry.Length) {
+    out.push(prop)
+    out.push_byte(58u8)
+    push_css_len(mut out, value)
+    out.push_byte(59u8)
+}
+
+priv fn push_css_enum_align(mut out: str, a: bsh.render.Align) {
+    match a {
+        .Start => out.push("flex-start")
+        .End => out.push("flex-end")
+        .Center => out.push("center")
+        .Stretch => out.push("stretch")
+        .Baseline => out.push("baseline")
+    }
+}
+
+priv fn push_css_justify(mut out: str, j: bsh.render.Justify) {
+    match j {
+        .Start => out.push("flex-start")
+        .End => out.push("flex-end")
+        .Center => out.push("center")
+        .SpaceBetween => out.push("space-between")
+        .SpaceAround => out.push("space-around")
+        .SpaceEvenly => out.push("space-evenly")
+    }
+}
+
+priv fn push_css_font_common(mut out: str, font: bsh.render.Font) {
+    let size: f32 = match font.size { .Some(v) => v, .None => 14.0 }
+    out.push("font-size:")
+    std.text.push_f64_shortest(mut out, size.to_f64())
+    out.push_byte(112u8)
+    out.push_byte(120u8)
+    out.push_byte(59u8)
+    match font.weight {
+        .Some(w) => {
+            out.push("font-weight:")
+            std.text.push_u64(mut out, w.to_u64())
+            out.push_byte(59u8)
+        }
+        .None => out.push("font-weight:400;")
+    }
+    match font.color {
+        .Some(c) => {
+            out.push("color:")
+            push_css_color(mut out, c)
+            out.push_byte(59u8)
+        }
+        .None => out.push("color:inherit;")
+    }
+    match font.italic {
+        .Some(true) => out.push("font-style:italic;")
+        .Some(false) => out.push("font-style:normal;")
+        .None => {}
+    }
+    match font.line_height {
+        .Some(v) => {
+            out.push("line-height:")
+            std.text.push_f64_shortest(mut out, v.to_f64())
+            out.push("px;")
+        }
+        .None => match font.line_height_multiple {
+            .Some(v) => {
+                out.push("line-height:")
+                std.text.push_f64_shortest(mut out, v.to_f64())
+                out.push_byte(59u8)
+            }
+            .None => {}
+        }
+    }
+    match font.letter_spacing {
+        .Some(v) => {
+            out.push("letter-spacing:")
+            std.text.push_f64_shortest(mut out, v.to_f64())
+            out.push("px;")
+        }
+        .None => {}
+    }
+    match font.align {
+        .Some(a) => {
+            out.push("text-align:")
+            match a {
+                .Left => out.push("left")
+                .Center => out.push("center")
+                .Right => out.push("right")
+                .Justify => out.push("justify")
+            }
+            out.push_byte(59u8)
+        }
+        .None => {}
+    }
+}
+
+/// CSS for a text run's font overrides (always includes concrete metrics).
+pub fn font_css(font: bsh.render.Font) -> str {
+    let out = ""
+    push_css_font_common(mut out, font)
+    move out
+}
+
+/// CSS for one `bsh.render.Style` applied to a position:absolute native view.
+pub fn style_css(style: bsh.render.Style) -> str {
+    let out = ""
+    // Every browser view is a position:absolute frame (`.nsh-v`); layout
+    // offsets from `position:relative`/`absolute` are already in its frame.
+    out.push("box-sizing:border-box;")
+    match style.display {
+        .Flex => out.push("display:flex;")
+        .None => out.push("display:none;")
+        .Grid => out.push("display:grid;")
+    }
+    out.push("flex-direction:")
+    match style.direction {
+        .Column => out.push("column")
+        .Row => out.push("row")
+        .ColumnReverse => out.push("column-reverse")
+        .RowReverse => out.push("row-reverse")
+    }
+    out.push_byte(59u8)
+    out.push("flex-wrap:")
+    match style.wrap {
+        .NoWrap => out.push("nowrap")
+        .Wrap => out.push("wrap")
+        .WrapReverse => out.push("wrap-reverse")
+    }
+    out.push_byte(59u8)
+    out.push("align-items:")
+    push_css_enum_align(mut out, style.align_items)
+    out.push_byte(59u8)
+    match style.align_self {
+        .Some(a) => {
+            out.push("align-self:")
+            push_css_enum_align(mut out, a)
+            out.push_byte(59u8)
+        }
+        .None => {}
+    }
+    out.push("justify-content:")
+    push_css_justify(mut out, style.justify)
+    out.push_byte(59u8)
+    out.push("flex-grow:")
+    std.text.push_f64_shortest(mut out, style.grow.to_f64())
+    out.push(";flex-shrink:")
+    std.text.push_f64_shortest(mut out, style.shrink.to_f64())
+    out.push(";flex-basis:")
+    push_css_len(mut out, style.basis)
+    out.push_byte(59u8)
+    push_css_opt_len(mut out, "width", style.width)
+    push_css_opt_len(mut out, "height", style.height)
+    push_css_opt_len(mut out, "min-width", style.min_width)
+    push_css_opt_len(mut out, "min-height", style.min_height)
+    push_css_opt_len(mut out, "max-width", style.max_width)
+    push_css_opt_len(mut out, "max-height", style.max_height)
+    match style.aspect_ratio {
+        .Some(r) => {
+            out.push("aspect-ratio:")
+            std.text.push_f64_shortest(mut out, r.to_f64())
+            out.push_byte(59u8)
+        }
+        .None => {}
+    }
+    push_css_edges(mut out, "padding", style.padding)
+    push_css_edges(mut out, "margin", style.margin)
+    push_css_edges(mut out, "inset", style.inset)
+    out.push("row-gap:")
+    push_css_len(mut out, style.row_gap)
+    out.push(";column-gap:")
+    push_css_len(mut out, style.column_gap)
+    out.push_byte(59u8)
+    push_css_font_common(mut out, style.font)
+    out.push("opacity:")
+    std.text.push_f64_shortest(mut out, style.paint.opacity.to_f64())
+    out.push_byte(59u8)
+    match style.paint.background {
+        .Some(c) => {
+            out.push("background-color:")
+            push_css_color(mut out, c)
+            out.push_byte(59u8)
+        }
+        .None => {}
+    }
+    let bw = style.paint.border_width.value
+    if bw > 0.0 {
+        out.push("border:")
+        std.text.push_f64_shortest(mut out, bw.to_f64())
+        out.push("px solid ")
+        match style.paint.border_color {
+            .Some(c) => push_css_color(mut out, c)
+            .None => out.push("currentColor")
+        }
+        out.push_byte(59u8)
+    }
+    let radius = style.paint.radius.value
+    if radius > 0.0 {
+        out.push("border-radius:")
+        std.text.push_f64_shortest(mut out, radius.to_f64())
+        out.push("px;")
+    }
+    if style.paint.clip {
+        out.push("overflow:hidden;")
+    }
+    if style.paint.z_index != 0i32 {
+        out.push("z-index:")
+        std.text.push_i64(mut out, style.paint.z_index.to_i64())
+        out.push_byte(59u8)
+    }
+    move out
+}
