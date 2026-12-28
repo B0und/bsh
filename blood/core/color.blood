@@ -1,0 +1,368 @@
+/// Core color conversions and alpha operations, ported from `nsh_core::color`.
+namespace bsh.color
+
+/// An RGBA color, each channel in `0.0..=1.0`.
+@derive(Copy, Eq, Show, std.Default)
+pub struct Rgba {
+    /// The red channel, `0.0..=1.0`.
+    pub r: f32
+    /// The green channel, `0.0..=1.0`.
+    pub g: f32
+    /// The blue channel, `0.0..=1.0`.
+    pub b: f32
+    /// The alpha channel, `0.0..=1.0`.
+    pub a: f32
+}
+
+/// An HSLA color: hue, saturation, lightness and alpha, each in
+/// `0.0..=1.0` (the hue in turns: 0.5 is 180°).
+@derive(Copy, Eq, Show, std.Default)
+pub struct Hsla {
+    /// Hue, `0.0..=1.0`.
+    pub h: f32
+    /// Saturation, `0.0..=1.0`.
+    pub s: f32
+    /// Lightness, `0.0..=1.0`.
+    pub l: f32
+    /// Alpha, `0.0..=1.0`.
+    pub a: f32
+}
+
+/// An RGBA color from its channels.
+pub fn Rgba.new(r: f32, g: f32, b: f32, a: f32) -> Rgba {
+    Rgba { r, g, b, a }
+}
+
+/// Unpacks a `0xRRGGBBAA` word into an `Rgba`.
+pub fn Rgba.from_packed(c: u32) -> Rgba {
+    Rgba {
+        r: (c >> 24u32).to_f32() / 255.0,
+        g: ((c >> 16u32) & 0xffu32).to_f32() / 255.0,
+        b: ((c >> 8u32) & 0xffu32).to_f32() / 255.0,
+        a: (c & 0xffu32).to_f32() / 255.0,
+    }
+}
+
+/// Packs an `Rgba` into `0xRRGGBBAA`, rounding each channel.
+pub fn Rgba.to_packed(value: Rgba) -> u32 {
+    let r: u32 = byte(value.r).to_u32()
+    let g: u32 = byte(value.g).to_u32()
+    let b: u32 = byte(value.b).to_u32()
+    let a: u32 = byte(value.a).to_u32()
+    (r << 24u32) | (g << 16u32) | (b << 8u32) | a
+}
+
+/// Converts an `Rgba` to an `Hsla`.
+pub fn Rgba.to_hsla(value: Rgba) -> Hsla {
+    let r = value.r
+    let g = value.g
+    let b = value.b
+    let max = std.f32.max(r, std.f32.max(g, b))
+    let min = std.f32.min(r, std.f32.min(g, b))
+    let delta = max - min
+    let l = (max + min) / 2.0
+    let s = if l == 0.0 || l == 1.0 {
+        0.0
+    } else if l < 0.5 {
+        delta / (2.0 * l)
+    } else {
+        delta / (2.0 - 2.0 * l)
+    }
+    let h = if delta == 0.0 {
+        0.0
+    } else if max == r {
+        let x = (g - b) / delta
+        (if x < 0.0 { x + 6.0 } else { x }) / 6.0
+    } else if max == g {
+        ((b - r) / delta + 2.0) / 6.0
+    } else {
+        ((r - g) / delta + 4.0) / 6.0
+    }
+    Hsla { h, s, l, a: value.a }
+}
+
+/// Blends `other` over this color by `other`'s alpha, keeping this color's
+/// alpha (source over, in sRGB).
+pub fn Rgba.blend(value: Rgba, other: Rgba) -> Rgba {
+    if other.a >= 1.0 {
+        other
+    } else if other.a <= 0.0 {
+        value
+    } else {
+        let inv = 1.0 - other.a
+        Rgba {
+            r: value.r * inv + other.r * other.a,
+            g: value.g * inv + other.g * other.a,
+            b: value.b * inv + other.b * other.a,
+            a: value.a,
+        }
+    }
+}
+
+/// The same red, green and blue with alpha `a` (clamped to `0..=1`).
+pub fn Rgba.alpha(value: Rgba, a: f32) -> Rgba {
+    Rgba {
+        a: std.f32.clamp(a, 0.0, 1.0),
+        ..value
+    }
+}
+
+/// The same red, green and blue with alpha multiplied by `factor`
+/// (clamped to `0..=1`).
+pub fn Rgba.opacity(value: Rgba, factor: f32) -> Rgba {
+    Rgba {
+        a: value.a * std.f32.clamp(factor, 0.0, 1.0),
+        ..value
+    }
+}
+
+/// Builds an `Hsla` from plain values, each clamped to `0..=1`.
+pub fn hsla(h: f32, s: f32, l: f32, a: f32) -> Hsla {
+    Hsla {
+        h: std.f32.clamp(h, 0.0, 1.0),
+        s: std.f32.clamp(s, 0.0, 1.0),
+        l: std.f32.clamp(l, 0.0, 1.0),
+        a: std.f32.clamp(a, 0.0, 1.0),
+    }
+}
+
+/// An opaque `Hsla` in CSS units: hue in degrees (`0..360`), saturation and
+/// lightness in percent (`0..=100`).
+pub fn hsl(h: f32, s: f32, l: f32) -> Hsla {
+    hsla(h / 360.0, s / 100.0, l / 100.0, 1.0)
+}
+
+/// Pure black.
+pub fn black() -> Hsla {
+    Hsla { h: 0.0, s: 0.0, l: 0.0, a: 1.0 }
+}
+
+/// Transparent black.
+pub fn transparent_black() -> Hsla {
+    Hsla { h: 0.0, s: 0.0, l: 0.0, a: 0.0 }
+}
+
+/// Transparent white.
+pub fn transparent_white() -> Hsla {
+    Hsla { h: 0.0, s: 0.0, l: 1.0, a: 0.0 }
+}
+
+/// A gray of `lightness` with alpha `opacity`, both clamped to `0..=1`.
+pub fn opaque_grey(lightness: f32, opacity: f32) -> Hsla {
+    Hsla {
+        h: 0.0,
+        s: 0.0,
+        l: std.f32.clamp(lightness, 0.0, 1.0),
+        a: std.f32.clamp(opacity, 0.0, 1.0),
+    }
+}
+
+/// Pure white.
+pub fn white() -> Hsla {
+    Hsla { h: 0.0, s: 0.0, l: 1.0, a: 1.0 }
+}
+
+/// Red (`#ff0000`).
+pub fn red() -> Hsla {
+    Hsla { h: 0.0, s: 1.0, l: 0.5, a: 1.0 }
+}
+
+/// Blue (`#0000ff`).
+pub fn blue() -> Hsla {
+    Hsla { h: 0.666_666_7, s: 1.0, l: 0.5, a: 1.0 }
+}
+
+/// Green (`#008000`, CSS's `green`).
+pub fn green() -> Hsla {
+    Hsla { h: 0.333_333_34, s: 1.0, l: 0.25, a: 1.0 }
+}
+
+/// Yellow (`#ffff00`).
+pub fn yellow() -> Hsla {
+    Hsla { h: 0.166_666_67, s: 1.0, l: 0.5, a: 1.0 }
+}
+
+/// Converts an RGB hex code (`0xRRGGBB`) to an opaque `Rgba`.
+pub fn rgb(hex: u32) -> Rgba {
+    Rgba.from_packed((hex << 8u32) | 0xffu32)
+}
+
+/// Converts an RGBA hex code (`0xRRGGBBAA`) to an `Rgba`.
+pub fn rgba(hex: u32) -> Rgba {
+    Rgba.from_packed(hex)
+}
+
+/// This color in RGBA.
+pub fn Hsla.to_rgb(value: Hsla) -> Rgba {
+    let h = std.f32.rem_euclid(value.h, 1.0) * 360.0
+    let (r, g, b) = hsl_to_rgb(h, value.s, value.l)
+    Rgba {
+        r: std.f32.clamp(r, 0.0, 1.0),
+        g: std.f32.clamp(g, 0.0, 1.0),
+        b: std.f32.clamp(b, 0.0, 1.0),
+        a: value.a,
+    }
+}
+
+/// This color packed as `0xRRGGBB`, rounded (alpha is dropped).
+pub fn Hsla.to_rgb24(value: Hsla) -> u32 {
+    let c = value.to_rgb()
+    let r: u32 = byte(c.r).to_u32()
+    let g: u32 = byte(c.g).to_u32()
+    let b: u32 = byte(c.b).to_u32()
+    (r << 16u32) | (g << 8u32) | b
+}
+
+/// Whether it is fully transparent.
+pub fn Hsla.is_transparent(value: Hsla) -> bool {
+    value.a == 0.0
+}
+
+/// Whether it is fully opaque.
+pub fn Hsla.is_opaque(value: Hsla) -> bool {
+    value.a == 1.0
+}
+
+/// `other` drawn over this color by `other`'s alpha (source over, in sRGB),
+/// keeping this color's alpha.
+pub fn Hsla.blend(value: Hsla, other: Hsla) -> Hsla {
+    if other.a >= 1.0 {
+        other
+    } else if other.a <= 0.0 {
+        value
+    } else {
+        value.to_rgb().blend(other.to_rgb()).to_hsla()
+    }
+}
+
+/// Fades the color out by `factor`: 0 leaves it, 1 makes it transparent.
+pub fn Hsla.fade_out(mut value: Hsla, factor: f32) {
+    value.a *= 1.0 - std.f32.clamp(factor, 0.0, 1.0)
+}
+
+/// The alpha multiplied by `factor` (clamped to `0..=1`).
+pub fn Hsla.opacity(value: Hsla, factor: f32) -> Hsla {
+    Hsla {
+        a: value.a * std.f32.clamp(factor, 0.0, 1.0),
+        ..value
+    }
+}
+
+/// The same hue, saturation and lightness with alpha `a` (clamped to `0..=1`).
+pub fn Hsla.alpha(value: Hsla, a: f32) -> Hsla {
+    Hsla {
+        a: std.f32.clamp(a, 0.0, 1.0),
+        ..value
+    }
+}
+
+/// The CSS Color 4 `hsl()` conversion: hue in degrees, saturation and
+/// lightness in `0..=1`, channels unclamped.
+priv fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
+    let q = s * std.f32.min(l, 1.0 - l)
+    (
+        hsl_channel(0.0, h, q, l),
+        hsl_channel(8.0, h, q, l),
+        hsl_channel(4.0, h, q, l),
+    )
+}
+
+priv fn hsl_channel(n: f32, h: f32, q: f32, l: f32) -> f32 {
+    let k = (n + h / 30.0) % 12.0
+    l - q * std.f32.clamp(std.f32.min(k - 3.0, 9.0 - k), -1.0, 1.0)
+}
+
+/// A float channel in `0..=1` as a byte: clamped, scaled, rounded.
+priv fn byte(v: f32) -> u8 {
+    std.f32.round(std.f32.clamp(v, 0.0, 1.0) * 255.0).to_u8()
+}
+
+test "every packed color survives a round trip through HSLA and RGBA" {
+    for i in 0..=0xff_ffff {
+        let rgb_hex: u32 = i.to_u32()
+        let c: u32 = (rgb_hex << 8u32) | 0xffu32
+        let h = Rgba.from_packed(c).to_hsla()
+        assert h.to_rgb().to_packed() == c
+        assert h.to_rgb24() == rgb_hex
+    }
+    for ai in 0..=255 {
+        let a: u32 = ai.to_u32()
+        let c: u32 = 0x3366_9900u32 | a
+        assert Rgba.from_packed(c).to_hsla().to_rgb().to_packed() == c
+        assert Rgba.from_packed(c).to_packed() == c
+    }
+}
+
+test "constructors match NSH packed colors" {
+    assert rgb(0x2563eb).to_packed() == 0x2563_ebff
+    assert rgb(0x2563eb).to_hsla().to_rgb24() == 0x2563eb
+    assert rgba(0x2563eb80).to_packed() == 0x2563_eb80
+    assert black().to_rgb().to_packed() == 0x0000_00ff
+    assert white().to_rgb().to_packed() == 0xffff_ffff
+    assert transparent_black().to_rgb().to_packed() == 0x0000_0000
+    assert transparent_white().to_rgb().to_packed() == 0xffff_ff00
+    assert opaque_grey(0.5, 1.0).to_rgb().to_packed() == 0x8080_80ff
+    assert red().to_rgb().to_packed() == 0xff00_00ff
+    assert green().to_rgb().to_packed() == 0x0080_00ff
+    assert blue().to_rgb().to_packed() == 0x0000_ffff
+    assert yellow().to_rgb().to_packed() == 0xffff_00ff
+    assert hsl(217.2, 91.2, 59.8).to_rgb().to_packed() == 0x3b82_f6ff
+    assert hsla(2.0, -1.0, 0.5, 1.0) == hsla(1.0, 0.0, 0.5, 1.0)
+    assert rgb(0xff0000).to_hsla() == red()
+}
+
+test "hsla packs as CSS hsl does" {
+    assert hsl(200.0, 50.0, 50.0).to_rgb24() == 0x4095bf
+    assert hsl(217.2, 91.2, 59.8).to_rgb24() == 0x3b82f6
+}
+
+/// `opacity` on an `Hsla` packs as the packed alpha scaled by the factor did:
+/// exactly for opaque colors, and within one alpha step otherwise.
+test "opacity packs as the packed alpha did" {
+    for ai in 0..=255 {
+        let a: u32 = ai.to_u32()
+        let c: u32 = 0x3366_9900u32 | a
+        let h = Rgba.from_packed(c).to_hsla()
+        for step in 0..=100 {
+            let f: f32 = step.to_f32() / 100.0
+            let now = h.opacity(f).to_rgb().to_packed()
+            let before: u32 = (c & 0xffff_ff00u32)
+                | std.f32.round(a.to_f32() * std.f32.clamp(f, 0.0, 1.0)).to_u32()
+            assert (now >> 8u32) == (before >> 8u32)
+            if a == 0xffu32 {
+                assert now == before
+            } else {
+                let x: u32 = now & 0xffu32
+                let y: u32 = before & 0xffu32
+                let diff: u32 = if x >= y { x - y } else { y - x }
+                assert diff <= 1u32
+            }
+        }
+    }
+}
+
+test "opacity alpha fade match NSH" {
+    let c = rgb(0x3399ff).to_hsla()
+    assert c.opacity(0.5).a == 0.5
+    assert c.opacity(2.0).a == 1.0
+    assert c.alpha(0.25).a == 0.25
+    assert c.alpha(0.5).to_rgb().to_packed() == 0x3399_ff80
+    assert c.alpha(0.5).to_rgb24() == 0x3399ff
+    let f = c
+    f.fade_out(0.25)
+    assert f.a == 0.75
+    assert c.alpha(0.0).is_transparent()
+    assert c.is_opaque()
+    assert rgb(0x3399ff).opacity(0.5).a == 0.5
+    assert rgba(0x3399ffcc).alpha(1.0).a == 1.0
+}
+
+test "blend is source over" {
+    let base = white()
+    assert base.blend(red()) == red()
+    assert base.blend(red().alpha(0.0)) == base
+    assert base.blend(black().alpha(0.5)).to_rgb().to_packed() == 0x8080_80ff
+    assert rgb(0x7c3aed).to_hsla().blend(opaque_grey(0.0, 0.12)).to_rgb().to_packed() == 0x6d33_d1ff
+    assert white().to_rgb().blend(red().to_rgb()) == red().to_rgb()
+    assert white().to_rgb().blend(red().to_rgb().alpha(0.0)) == white().to_rgb()
+}

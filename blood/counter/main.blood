@@ -1,0 +1,109 @@
+namespace bsh.counter
+
+@derive(Copy, Eq) enum Msg { Decrease, Increase }
+@derive(Copy, Eq) enum Effect { Record }
+
+@derive(Copy) struct History {
+    values: [i64; 5] = [0, 0, 0, 0, 0]
+    len: u64 = 0
+}
+
+struct State {
+    count: bsh.reactive.Signal<i64, Effect>
+    batch: bsh.reactive.Batch<Effect> = bsh.reactive.batch()
+    history: History = History {}
+}
+
+fn initial() -> State {
+    let count: bsh.reactive.Signal<i64, Effect> = bsh.reactive.signal(0)
+    count.watch(.Record)
+    State { count: move count }
+}
+
+fn History.record(mut h: History, value: i64) {
+    h.len = std.num.min(h.len + 1, h.values.len())
+    let i = h.len - 1
+    while i > 0 {
+        h.values[i] = h.values[i - 1]
+        i -= 1
+    }
+    h.values[0] = value
+}
+
+fn State.change(mut s: State, msg: Msg) {
+    let delta: i64 = match msg { .Decrease => -1, .Increase => 1 }
+    let next = s.count.read() + delta
+    s.count.set(next, mut s.batch)
+    dispatch(mut s.batch, mut s.history, next)
+}
+
+fn dispatch(mut batch: bsh.reactive.Batch<Effect>, mut history: History, next: i64) {
+    batch.flush { effect =>
+        match effect { .Record => history.record(next) }
+    }
+}
+
+fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+fn fill(c: bsh.color.Hsla) -> ui.Color {
+    ui.Color.from_rgb(c.to_rgb24(), c.a)
+}
+
+fn button(mut v: ui.View<Msg>, key: str, label: str, color: bsh.color.Hsla, msg: Msg) {
+    let style = v.style(ui.Style {
+        bg: .Some(fill(color)), color: .Some(rgb(0xffffff)), radius: 12.0
+        font: ui.Font.sized(18.0, ui.FACE_BOLD)
+        pad: ui.Insets { left: 24.0, right: 24.0, top: 12.0, bottom: 12.0 }
+    })
+    v.button_styled(key, label, style, msg)
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let count = s.count.read()
+    let negative = bsh.color.rgb(0xcf222e).to_hsla()
+    let positive = bsh.color.rgb(0x1f883d).to_hsla()
+    let ink = rgb(0x1f2328)
+    let root = v.style(ui.Style {
+        bg: .Some(rgb(0xf4f5f7))
+        pad: ui.Insets { left: 24.0, right: 24.0, top: 64.0, bottom: 24.0 }
+    })
+    let title = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(28.0, ui.FACE_BOLD) })
+    let card = v.style(ui.Style { bg: .Some(rgb(0xffffff)), radius: 16.0, pad: ui.Insets.all(24.0) })
+    let label = v.style(ui.Style { color: .Some(rgb(0x6e7781)), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+    let length = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(14.0, ui.FACE_BOLD) })
+    let number = v.style(ui.Style {
+        color: .Some(if count < 0 { fill(negative) } else { ink })
+        font: ui.Font.sized(64.0, ui.FACE_BOLD)
+    })
+    let item = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(16.0, ui.FACE_REGULAR) })
+    v.col("root", ui.Box { h: .Fill, gap: 24.0, style: root }) { mut v =>
+        v.text("title", "nsh counter", title)
+        v.col("card", ui.Box { align: .Center, gap: 8.0, style: card }) { mut v =>
+            v.text("label", "Current value", label)
+            v.text("number", "$count", number)
+        }
+        v.row("buttons", ui.Box { justify: .Center, gap: 12.0 }) { mut v =>
+            button(mut v, "decrease", "−1", negative, .Decrease)
+            button(mut v, "increase", "+1", positive, .Increase)
+        }
+        v.col("recent", ui.Box { gap: 6.0 }) { mut v =>
+            v.row("summary", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                v.text("caption", "Recent values:", label)
+                v.text("length", "${s.history.len}", length)
+            }
+            for i in 0..s.history.len {
+                v.text("row$i", "• ${s.history.values[i]}", item)
+            }
+        }
+    }
+}
+
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.change(msg)
+    move cmds
+}
+
+pub fn main() -> u8 {
+    let window = bsh.geometry.size(420.0, 600.0)
+    provide { ui.WindowHost } { ui.run("Native Shell counter", window.width, window.height, initial(), draw, on) }
+}

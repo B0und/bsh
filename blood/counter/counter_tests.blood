@@ -1,0 +1,47 @@
+namespace bsh.counter
+
+test "zero starts with empty history and decrement goes negative" {
+    let s = initial()
+    assert s.count.read() == 0
+    assert s.history.len == 0
+    s.change(.Decrease)
+    assert s.count.read() == -1
+    assert s.history.values[0] == -1
+    s.change(.Increase)
+    assert s.count.read() == 0
+    assert s.history.len == 2
+    assert s.history.values[1] == -1
+}
+
+test "history retains the newest five changes including repeated values" {
+    let s = initial()
+    for _ in 0..5 { s.change(.Increase) }
+    s.change(.Decrease)
+    assert s.history.len == 5
+    assert s.history.values == [4, 5, 4, 3, 2]
+}
+
+test "the compatibility counter sequence routes through mounted controls" {
+    let s = initial()
+    let scene = ui.Scene.open<Msg>(64, 420.0, 600.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let controls = ui.key("root").child("buttons")
+    let add = controls.child("increase")
+    let subtract = controls.child("decrease")
+    let before = scene.node_count()
+    assert scene.rect_of(add).is_some()
+    assert scene.rect_of(subtract).is_some()
+    let n: u64 = 0
+    for id in [add, add, subtract] {
+        scene.input_with(mut s, .Activate { id }, draw, on)
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+        n += 1
+        assert s.history.len == n
+        assert scene.node_count() == before + n
+        assert scene.rect_of(add).is_some()
+        assert scene.rect_of(subtract).is_some()
+    }
+    assert s.count.read() == 1
+    assert s.history.values == [1, 2, 1, 0, 0]
+}

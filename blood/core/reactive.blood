@@ -1,0 +1,58 @@
+namespace bsh.reactive
+
+/// A signal with explicit, typed subscriptions owned by one surface.
+pub struct Signal<T, E> {
+    priv value: T
+    priv subscribers: Vec<E> = []
+}
+
+/// Pending effects in first-write order for one event turn.
+pub struct Batch<E> {
+    priv pending: Vec<E> = []
+}
+
+pub fn signal<T, E>(move value: T) -> Signal<T, E> {
+    Signal { value: move value }
+}
+
+pub fn Signal.read<T: std.Copy, E>(s: Signal<T, E>) -> T { s.value }
+
+pub fn Signal.watch<T, E: std.Copy + std.Clone + std.Eq>(mut s: Signal<T, E>, effect: E) {
+    if !s.subscribers.contains(effect) { s.subscribers.push(effect.clone()) }
+}
+
+pub fn Signal.set<T: std.Eq, E: std.Copy + std.Clone + std.Eq>(
+    mut s: Signal<T, E>, move next: T, mut batch: Batch<E>,
+) {
+    if s.value == next { return }
+    s.value = move next
+    for effect in s.subscribers {
+        if !batch.pending.contains(effect) { batch.pending.push(effect.clone()) }
+    }
+}
+
+pub fn Batch.flush<E: std.Copy>(mut batch: Batch<E>, run: E -> ()) {
+    for effect in batch.pending { run(effect) }
+    batch.pending.clear()
+}
+
+test "equal writes stay silent and shared effects run once per batch in order" {
+    let a: Signal<i64, u64> = signal(0)
+    let b: Signal<i64, u64> = signal(0)
+    let batch: Batch<u64> = Batch {}
+    a.watch(2)
+    a.watch(1)
+    b.watch(2)
+    b.watch(3)
+    a.set(0, mut batch)
+    assert batch.pending.is_empty()
+    a.set(1, mut batch)
+    b.set(1, mut batch)
+    a.set(2, mut batch)
+    assert batch.pending == [2, 1, 3]
+    assert a.read() == 2
+    batch.flush { _ => () }
+    assert batch.pending.is_empty()
+}
+
+pub fn batch<E>() -> Batch<E> { Batch {} }
