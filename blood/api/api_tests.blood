@@ -1,0 +1,181 @@
+namespace bsh.api
+
+test "registry_has_expected_entries_and_sorted_order" {
+    assert PRIMITIVES.len() == 17
+    assert RT_EXPORTS.len() == 20
+    for i in 1..PRIMITIVES.len() {
+        let a = PRIMITIVES[i - 1]
+        let b = PRIMITIVES[i]
+        assert a.module < b.module || (a.module == b.module && a.export < b.export)
+    }
+    for i in 1..RT_EXPORTS.len() {
+        assert RT_EXPORTS[i - 1].name < RT_EXPORTS[i].name
+    }
+    assert REFERENCE_REVISION == "73a65255a7e7efd6df5344f8e415e7b1a46295f0"
+}
+
+test "primitive_export_tag_and_kind_mappings" {
+    let .Some(view) = find_primitive("nsh", "View") else { assert false; return }
+    assert view.tag == "view"
+    assert view.kind == .Host
+    assert view.export_kind == .Value
+    assert view.arity == 1
+    assert view.platforms == ALL_PLATFORMS
+    assert view.signature == "(props: ViewProps): JSX.Element"
+
+    let .Some(list) = find_primitive("nsh", "List") else { assert false; return }
+    assert list.tag == "list"
+    assert list.kind == .List
+    assert list.export_kind == .Function
+    assert list.signature.contains("<T>(props: ListProps<T>): JSX.Element")
+
+    let .Some(canvas) = find_primitive("nsh", "Canvas") else { assert false; return }
+    assert canvas.tag == "canvas"
+    assert canvas.kind == .Component
+    assert canvas.export_kind == .Function
+
+    let .Some(dialog) = find_primitive("nsh/base", "Dialog") else { assert false; return }
+    assert dialog.tag == "modal"
+    assert dialog.kind == .Component
+
+    let .Some(input) = find_primitive("nsh/base", "Input") else { assert false; return }
+    assert input.tag == "input"
+    assert input.kind == .Host
+
+    let .Some(accessory) = find_primitive("nsh/mobile", "InputAccessoryView") else {
+        assert false
+        return
+    }
+    assert accessory.tag == "inputaccessory"
+    assert accessory.kind == .Component
+    assert accessory.platforms.ios
+    assert !accessory.platforms.android
+    assert !accessory.platforms.macos
+    assert !accessory.platforms.windows
+    assert !accessory.platforms.linux
+    assert !accessory.platforms.web
+    assert supports(accessory.platforms, .Ios)
+    assert !supports(accessory.platforms, .Android)
+
+    let .Some(webview) = find_primitive_by_tag("webview") else { assert false; return }
+    assert webview.export == "WebView"
+    assert webview.module == "nsh"
+}
+
+test "nsh_rt_exports_signatures_and_arity" {
+    let .Some(element) = find_rt_export("element") else { assert false; return }
+    assert element.kind == .Function
+    assert element.arity == 1
+    assert element.signature == "element(tag: string): Node"
+
+    let .Some(merge) = find_rt_export("merge") else { assert false; return }
+    assert merge.arity == 2
+    assert merge.signature == "merge(...sources: SpreadSource[]): Props"
+    assert merge.platforms == ALL_PLATFORMS
+
+    let .Some(setup) = find_rt_export("setup") else { assert false; return }
+    assert setup.arity == 4
+    assert setup.signature.contains("app?: string | null")
+
+    let .Some(spread) = find_rt_export("spread") else { assert false; return }
+    assert spread.arity == 2
+    assert spread.signature.contains("skip?: object")
+
+    let .Some(insert) = find_rt_export("insert") else { assert false; return }
+    assert insert.arity == 3
+    assert insert.signature.contains("marker?: Node")
+
+    let .Some(i18n) = find_rt_export("i18n") else { assert false; return }
+    assert i18n.arity == 1
+    let .Some(target) = find_rt_export("target") else { assert false; return }
+    assert target.arity == 1
+    let .Some(ref_export) = find_rt_export("ref") else { assert false; return }
+    assert ref_export.arity == 3
+}
+
+test "platforms_and_unknown_names" {
+    assert Platform.from_name("ios") is .Some(.Ios)
+    assert Platform.from_name("android") is .Some(.Android)
+    assert Platform.from_name("macos") is .Some(.MacOs)
+    assert Platform.from_name("windows") is .Some(.Windows)
+    assert Platform.from_name("linux") is .Some(.Linux)
+    assert Platform.from_name("web") is .Some(.Web)
+    assert Platform.from_name("plan9").is_none()
+    assert supports(ALL_PLATFORMS, .Web)
+
+    assert find_primitive("nsh", "Missing").is_none()
+    assert find_primitive("nsh/missing", "View").is_none()
+    assert find_primitive_by_tag("not-a-tag").is_none()
+    assert find_rt_export("notAnExport").is_none()
+}
+
+test "registry_validation_accepts_and_reports_unknown_missing" {
+    assert validate(PRIMITIVES, RT_EXPORTS).is_none()
+
+    let .Some(view) = find_primitive("nsh", "View") else { assert false; return }
+    let empty_module = view.clone()
+    empty_module.module = ""
+    match validate([empty_module], RT_EXPORTS) {
+        .Some(.EmptyField { entry, field }) => {
+            assert entry == "View"
+            assert field == "module"
+        }
+        _ => assert false,
+    }
+
+    let zero_arity = view.clone()
+    zero_arity.arity = 0
+    match validate([zero_arity], RT_EXPORTS) {
+        .Some(.ZeroArity { entry }) => assert entry == "View",
+        _ => assert false,
+    }
+
+    let no_platform = view.clone()
+    no_platform.platforms = Platforms {
+        ios: false,
+        android: false,
+        macos: false,
+        windows: false,
+        linux: false,
+        web: false,
+    }
+    match validate([no_platform], RT_EXPORTS) {
+        .Some(.UnavailablePlatforms { entry }) => assert entry == "View",
+        _ => assert false,
+    }
+}
+
+test "registry_validation_rejects_duplicates" {
+    let .Some(view) = find_primitive("nsh", "View") else { assert false; return }
+    match validate([view.clone(), view.clone()], RT_EXPORTS) {
+        .Some(.DuplicatePrimitive { module, export }) => {
+            assert module == "nsh"
+            assert export == "View"
+        }
+        _ => assert false,
+    }
+
+    let renamed = view.clone()
+    renamed.export = "ViewAlias"
+    match validate([view.clone(), renamed], RT_EXPORTS) {
+        .Some(.DuplicateTag { tag }) => assert tag == "view",
+        _ => assert false,
+    }
+
+    let .Some(element) = find_rt_export("element") else { assert false; return }
+    match validate(PRIMITIVES, [element.clone(), element.clone()]) {
+        .Some(.DuplicateRtExport { name }) => assert name == "element",
+        _ => assert false,
+    }
+}
+
+test "manifest_is_deterministic_and_quoted" {
+    let first = manifest()
+    let second = manifest()
+    assert first == second
+    assert first.starts_with("bsh.api/1\nreference 73a65255a7e7efd6df5344f8e415e7b1a46295f0\n")
+    assert first.contains("tag=canvas kind=component export=function arity=1 platforms=all")
+    assert first.contains("tag=inputaccessory kind=component export=value arity=1 platforms=ios")
+    assert first.contains("rt merge kind=function arity=2 platforms=all signature=\"merge(...sources: SpreadSource[]): Props\"\n")
+    assert first.contains("each: readonly T[]")
+}
