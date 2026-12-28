@@ -12,6 +12,27 @@ priv fn svc_test_line(cx: Cx, index: u32) -> str needs { Native } {
     cx.text(Native.at(cx, svc_test_log(cx), index))
 }
 
+priv fn svc_test_services(cx: Cx) -> u32 needs { Native } {
+    Native.get(cx, STATE, "services")
+}
+
+priv fn svc_test_list_len(cx: Cx, key: str) -> u64 needs { Native } {
+    Native.length(cx, Native.get(cx, svc_test_services(cx), key)).to_u64()
+}
+
+priv fn svc_test_owner_token(cx: Cx, owner: u32) -> u32 needs { Native } {
+    let owners = Native.get(cx, svc_test_services(cx), "owners")
+    if Native.length(cx, owners) <= owner {
+        return UNDEFINED
+    }
+    Native.at(cx, owners, owner)
+}
+
+priv fn svc_test_install_reactive(cx: Cx) needs { Native } {
+    let global = Native.global(cx)
+    Cx.install_reactive(cx, global)
+}
+
 test "services: console captures formatted values in STATE.consoleLog" {
     provide { Native } {
         let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
@@ -326,6 +347,9 @@ test "services: self-rescheduling zero-delay timers stop at a bounded round coun
             if (count > 10000) throw new Error("too many " + count);
             if (performance.now() !== 1) throw new Error("clock " + performance.now());
         "#)?
+        assert svc_test_list_len(cx, "timers") == 1
+        let map = Native.get(cx, svc_test_services(cx), "timerMap")
+        assert Native.length(cx, Native.keys(cx, map)).to_u64() <= 65
     }
 }
 
@@ -355,5 +379,418 @@ test "services: state and clock are isolated per VM" {
         "#)?
         assert svc_test_log_len(second) == 1
         assert svc_test_line(second, 0) == "second"
+    }
+}
+
+test "services: timer heap keeps deadline and id order and compacts cancelled ids" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        cx.install_services()
+        cx.eval(r#"
+            globalThis.log = [];
+            const entries = [];
+            for (let i = 0; i < 400; i++) {
+                const delay = (i * 13) % 37;
+                const id = setTimeout((n) => log.push(n), delay, i);
+                entries.push({ id, delay, i });
+                if (i % 8 !== 3) clearTimeout(id);
+            }
+            globalThis.expected = entries
+                .filter((e) => e.i % 8 === 3)
+                .sort((a, b) => a.delay - b.delay || a.i - b.i)
+                .map((e) => e.i)
+                .join(",");
+        "#)?
+        assert svc_test_list_len(cx, "timers") == 50
+        let map = Native.get(cx, svc_test_services(cx), "timerMap")
+        assert Native.length(cx, Native.keys(cx, map)).to_u64() <= 150
+        cx.advance(40)
+        cx.eval(r#"
+            if (log.join(",") !== expected) throw new Error(log.join(","));
+        "#)?
+        assert svc_test_list_len(cx, "timers") == 0
+        map = Native.get(cx, svc_test_services(cx), "timerMap")
+        assert Native.length(cx, Native.keys(cx, map)).to_u64() <= 65
+    }
+}
+
+test "services: disposing an owner cancels owned work and reentrant cleanup survives" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        cx.install_services()
+        svc_test_install_reactive(cx)
+        let _ = cx.eval(r#"
+            globalThis.log = [];
+            let owned;
+            globalThis.start = () => {
+                cleanup(() => {
+                    log.push("cleanup");
+                    clearInterval(owned);
+                    cancelAnimationFrame(1);
+                    setTimeout(() => log.push("after"), 2);
+                });
+                owned = setInterval(() => log.push("owned"), 5);
+                requestAnimationFrame(() => log.push("frame"));
+                queueMicrotask(() => log.push("micro"));
+            };
+            globalThis.add = () => setTimeout(() => log.push("extra"), 5);
+        "#)?
+        let owner = Cx.new_owner(cx, 0)
+        let start = Native.get(cx, Native.global(cx), "start")
+        let args: [u32] = []
+        let _ = Cx.run_owned(cx, owner, start, args)
+        assert svc_test_list_len(cx, "timers") == 1
+        assert svc_test_list_len(cx, "frames") == 1
+        assert svc_test_list_len(cx, "microtasks") == 1
+        let token = svc_test_owner_token(cx, owner)
+        assert Native.kind(cx, token) == 6
+        let add = Native.get(cx, Native.global(cx), "add")
+        let _ = Cx.run_owned(cx, owner, add, args)
+        assert svc_test_list_len(cx, "timers") == 2
+        assert Native.equal(cx, svc_test_owner_token(cx, owner), token) != 0
+        Cx.dispose(cx, owner)
+        assert svc_test_list_len(cx, "timers") == 1
+        assert svc_test_list_len(cx, "frames") == 0
+        assert svc_test_list_len(cx, "microtasks") == 0
+        assert Native.kind(cx, svc_test_owner_token(cx, owner)) == 0
+        cx.advance(10)
+        let _ = cx.eval(r#"
+            if (log.join(",") !== "cleanup,after") throw new Error(log.join(","));
+        "#)?
+        assert svc_test_list_len(cx, "timers") == 0
+    }
+}
+
+test "services: timer, frame and microtask callbacks keep owner context" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        cx.install_services()
+        svc_test_install_reactive(cx)
+        let _ = cx.eval(r#"
+            const Theme = context("light");
+            globalThis.log = [];
+            globalThis.start = () => {
+                const child = () => {
+                    setTimeout(() => log.push("t:" + Theme()), 5);
+                    return null;
+                };
+                const rendered = Theme.Provider({ value: "dark", children: [child] });
+                rendered();
+            };
+        "#)?
+        let owner = Cx.new_owner(cx, 0)
+        let start = Native.get(cx, Native.global(cx), "start")
+        let args: [u32] = []
+        let _ = Cx.run_owned(cx, owner, start, args)
+        cx.advance(10)
+        let _ = cx.eval(r#"
+            if (log.join(",") !== "t:dark") throw new Error(log.join(","));
+        "#)?
+        Cx.dispose(cx, owner)
+    }
+}
+
+test "services: helper property access does not track reactive dependencies" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        cx.install_services()
+        svc_test_install_reactive(cx)
+        cx.eval(r#"
+            const a = signal(0);
+            const b = signal(0);
+            globalThis.runs = 0;
+            effect(() => {
+                runs++;
+                a();
+                console.log({
+                    toJSON() { b(); return "json"; },
+                    toString() { b(); return "text"; },
+                });
+                console.log({
+                    toJSON() { b(); throw new Error("bad json"); },
+                    toString() { b(); return "fallback"; },
+                });
+            });
+            b.set(1);
+            if (runs !== 1) throw new Error("effect reran " + runs);
+        "#)?
+        assert svc_test_log_len(cx) == 2
+        assert svc_test_line(cx, 0) == r#""json""#
+        assert svc_test_line(cx, 1) == "fallback"
+        assert Native.numeric(cx, Native.get(cx, Native.global(cx), "runs")) == 1.0
+    }
+}
+
+test "services: frame callbacks checkpoint microtasks and cancel later callbacks" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        cx.install_services()
+        cx.eval(r#"
+            globalThis.log = [];
+            let later;
+            requestAnimationFrame(() => {
+                log.push("a");
+                queueMicrotask(() => {
+                    log.push("a-micro");
+                    cancelAnimationFrame(later);
+                });
+                Promise.resolve().then(() => log.push("a-then"));
+            });
+            later = requestAnimationFrame(() => log.push("cancelled"));
+            requestAnimationFrame(() => {
+                log.push("b");
+                throw new Error("frame boom");
+            });
+        "#)?
+        cx.advance(20)
+        cx.eval(r#"
+            if (log.join(",") !== "a,a-micro,a-then,b") throw new Error(log.join(","));
+        "#)?
+        assert svc_test_list_len(cx, "frames") == 0
+        assert svc_test_list_len(cx, "runningFrames") == 0
+    }
+}
+
+test "services: interval reschedules after errors and fractional delays clamp" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        cx.install_services()
+        cx.eval(r#"
+            globalThis.log = [];
+            let n = 0;
+            const id = setInterval(() => {
+                log.push(performance.now());
+                n++;
+                if (n === 2) throw new Error("tick boom");
+                if (n === 4) clearInterval(id);
+            }, 0);
+            globalThis.half = [];
+            let m = 0;
+            const h = setInterval(() => {
+                half.push(performance.now());
+                if (++m === 2) clearInterval(h);
+            }, 2.5);
+        "#)?
+        cx.advance(6)
+        cx.eval(r#"
+            if (log.join(",") !== "0,1,2,3") throw new Error(log.join(","));
+            if (half.join(",") !== "2.5,5") throw new Error(half.join(","));
+            if (performance.now() !== 6) throw new Error("clock " + performance.now());
+        "#)?
+        let seen = false
+        for i in 0..svc_test_log_len(cx).to_u64() {
+            if svc_test_line(cx, i.to_u32()).contains("tick boom") {
+                seen = true
+            }
+        }
+        assert seen
+    }
+}
+
+test "services: next_deadline reports earliest timer, frame and queued microtask" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        cx.install_services()
+        cx.eval(r#"
+            globalThis.log = [];
+            globalThis.later = () => setTimeout(() => log.push("t"), 10);
+            globalThis.micro = () => queueMicrotask(() => log.push("m"));
+        "#)?
+        assert cx.next_deadline() is .None
+        let _ = cx.eval("setTimeout(() => log.push('a'), 20); requestAnimationFrame(() => log.push('f'));")?
+        let first = cx.next_deadline()
+        let .Some(at1) = first else { assert false; return }
+        assert at1 > 16.0 && at1 < 17.0
+        cx.advance(17)
+        let _ = cx.eval("if (log.join(',') !== 'f') throw new Error(log.join(','));")?
+        let due2 = cx.next_deadline()
+        let .Some(at2) = due2 else { assert false; return }
+        assert at2 > 19.9 && at2 < 20.1
+        cx.advance(3)
+        let _ = cx.eval("if (log.join(',') !== 'f,a') throw new Error(log.join(','));")?
+        assert cx.next_deadline() is .None
+        let later = Native.get(cx, Native.global(cx), "later")
+        let args: [u32] = []
+        let _ = Native.call(cx, later, UNDEFINED, args)
+        let due3 = cx.next_deadline()
+        let .Some(at3) = due3 else { assert false; return }
+        assert at3 > 29.9 && at3 < 30.1
+        let micro = Native.get(cx, Native.global(cx), "micro")
+        let _ = Native.call(cx, micro, UNDEFINED, args)
+        let due4 = cx.next_deadline()
+        let .Some(at4) = due4 else { assert false; return }
+        assert at4 > 19.9 && at4 < 20.1
+        cx.advance(0)
+        let _ = cx.eval("if (log.join(',') !== 'f,a,m') throw new Error(log.join(','));")?
+        cx.advance(10)
+        let _ = cx.eval("if (log.join(',') !== 'f,a,m,t') throw new Error(log.join(','));")?
+    }
+}
+
+test "services: shared deadline stops timers and queued jobs without losing them" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 30)
+        cx.install_services()
+        let _ = cx.eval(r#"
+            globalThis.log = [];
+            setTimeout(() => { for (;;) {} }, 0);
+            setTimeout(() => log.push("later"), 1);
+        "#)?
+        cx.advance(100)
+        assert Native.failed(cx) != 0
+        let _ = Native.error(cx)
+        assert svc_test_list_len(cx, "timers") == 1
+        let services = svc_test_services(cx)
+        let clock = Native.numeric(cx, Native.get(cx, services, "clock"))
+        assert clock == 0.0
+        Native.end(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        cx.advance(2)
+        let _ = cx.eval(r#"
+            if (log.join(",") !== "later") throw new Error(log.join(","));
+        "#)?
+    }
+}
+
+test "services: shared deadline stops queued microtasks and recovers next turn" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 30)
+        cx.install_services()
+        let _ = cx.eval(r#"
+            globalThis.log = [];
+            globalThis.queue = () => {
+                queueMicrotask(() => { for (;;) {} });
+                queueMicrotask(() => log.push("after"));
+            };
+        "#)?
+        let queue = Native.get(cx, Native.global(cx), "queue")
+        let args: [u32] = []
+        let _ = Native.call(cx, queue, UNDEFINED, args)
+        assert svc_test_list_len(cx, "microtasks") == 2
+        cx.advance(0)
+        assert Native.failed(cx) != 0
+        let _ = Native.error(cx)
+        assert svc_test_list_len(cx, "microtasks") == 1
+        Native.end(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        cx.advance(0)
+        assert svc_test_list_len(cx, "microtasks") == 0
+        let _ = cx.eval(r#"
+            if (log.join(",") !== "after") throw new Error(log.join(","));
+        "#)?
+    }
+}
+
+test "services: effect cleanup can cancel old work and schedule replacement" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        cx.install_services()
+        svc_test_install_reactive(cx)
+        cx.eval(r#"
+            globalThis.a = signal(0);
+            globalThis.log = [];
+            effect(() => {
+                const v = a();
+                const id = setTimeout(() => log.push("t" + v), 5);
+                return () => {
+                    clearTimeout(id);
+                    setTimeout(() => log.push("c" + v), 3);
+                };
+            });
+        "#)?
+        cx.advance(5)
+        let _ = cx.eval("if (log.join(',') !== 't0') throw new Error(log.join(','));")?
+        cx.eval("a.set(1)")?
+        cx.advance(3)
+        let _ = cx.eval("if (log.join(',') !== 't0,c0') throw new Error(log.join(','));")?
+        cx.advance(2)
+        let _ = cx.eval("if (log.join(',') !== 't0,c0,t1') throw new Error(log.join(','));")?
+    }
+}
+
+test "services: shared deadline requeues unreached frame callbacks" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 30)
+        cx.install_services()
+        let _ = cx.eval(r#"
+            globalThis.log = [];
+            requestAnimationFrame(() => { for (;;) {} });
+            requestAnimationFrame(() => log.push("second"));
+        "#)?
+        cx.advance(20)
+        assert Native.failed(cx) != 0
+        let _ = Native.error(cx)
+        assert svc_test_list_len(cx, "frames") == 1
+        Native.end(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        cx.advance(20)
+        assert svc_test_list_len(cx, "frames") == 0
+        let _ = cx.eval(r#"
+            if (log.join(",") !== "second") throw new Error(log.join(","));
+        "#)?
+    }
+}
+
+test "services: rejected async timer handlers are reported" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        cx.install_services()
+        cx.eval(r#"
+            globalThis.log = [];
+            setTimeout(async () => { throw new Error("async boom"); }, 0);
+            setTimeout(() => log.push("after"), 0);
+        "#)?
+        cx.advance(1)
+        cx.eval(r#"
+            if (log.join(",") !== "after") throw new Error(log.join(","));
+        "#)?
+        let seen = false
+        let prefix = false
+        for i in 0..svc_test_log_len(cx).to_u64() {
+            let line = svc_test_line(cx, i.to_u32())
+            if line.contains("async boom") {
+                seen = true
+            }
+            if line.starts_with("unhandled rejection:") {
+                prefix = true
+            }
+        }
+        assert seen && prefix
     }
 }
