@@ -5,6 +5,7 @@ namespace bsh.js
 priv const HEAP_BYTES: u64 = 16 * 1024 * 1024
 priv const STACK_BYTES: u64 = 1024 * 1024
 priv const TURN_MILLIS: u64 = 2000
+priv const MAX_JOB_ROUNDS: u32 = 64
 
 priv const KIND_EMPTY: u32 = 0
 priv const KIND_BOOL: u32 = 1
@@ -15,12 +16,35 @@ priv const KIND_ARRAY: u32 = 5
 priv const KIND_OBJECT: u32 = 6
 priv const NO_RESULT: u32 = 0
 
+priv const STYLE_MAX_DEPTH: u32 = 64
+priv const STYLE_MAX_ITEMS: u32 = 1_048_576
+
+/// One error a turn reports to its host, separate from the batch of tree
+/// changes the turn committed. `kind` is Rust `AppErrorKind`'s vocabulary:
+/// `Load`, `Uncaught`, `Rejection`, `Stopped` (plus Blood's `Input` and
+/// `Apply` for operation/commit failures).
+@derive(Eq, Show)
+pub struct EngineError {
+    pub kind: str
+    pub message: str
+}
+
+/// The result of one engine turn: the committed mount batch and the errors
+/// reported during the turn. A throwing listener can both change state and
+/// fail, so the two are returned together instead of discarding either.
+pub struct EngineTurn {
+    pub batch: bsh.render.Batch
+    pub errors: Vec<EngineError>
+}
+
 /// One headless Native Shell surface. The VM is closed explicitly by
 /// `Engine.close`; the tree belongs to this surface alone.
 pub struct Engine {
     pub tree: bsh.render.Tree
     priv cx: Cx
     priv viewport: bsh.geometry.Size
+    priv stopped: bool
+    priv errors: Vec<EngineError>
 }
 
 /// A decoded style declaration plus the two properties that live on the
@@ -29,6 +53,23 @@ priv struct StyleBuild {
     style: bsh.render.Style
     pointer: Option<bsh.render.PointerEvents> = .None
     max_lines: Option<u32> = .None
+}
+
+@derive(Copy)
+priv struct StyleDecode {
+    left: u32
+}
+
+priv fn empty_errors() -> Vec<EngineError> {
+    let out: Vec<EngineError> = []
+    out
+}
+
+priv fn empty_turn() -> EngineTurn {
+    EngineTurn {
+        batch: bsh.render.Batch { items: [] }
+        errors: []
+    }
 }
 
 priv fn kind_of(cx: Cx, value: u32) -> u32 needs { Native } {
@@ -41,29 +82,78 @@ priv fn text_of(cx: Cx, value: u32) -> str needs { Native } {
     } else {
         Native.to_string(cx, value)
     }
+    if Native.failed(cx) != 0 {
+        let _ = Native.error(cx)
+        return ""
+    }
     let buf: [u8; 128] = [0; 128]
     let n = Native.utf8(cx, string, mut buf)
+    if Native.failed(cx) != 0 {
+        let _ = Native.error(cx)
+        return ""
+    }
     if n <= 128 {
         return std.text.from_utf8_slice(buf[0..n]) ?? ""
     }
     let bytes = Vec.filled<u8>(n, 0)
     let written = Native.utf8(cx, string, mut bytes)
+    if Native.failed(cx) != 0 {
+        let _ = Native.error(cx)
+        return ""
+    }
     if written != n {
         return ""
     }
     bytes.to_str() ?? ""
 }
 
+/// Reads and clears the bridge's pending JavaScript exception. The JS value
+/// is rendered before it is dropped so callers get the message and stack.
+priv fn pending_text(cx: Cx, fallback: str) -> str needs { Native } {
+    if Native.failed(cx) == 0 {
+        return fallback.clone()
+    }
+    let err = Native.error(cx)
+    let message = text_of(cx, err)
+    if Native.failed(cx) != 0 {
+        let _ = Native.error(cx)
+        return "JavaScript exception"
+    }
+    message
+}
+
 priv fn check_pending(cx: Cx) -> () needs { Native } fails { JsError } {
     if Native.failed(cx) != 0 {
-        let err = Native.error(cx)
-        let message = text_of(cx, err)
-        if Native.failed(cx) != 0 {
-            let _ = Native.error(cx)
-            fail JsError { message: "JavaScript exception" }
-        }
+        let message = pending_text(cx, "JavaScript exception")
         fail JsError { message: move message }
     }
+}
+
+priv fn push_error(mut out: Vec<EngineError>, kind: str, message: str) {
+    out.push(EngineError { kind: kind.clone(), message: message.clone() })
+}
+
+priv fn capture_pending(cx: Cx, kind: str, mut errors: Vec<EngineError>) needs { Native } {
+    if cx.fatal() || Native.failed(cx) == 0 {
+        return
+    }
+    let message = pending_text(cx, "JavaScript exception")
+    push_error(mut errors, kind, message)
+}
+
+priv fn undefined_ref(cx: Cx) -> u32 needs { Native } {
+    Cx.get(cx, STATE, "undefinedValue")
+}
+
+priv fn is_undefined(cx: Cx, value: u32) -> bool needs { Native } {
+    if kind_of(cx, value) != KIND_EMPTY {
+        return false
+    }
+    let missing = undefined_ref(cx)
+    if kind_of(cx, missing) != KIND_EMPTY {
+        return false
+    }
+    Native.equal(cx, value, missing) != 0
 }
 
 priv fn initialize(cx: Cx) -> () needs { Native } fails { JsError } {
@@ -76,25 +166,56 @@ priv fn initialize(cx: Cx) -> () needs { Native } fails { JsError } {
     cx.install_services()
     let base = Native.object(cx)
     cx.install_base(base)
+    cx.install_environment(nsh, desktop)
     Native.module(cx, c"nsh", nsh)
     Native.module(cx, c"nsh:rt", rt)
     Native.module(cx, c"nsh/desktop", desktop)
     Native.module(cx, c"nsh/base", base)
+    let undefined_value = Native.at(cx, Native.list(cx), 0)
+    Cx.set(cx, STATE, "undefinedValue", undefined_value)
+    check_pending(cx)?
+    cx.env_sync_root_options()
     check_pending(cx)?
 }
 
-pub fn Engine.open(viewport: bsh.geometry.Size) -> Engine needs { Native } fails { JsError } {
+priv fn engine_platform_valid(os: str, idiom: str) -> bool {
+    let os_ok = os == "ios" || os == "android" || os == "macos" || os == "windows"
+        || os == "linux" || os == "web"
+    let idiom_ok = idiom == "phone" || idiom == "pad" || idiom == "mac" || idiom == "tv"
+        || idiom == "desktop" || idiom == "terminal"
+    os_ok && idiom_ok
+}
+
+/// Opens a headless surface for `os` and `idiom`, configuring the
+/// environment before any app code is evaluated. `os` and `idiom` use the
+/// Rust platform vocabulary (`"ios"`, `"android"`, `"macos"`, `"windows"`,
+/// `"linux"`, `"web"`; `"phone"`, `"pad"`, `"mac"`, `"tv"`, `"desktop"`,
+/// `"terminal"`).
+pub fn Engine.open_for(
+    viewport: bsh.geometry.Size,
+    os: str,
+    idiom: str,
+) -> Engine needs { Native } fails { JsError } {
+    if !engine_platform_valid(os, idiom) {
+        fail JsError { message: "Unsupported platform: $os/$idiom" }
+    }
     let .Some(cx) = Native.open(HEAP_BYTES, STACK_BYTES) else {
         fail JsError { message: "Unable to create JavaScript runtime" }
     }
     Native.begin(cx, TURN_MILLIS)
-    let result = try initialize(cx)
+    let result = try {
+        initialize(cx)?
+        cx.environment_configure(os, idiom, viewport.width, viewport.height)
+        check_pending(cx)?
+    }
     Native.end(cx)
     match move result {
         .Ok(_) => Engine {
             tree: bsh.render.Tree.new(),
             cx: cx,
             viewport: viewport,
+            stopped: false,
+            errors: empty_errors(),
         },
         .Err(err) => {
             Native.close(cx)
@@ -103,98 +224,437 @@ pub fn Engine.open(viewport: bsh.geometry.Size) -> Engine needs { Native } fails
     }
 }
 
+pub fn Engine.open(viewport: bsh.geometry.Size) -> Engine needs { Native } fails { JsError } {
+    Engine.open_for(viewport, "ios", "phone")?
+}
+
 pub fn Engine.close(move engine: Engine) needs { Native } {
     Native.close(engine.cx)
 }
 
+/// Whether the VM has stopped permanently (out of memory or a refused
+/// allocation); no further JavaScript is scheduled after this.
+pub fn Engine.is_stopped(engine: Engine) -> bool {
+    engine.stopped
+}
+
+/// Takes the errors accumulated by the non-turn methods (`eval`, `press`,
+/// `advance`, `resize`) since the last call.
+pub fn Engine.take_errors(mut engine: Engine) -> Vec<EngineError> {
+    let out = engine.errors.clone()
+    engine.errors = []
+    out
+}
+
 pub fn Engine.eval(mut engine: Engine, src: str) -> bsh.render.Batch needs { Native } fails { JsError } {
-    let cx = engine.cx
-    Native.begin(cx, TURN_MILLIS)
-    defer Native.end(cx)
-    defer clear_ops(cx)
-    run_eval(cx, src)?
-    let ops = take_ops(cx)?
-    engine.apply_ops(ops)?
+    let turn = engine.eval_turn(src)
+    let EngineTurn { batch, errors } = turn
+    let failure = turn_failure(errors)
+    match failure {
+        .Some(err) => fail err,
+        .None => {
+            let i: u64 = 0
+            while i < errors.len() {
+                engine.errors.push(errors[i].clone())
+                i += 1
+            }
+            batch
+        }
+    }
 }
 
 pub fn Engine.press(mut engine: Engine, id: u32) -> bsh.render.Batch needs { Native } fails { JsError } {
-    let cx = engine.cx
-    Native.begin(cx, TURN_MILLIS)
-    defer Native.end(cx)
-    defer clear_ops(cx)
-    press_node(cx, id)?
-    check_pending(cx)?
-    flush_runtime(cx)?
-    let ops = take_ops(cx)?
-    engine.apply_ops(ops)?
+    let turn = engine.press_turn(id)
+    let EngineTurn { batch, errors } = turn
+    let failure = turn_failure(errors)
+    match failure {
+        .Some(err) => fail err,
+        .None => {
+            let i: u64 = 0
+            while i < errors.len() {
+                engine.errors.push(errors[i].clone())
+                i += 1
+            }
+            batch
+        }
+    }
 }
 
 pub fn Engine.advance(mut engine: Engine, millis: u64) -> bsh.render.Batch needs { Native } fails { JsError } {
-    let cx = engine.cx
-    Native.begin(cx, TURN_MILLIS)
-    defer Native.end(cx)
-    defer clear_ops(cx)
-    let _ = cx.advance(millis)
-    check_pending(cx)?
-    flush_runtime(cx)?
-    let ops = take_ops(cx)?
-    engine.apply_ops(ops)?
+    let turn = engine.advance_turn(millis)
+    let EngineTurn { batch, errors } = turn
+    let failure = turn_failure(errors)
+    match failure {
+        .Some(err) => fail err,
+        .None => {
+            let i: u64 = 0
+            while i < errors.len() {
+                engine.errors.push(errors[i].clone())
+                i += 1
+            }
+            batch
+        }
+    }
 }
 
 pub fn Engine.resize(mut engine: Engine, viewport: bsh.geometry.Size) -> bsh.render.Batch needs { Native } fails { JsError } {
+    let turn = engine.resize_turn(viewport)
+    let EngineTurn { batch, errors } = turn
+    let failure = turn_failure(errors)
+    match failure {
+        .Some(err) => fail err,
+        .None => {
+            let i: u64 = 0
+            while i < errors.len() {
+                engine.errors.push(errors[i].clone())
+                i += 1
+            }
+            batch
+        }
+    }
+}
+
+pub fn Engine.eval_turn(mut engine: Engine, src: str) -> EngineTurn needs { Native } {
+    if engine.stopped {
+        return empty_turn()
+    }
+    let cx = engine.cx
+    if cx.fatal() {
+        return engine.finish_stopped(cx, empty_errors())
+    }
+    Native.begin(cx, TURN_MILLIS)
+    defer Native.end(cx)
+    let errors = empty_errors()
+    let result = Native.eval(cx, src)
+    if !cx.fatal() && Native.failed(cx) == 0 {
+        let _ = Native.jobs(cx, result)
+    }
+    engine.finish_turn(cx, "Load", mut errors)
+}
+
+pub fn Engine.press_turn(mut engine: Engine, id: u32) -> EngineTurn needs { Native } {
+    if engine.stopped {
+        return empty_turn()
+    }
+    let cx = engine.cx
+    if cx.fatal() {
+        return engine.finish_stopped(cx, empty_errors())
+    }
+    Native.begin(cx, TURN_MILLIS)
+    defer Native.end(cx)
+    let errors = empty_errors()
+    let pressed = try { press_node(cx, id)? }
+    match pressed {
+        .Ok(_) => {}
+        .Err(err) => {
+            let message = move err.message
+            push_error(mut errors, "Input", message)
+        }
+    }
+    engine.finish_turn(cx, "Uncaught", mut errors)
+}
+
+pub fn Engine.advance_turn(mut engine: Engine, millis: u64) -> EngineTurn needs { Native } {
+    if engine.stopped {
+        return empty_turn()
+    }
+    let cx = engine.cx
+    if cx.fatal() {
+        return engine.finish_stopped(cx, empty_errors())
+    }
+    Native.begin(cx, TURN_MILLIS)
+    defer Native.end(cx)
+    let errors = empty_errors()
+    cx.advance(millis)
+    engine.finish_turn(cx, "Uncaught", mut errors)
+}
+
+pub fn Engine.resize_turn(mut engine: Engine, viewport: bsh.geometry.Size) -> EngineTurn needs { Native } {
+    if engine.stopped {
+        return empty_turn()
+    }
+    if !std.f32.is_finite(viewport.width) || !std.f32.is_finite(viewport.height)
+        || viewport.width < 0.0 || viewport.height < 0.0
+    {
+        let errors: Vec<EngineError> = []
+        push_error(mut errors, "Input", "viewport size must be finite and non-negative")
+        return EngineTurn { batch: bsh.render.Batch { items: [] }, errors: errors }
+    }
+    let cx = engine.cx
+    if cx.fatal() {
+        return engine.finish_stopped(cx, empty_errors())
+    }
+    Native.begin(cx, TURN_MILLIS)
+    defer Native.end(cx)
+    let errors = empty_errors()
     engine.viewport = viewport
-    let ops: Vec<bsh.render.Op> = []
-    engine.apply_ops(ops)?
+    cx.environment_set_window(viewport.width, viewport.height)
+    engine.finish_turn(cx, "Uncaught", mut errors)
+}
+
+priv fn turn_failure(errors: Vec<EngineError>) -> Option<JsError> {
+    let i: u64 = 0
+    while i < errors.len() {
+        let kind = errors[i].kind.clone()
+        if kind == "Load" || kind == "Input" || kind == "Apply" || kind == "Stopped" {
+            let message = errors[i].message.clone()
+            return .Some(JsError { message: move message })
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn Engine.finish_stopped(mut engine: Engine, cx: Cx, errors: Vec<EngineError>) -> EngineTurn needs { Native } {
+    let out = errors.clone()
+    if !engine.stopped {
+        engine.stopped = true
+        let reason = cx.take_fatal()
+        match reason {
+            .Some(text) => push_error(mut out, "Stopped", text),
+            .None => push_error(mut out, "Stopped", "the script was stopped"),
+        }
+    }
+    EngineTurn { batch: bsh.render.Batch { items: [] }, errors: out }
+}
+
+priv fn Engine.finish_turn(
+    mut engine: Engine,
+    cx: Cx,
+    primary_kind: str,
+    mut errors: Vec<EngineError>,
+) -> EngineTurn needs { Native } {
+    if !cx.fatal() {
+        capture_pending(cx, primary_kind, mut errors)
+        cx.flush()
+        if !cx.fatal() {
+            capture_pending(cx, "Uncaught", mut errors)
+        }
+        drain_jobs(cx, mut errors)
+        if !cx.fatal() {
+            take_service_errors(cx, mut errors)
+            let rejections = cx.take_rejections()
+            let count = rejections.len()
+            let i: u64 = 0
+            while i < count {
+                let message = rejections[i].clone()
+                push_error(mut errors, "Rejection", message)
+                i += 1
+            }
+            if !cx.fatal() {
+                take_service_errors(cx, mut errors)
+            }
+        }
+    }
+    if cx.fatal() {
+        if !engine.stopped {
+            engine.stopped = true
+            let reason = cx.take_fatal()
+            match reason {
+                .Some(text) => push_error(mut errors, "Stopped", text),
+                .None => push_error(mut errors, "Stopped", "the script was stopped"),
+            }
+        }
+        let stopped_errors = errors.clone()
+        return EngineTurn {
+            batch: bsh.render.Batch { items: [] }
+            errors: stopped_errors
+        }
+    }
+    let batch = apply_turn_ops(mut engine, cx, mut errors)
+    let out = errors.clone()
+    EngineTurn { batch: batch, errors: out }
+}
+
+priv fn drain_jobs(cx: Cx, mut errors: Vec<EngineError>) needs { Native } {
+    let rounds: u32 = 0
+    while rounds < MAX_JOB_ROUNDS {
+        if cx.fatal() {
+            return
+        }
+        if Native.failed(cx) != 0 {
+            if Native.expired(cx) != 0 {
+                capture_pending(cx, "Uncaught", mut errors)
+                return
+            }
+            capture_pending(cx, "Uncaught", mut errors)
+        }
+        if cx.fatal() || Native.expired(cx) != 0 {
+            return
+        }
+        let status = Native.jobs(cx, NO_RESULT)
+        if cx.fatal() {
+            return
+        }
+        if status < 0 {
+            if Native.expired(cx) != 0 {
+                capture_pending(cx, "Uncaught", mut errors)
+                return
+            }
+            capture_pending(cx, "Uncaught", mut errors)
+            rounds += 1
+            continue
+        }
+        if Native.failed(cx) != 0 {
+            capture_pending(cx, "Uncaught", mut errors)
+        }
+        return
+    }
+    if !cx.fatal() && Native.failed(cx) != 0 {
+        capture_pending(cx, "Uncaught", mut errors)
+    }
+}
+
+priv fn take_service_errors(cx: Cx, mut errors: Vec<EngineError>) needs { Native } {
+    if cx.fatal() || Native.failed(cx) != 0 {
+        return
+    }
+    let list = Cx.get(cx, STATE, "serviceErrors")
+    if kind_of(cx, list) != KIND_ARRAY || Native.failed(cx) != 0 {
+        return
+    }
+    let count = Native.length(cx, list)
+    if Native.failed(cx) != 0 {
+        let _ = Native.error(cx)
+        return
+    }
+    let i: u32 = 0
+    while i < count {
+        let entry = Native.at(cx, list, i)
+        if Native.failed(cx) != 0 || entry == EXCEPTION || kind_of(cx, entry) != KIND_OBJECT {
+            if Native.failed(cx) != 0 {
+                let _ = Native.error(cx)
+            }
+            i += 1
+            continue
+        }
+        let kind = text_of(cx, Cx.get(cx, entry, "kind"))
+        let message = text_of(cx, Cx.get(cx, entry, "message"))
+        if Native.failed(cx) != 0 {
+            let _ = Native.error(cx)
+            i += 1
+            continue
+        }
+        push_error(mut errors, kind, message)
+        i += 1
+    }
+    Native.truncate(cx, list, 0)
+    if Native.failed(cx) != 0 {
+        let _ = Native.error(cx)
+    }
+}
+
+priv fn apply_turn_ops(
+    mut engine: Engine,
+    cx: Cx,
+    mut errors: Vec<EngineError>,
+) -> bsh.render.Batch needs { Native } {
+    let taken = try { take_ops(cx)? }
+    match taken {
+        .Ok(ops) => {
+            let applied = try { engine.apply_ops(ops)? }
+            match applied {
+                .Ok(batch) => batch,
+                .Err(err) => {
+                    let message = move err.message
+                    push_error(mut errors, "Apply", message)
+                    bsh.render.Batch { items: [] }
+                }
+            }
+        }
+        .Err(err) => {
+            let message = move err.message
+            push_error(mut errors, "Input", message)
+            bsh.render.Batch { items: [] }
+        }
+    }
 }
 
 priv fn clear_ops(cx: Cx) needs { Native } {
+    if cx.fatal() || Native.failed(cx) != 0 {
+        return
+    }
     let ops = Native.get(cx, STATE, "ops")
-    if kind_of(cx, ops) == KIND_ARRAY {
+    if kind_of(cx, ops) == KIND_ARRAY && Native.failed(cx) == 0 {
         Native.truncate(cx, ops, 0)
     }
 }
 
-priv fn run_eval(cx: Cx, src: str) needs { Native } fails { JsError } {
-    let result = Native.eval(cx, src)
-    let _ = Native.jobs(cx, result)
-    check_pending(cx)?
-    flush_runtime(cx)?
-}
-
-priv fn flush_runtime(cx: Cx) needs { Native } fails { JsError } {
-    let _ = cx.flush()
-    let _ = Native.jobs(cx, NO_RESULT)
-    check_pending(cx)?
-}
-
 priv fn press_node(cx: Cx, id: u32) needs { Native } fails { JsError } {
     let nodes = Native.get(cx, STATE, "nodes")
+    if Native.failed(cx) != 0 {
+        let message = pending_text(cx, "Internal node table is unavailable")
+        fail JsError { message: move message }
+    }
     if kind_of(cx, nodes) != KIND_ARRAY {
         fail JsError { message: "Internal node table is unavailable" }
     }
     let count = Native.length(cx, nodes)
+    if Native.failed(cx) != 0 {
+        let message = pending_text(cx, "Internal node table is unavailable")
+        fail JsError { message: move message }
+    }
     if id >= count {
         fail JsError { message: "Unknown node id $id" }
     }
     let node = Native.at(cx, nodes, id)
+    if Native.failed(cx) != 0 {
+        let message = pending_text(cx, "Unknown node id $id")
+        fail JsError { message: move message }
+    }
     if kind_of(cx, node) != KIND_OBJECT {
         fail JsError { message: "Unknown node id $id" }
     }
     let props = Native.get(cx, node, "props")
+    if Native.failed(cx) != 0 {
+        let message = pending_text(cx, "Invalid node props")
+        fail JsError { message: move message }
+    }
     if kind_of(cx, props) == KIND_OBJECT {
         let handler = Native.get(cx, props, "onPress")
+        if Native.failed(cx) != 0 {
+            let message = pending_text(cx, "Invalid onPress")
+            fail JsError { message: move message }
+        }
         if kind_of(cx, handler) == KIND_FUNCTION {
-            let owner = Native.get(cx, node, "owner")
-            if kind_of(cx, owner) == KIND_EMPTY {
+            let owner_value = Native.get(cx, node, "owner")
+            if Native.failed(cx) != 0 {
+                let message = pending_text(cx, "Invalid node owner")
+                fail JsError { message: move message }
+            }
+            let owner = if kind_of(cx, owner_value) == KIND_NUMBER {
+                Native.numeric(cx, owner_value).to_u32()
+            } else {
+                0
+            }
+            if owner == 0 {
                 let _ = cx.batch_call(handler, [])
             } else {
-                let _ = cx.run_owned(owner, handler, [])
+                let _ = cx.call_owned_batched(owner, handler, [])
             }
         }
     }
 }
 
+priv fn style_take_len(cx: Cx, value: u32, mut budget: StyleDecode) -> u32 needs { Native } fails { JsError } {
+    let len = Native.length(cx, value)
+    if Native.failed(cx) != 0 || cx.fatal() {
+        let message = pending_text(cx, "Invalid style array length")
+        fail JsError { message: move message }
+    }
+    if len > budget.left {
+        let message = "nsh: arrays of more than 1048576 items in all cannot be read (one says it has $len)"
+        fail JsError { message: move message }
+    }
+    budget.left -= len
+    len
+}
+
 priv fn read_u32(cx: Cx, value: u32, what: str) -> u32 needs { Native } fails { JsError } {
+    if Native.failed(cx) != 0 {
+        let message = pending_text(cx, "Invalid $what number")
+        fail JsError { message: move message }
+    }
     if kind_of(cx, value) != KIND_NUMBER {
         fail JsError { message: "Invalid $what number" }
     }
@@ -206,6 +666,10 @@ priv fn read_u32(cx: Cx, value: u32, what: str) -> u32 needs { Native } fails { 
 }
 
 priv fn read_text(cx: Cx, value: u32, what: str) -> str needs { Native } fails { JsError } {
+    if Native.failed(cx) != 0 {
+        let message = pending_text(cx, "Invalid $what value")
+        fail JsError { message: move message }
+    }
     if kind_of(cx, value) == KIND_STRING {
         return text_of(cx, value)
     }
@@ -219,6 +683,10 @@ priv fn read_text(cx: Cx, value: u32, what: str) -> str needs { Native } fails {
 }
 
 priv fn read_press(cx: Cx, value: u32) -> bool needs { Native } fails { JsError } {
+    if Native.failed(cx) != 0 {
+        let message = pending_text(cx, "Invalid onPress value")
+        fail JsError { message: move message }
+    }
     if kind_of(cx, value) == KIND_FUNCTION {
         return true
     }
@@ -232,6 +700,13 @@ priv fn read_press(cx: Cx, value: u32) -> bool needs { Native } fails { JsError 
 }
 
 priv fn read_pointer(cx: Cx, value: u32) -> bsh.render.PointerEvents needs { Native } fails { JsError } {
+    if Native.failed(cx) != 0 {
+        let message = pending_text(cx, "Invalid pointerEvents value")
+        fail JsError { message: move message }
+    }
+    if is_undefined(cx, value) {
+        return .Auto
+    }
     if kind_of(cx, value) == KIND_EMPTY {
         return .Auto
     }
@@ -296,37 +771,76 @@ priv fn read_kind(name: str) -> bsh.render.Kind fails { JsError } {
 
 priv fn decode_style(cx: Cx, value: u32) -> StyleBuild needs { Native } fails { JsError } {
     let built = StyleBuild { style: bsh.render.Style {} }
-    apply_style(cx, mut built, value)?
+    let budget = StyleDecode { left: STYLE_MAX_ITEMS }
+    apply_style_entries(cx, mut built, value, 0, mut budget)?
     built
 }
 
-priv fn apply_style(cx: Cx, mut built: StyleBuild, value: u32) -> () needs { Native } fails { JsError } {
+/// Flattens style objects and (React Native-style) arrays left to right with
+/// the same depth and array-item bounds as Rust `protocol::style_entries`.
+priv fn apply_style_entries(
+    cx: Cx,
+    mut built: StyleBuild,
+    value: u32,
+    depth: u32,
+    mut budget: StyleDecode,
+) -> () needs { Native } fails { JsError } {
+    if Native.failed(cx) != 0 {
+        let message = pending_text(cx, "Invalid style value")
+        fail JsError { message: move message }
+    }
     let value_kind = kind_of(cx, value)
-    if value_kind == KIND_EMPTY || value_kind == KIND_BOOL {
+    if value_kind != KIND_ARRAY && value_kind != KIND_OBJECT {
+        // Falsy entries and host values are ignored, as Rust skips anything
+        // that is neither a style object nor an array of styles.
         return
     }
     if value_kind == KIND_ARRAY {
-        let count = Native.length(cx, value)
-        for index in 0..count {
+        if depth > STYLE_MAX_DEPTH {
+            fail JsError { message: "nsh: styles nested too deeply" }
+        }
+        let count = style_take_len(cx, value, mut budget)?
+        let index: u32 = 0
+        while index < count {
             let item = Native.at(cx, value, index)
-            apply_style(cx, mut built, item)?
+            if Native.failed(cx) != 0 {
+                let message = pending_text(cx, "Invalid style value")
+                fail JsError { message: move message }
+            }
+            apply_style_entries(cx, mut built, item, depth + 1, mut budget)?
+            index += 1
         }
         return
     }
-    if value_kind != KIND_OBJECT {
-        fail JsError { message: "Invalid style value" }
-    }
     let keys = Native.keys(cx, value)
+    if Native.failed(cx) != 0 {
+        let message = pending_text(cx, "Invalid style value")
+        fail JsError { message: move message }
+    }
     let count = Native.length(cx, keys)
-    for index in 0..count {
+    if Native.failed(cx) != 0 {
+        let message = pending_text(cx, "Invalid style value")
+        fail JsError { message: move message }
+    }
+    let index: u32 = 0
+    while index < count {
         let key_value = Native.at(cx, keys, index)
+        if Native.failed(cx) != 0 {
+            let message = pending_text(cx, "Invalid style property name")
+            fail JsError { message: move message }
+        }
         if kind_of(cx, key_value) != KIND_STRING {
             fail JsError { message: "Invalid style property name" }
         }
         let key = text_of(cx, key_value)
         let field = Native.get(cx, value, key)
+        if Native.failed(cx) != 0 {
+            let message = pending_text(cx, "Invalid style value for $key")
+            fail JsError { message: move message }
+        }
         if key == "pointerEvents" {
             built.pointer = .Some(read_pointer(cx, field)?)
+            index += 1
             continue
         }
         if key == "numberOfLines" || key == "maxLines" {
@@ -335,55 +849,172 @@ priv fn apply_style(cx: Cx, mut built: StyleBuild, value: u32) -> () needs { Nat
             } else {
                 built.max_lines = .Some(read_u32(cx, field, "number of lines")?)
             }
+            index += 1
             continue
         }
-        let field_kind = kind_of(cx, field)
-        if field_kind == KIND_NUMBER {
-            let number = Native.numeric(cx, field)
-            if !std.f64.is_finite(number) {
-                fail JsError { message: "Invalid style number for $key" }
+        // `undefined` leaves the property untouched; `null` resets it.
+        if is_undefined(cx, field) {
+            index += 1
+            continue
+        }
+        let decoded = style_value(cx, field, 0, mut budget)?
+        let result = try built.style.set(key, decoded)
+        if result is .Err(_) {
+            fail JsError { message: "Invalid style property: $key" }
+        }
+        index += 1
+    }
+}
+
+/// Decodes one structured style value into `StyleValue` (`List`, `Object`,
+/// `Null`, numbers, strings and booleans), bounded by the shared item budget
+/// and nesting depth.
+priv fn style_value(
+    cx: Cx,
+    value: u32,
+    depth: u32,
+    mut budget: StyleDecode,
+) -> bsh.render.StyleValue needs { Native } fails { JsError } {
+    if Native.failed(cx) != 0 {
+        let message = pending_text(cx, "Invalid style value")
+        fail JsError { message: move message }
+    }
+    let value_kind = kind_of(cx, value)
+    if value_kind == KIND_EMPTY {
+        return .Null
+    }
+    if value_kind == KIND_BOOL {
+        return .Bool(Native.truthy(cx, value) != 0)
+    }
+    if value_kind == KIND_NUMBER {
+        let number = Native.numeric(cx, value)
+        if !std.f64.is_finite(number) {
+            fail JsError { message: "Invalid style number" }
+        }
+        return .Number(number)
+    }
+    if value_kind == KIND_STRING {
+        return .Text(text_of(cx, value))
+    }
+    if value_kind == KIND_ARRAY {
+        if depth > STYLE_MAX_DEPTH {
+            fail JsError { message: "nsh: styles nested too deeply" }
+        }
+        let count = style_take_len(cx, value, mut budget)?
+        let items: Vec<bsh.render.StyleValue> = []
+        let index: u32 = 0
+        while index < count {
+            let item = Native.at(cx, value, index)
+            if Native.failed(cx) != 0 {
+                let message = pending_text(cx, "Invalid style value")
+                fail JsError { message: move message }
             }
-            let result = try built.style.set(key, .Number(number))
-            if result is .Err(_) {
-                fail JsError { message: "Invalid style property: $key" }
+            items.push(style_value(cx, item, depth + 1, mut budget)?)
+            index += 1
+        }
+        return .List(move items)
+    }
+    if value_kind == KIND_OBJECT {
+        if depth > STYLE_MAX_DEPTH {
+            fail JsError { message: "nsh: styles nested too deeply" }
+        }
+        let keys = Native.keys(cx, value)
+        if Native.failed(cx) != 0 {
+            let message = pending_text(cx, "Invalid style value")
+            fail JsError { message: move message }
+        }
+        let count = Native.length(cx, keys)
+        if Native.failed(cx) != 0 {
+            let message = pending_text(cx, "Invalid style value")
+            fail JsError { message: move message }
+        }
+        let fields: Vec<bsh.render.StyleField> = []
+        let index: u32 = 0
+        while index < count {
+            let key_value = Native.at(cx, keys, index)
+            if Native.failed(cx) != 0 || kind_of(cx, key_value) != KIND_STRING {
+                if Native.failed(cx) != 0 {
+                    let message = pending_text(cx, "Invalid style property name")
+                    fail JsError { message: move message }
+                }
+                fail JsError { message: "Invalid style property name" }
             }
-        } else if field_kind == KIND_STRING {
-            let text = text_of(cx, field)
-            let result = try built.style.set(key, .Text(move text))
-            if result is .Err(_) {
-                fail JsError { message: "Invalid style property: $key" }
+            let key = text_of(cx, key_value)
+            let field = Native.get(cx, value, key)
+            if Native.failed(cx) != 0 {
+                let message = pending_text(cx, "Invalid style value for $key")
+                fail JsError { message: move message }
             }
-        } else if field_kind == KIND_BOOL {
-            let flag = Native.truthy(cx, field) != 0
-            let result = try built.style.set(key, .Bool(flag))
-            if result is .Err(_) {
-                fail JsError { message: "Invalid style property: $key" }
-            }
-        } else if field_kind == KIND_EMPTY {
-            // null/undefined leaves the property at its default value.
-        } else {
-            fail JsError { message: "Invalid style value for $key" }
+            let item = style_value(cx, field, depth + 1, mut budget)?
+            fields.push(bsh.render.StyleField { key: move key, value: move item })
+            index += 1
+        }
+        return .Object(move fields)
+    }
+    fail JsError { message: "Invalid style value" }
+}
+
+priv fn take_ops(cx: Cx) -> Vec<bsh.render.Op> needs { Native } fails { JsError } {
+    let result = try { take_ops_inner(cx)? }
+    if !cx.fatal() {
+        if Native.failed(cx) != 0 {
+            let _ = Native.error(cx)
+        }
+        let queue = Native.get(cx, STATE, "ops")
+        if kind_of(cx, queue) == KIND_ARRAY && Native.failed(cx) == 0 {
+            Native.truncate(cx, queue, 0)
+        }
+        if Native.failed(cx) != 0 {
+            let _ = Native.error(cx)
+        }
+    }
+    match result {
+        .Ok(ops) => ops,
+        .Err(err) => {
+            let message = move err.message
+            fail JsError { message: move message }
         }
     }
 }
 
-priv fn take_ops(cx: Cx) -> Vec<bsh.render.Op> needs { Native } fails { JsError } {
+priv fn take_ops_inner(cx: Cx) -> Vec<bsh.render.Op> needs { Native } fails { JsError } {
     let queue = Native.get(cx, STATE, "ops")
+    if Native.failed(cx) != 0 {
+        let message = pending_text(cx, "Internal operation queue is unavailable")
+        fail JsError { message: move message }
+    }
     if kind_of(cx, queue) != KIND_ARRAY {
         fail JsError { message: "Internal operation queue is unavailable" }
     }
     let count = Native.length(cx, queue)
+    if Native.failed(cx) != 0 {
+        let message = pending_text(cx, "Internal operation queue is unavailable")
+        fail JsError { message: move message }
+    }
     let ops: Vec<bsh.render.Op> = []
-    for index in 0..count {
+    let index: u32 = 0
+    while index < count {
         let entry = Native.at(cx, queue, index)
+        if Native.failed(cx) != 0 {
+            let message = pending_text(cx, "Operation $index is not a list")
+            fail JsError { message: move message }
+        }
         if kind_of(cx, entry) != KIND_ARRAY {
             fail JsError { message: "Operation $index is not a list" }
         }
         let fields = Native.length(cx, entry)
+        if Native.failed(cx) != 0 {
+            let message = pending_text(cx, "Operation $index is not a list")
+            fail JsError { message: move message }
+        }
         if fields != 4 {
             fail JsError { message: "Operation $index has $fields fields" }
         }
         let tag_value = Native.at(cx, entry, 0)
+        if Native.failed(cx) != 0 {
+            let message = pending_text(cx, "Operation $index has no tag")
+            fail JsError { message: move message }
+        }
         if kind_of(cx, tag_value) != KIND_STRING {
             fail JsError { message: "Operation $index has no tag" }
         }
@@ -391,6 +1022,10 @@ priv fn take_ops(cx: Cx) -> Vec<bsh.render.Op> needs { Native } fails { JsError 
         let id = read_u32(cx, Native.at(cx, entry, 1), "node id")?
         let a = Native.at(cx, entry, 2)
         let b = Native.at(cx, entry, 3)
+        if Native.failed(cx) != 0 {
+            let message = pending_text(cx, "Invalid operation $index")
+            fail JsError { message: move message }
+        }
         if tag == "create" {
             if kind_of(cx, a) != KIND_STRING {
                 fail JsError { message: "Operation $index has no node kind" }
@@ -408,7 +1043,17 @@ priv fn take_ops(cx: Cx) -> Vec<bsh.render.Op> needs { Native } fails { JsError 
                 fail JsError { message: "Operation $index has no property name" }
             }
             let key = text_of(cx, a)
-            if key == "style" {
+            if id == 1 {
+                if key != "uiTheme" && key != "tailwindTheme" {
+                    fail JsError { message: "Unknown property: $key" }
+                }
+                if kind_of(cx, b) != KIND_STRING {
+                    fail JsError { message: "Invalid $key value" }
+                }
+                if key == "uiTheme" {
+                    cx.env_sync_root_options()
+                }
+            } else if key == "style" {
                 let built = decode_style(cx, b)?
                 let pointer = built.pointer
                 let lines = built.max_lines
@@ -453,17 +1098,19 @@ priv fn take_ops(cx: Cx) -> Vec<bsh.render.Op> needs { Native } fails { JsError 
         } else {
             fail JsError { message: "Unknown operation: $tag" }
         }
+        index += 1
     }
-    check_pending(cx)?
-    Native.truncate(cx, queue, 0)
     ops
 }
 
-priv fn Engine.apply_ops(mut engine: Engine, ops: Vec<bsh.render.Op>) -> bsh.render.Batch fails { JsError } {
+priv fn Engine.apply_ops(mut engine: Engine, ops: Vec<bsh.render.Op>) -> bsh.render.Batch needs { Native } fails { JsError } {
     let viewport = engine.viewport
     let result = try engine.tree.commit(ops, viewport)
     match move result {
-        .Ok(batch) => batch,
+        .Ok(batch) => {
+            engine.cx.dom_commit()
+            batch
+        }
         .Err(err) => {
             let message = move err.message
             fail JsError { message: move message }

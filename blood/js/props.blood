@@ -56,7 +56,6 @@ priv fn props_intrinsics(cx: Cx) -> u32 needs { Native } {
     cx.set(intrin, "reflectGet", cx.get(reflect, "get"))
     cx.set(intrin, "reflectSet", cx.get(reflect, "set"))
     cx.set(intrin, "reflectConstruct", cx.get(reflect, "construct"))
-    cx.set(intrin, "getOwnPropertyDescriptor", cx.get(object_ctor, "getOwnPropertyDescriptor"))
     cx.set(intrin, "defineProperty", cx.get(object_ctor, "defineProperty"))
     cx.set(intrin, "create", cx.get(object_ctor, "create"))
     cx.set(intrin, "hasOwnProperty", cx.get(object_proto, "hasOwnProperty"))
@@ -96,24 +95,6 @@ priv fn props_own_keys(cx: Cx, obj: u32) -> u32 needs { Native } {
     }
     let call_args: [u32] = [obj]
     let result = Native.call(cx, own, reflect, call_args)
-    if props_failed(cx, result) {
-        return EXCEPTION
-    }
-    result
-}
-
-priv fn props_get_descriptor(cx: Cx, obj: u32, key: u32) -> u32 needs { Native } {
-    let intrin = props_intrinsics(cx)
-    if props_failed(cx, intrin) {
-        return EXCEPTION
-    }
-    let func = cx.get(intrin, "getOwnPropertyDescriptor")
-    let object_ctor = cx.get(intrin, "Object")
-    if props_failed(cx, func) || props_failed(cx, object_ctor) {
-        return EXCEPTION
-    }
-    let call_args: [u32] = [obj, key]
-    let result = Native.call(cx, func, object_ctor, call_args)
     if props_failed(cx, result) {
         return EXCEPTION
     }
@@ -251,7 +232,7 @@ priv fn props_has_own(cx: Cx, obj: u32, key: u32) -> i32 needs { Native } {
 }
 
 priv fn props_has_enumerable_own(cx: Cx, obj: u32, key: u32) -> i32 needs { Native } {
-    let desc = props_get_descriptor(cx, obj, key)
+    let desc = cx.own_descriptor(obj, key)
     if props_failed(cx, desc) {
         return -1
     }
@@ -498,7 +479,7 @@ priv fn props_copy_property(cx: Cx, target: u32, source: u32, key: u32) -> u32 n
         }
         return 0
     }
-    let desc = props_get_descriptor(cx, source, key)
+    let desc = cx.own_descriptor(source, key)
     if props_failed(cx, desc) {
         return EXCEPTION
     }
@@ -509,10 +490,11 @@ priv fn props_copy_property(cx: Cx, target: u32, source: u32, key: u32) -> u32 n
     if props_failed(cx, get_key) {
         return EXCEPTION
     }
-    let accessor = props_has_own(cx, desc, get_key)
-    if accessor < 0 {
+    let get_desc = cx.own_descriptor(desc, get_key)
+    if props_failed(cx, get_desc) {
         return EXCEPTION
     }
+    let accessor: i32 = if cx.kind(get_desc) == .Empty { 0 } else { 1 }
     let out = Native.object(cx)
     if props_failed(cx, out) {
         return EXCEPTION

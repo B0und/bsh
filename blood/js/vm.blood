@@ -131,6 +131,8 @@ pub fn dispatch(cx: Cx, op: u32, capture: u32, args: [u32]) -> u32 {
         if op < 250 { return cx.collection(op, capture, args) }
         if op < 300 { return cx.services(op, capture, args) }
         if op < 400 { return cx.base(op, capture, args) }
+        if op < 500 { return cx.environment(op, capture, args) }
+        // 500..599 is reserved for future standard modules.
         Native.raise(cx, "Unknown native operation")
     }
 }

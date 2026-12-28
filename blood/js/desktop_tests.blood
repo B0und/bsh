@@ -1,0 +1,303 @@
+namespace bsh.js
+
+priv fn desk_test_install(cx: Cx) -> (u32, u32, u32) needs { Native } {
+    let nsh = Native.object(cx)
+    let rt = Native.object(cx)
+    let desktop = Native.object(cx)
+    cx.install_reactive(nsh)
+    cx.install_dom(nsh, rt, desktop)
+    cx.install_environment(nsh, desktop)
+    Native.module(cx, c"nsh", nsh)
+    Native.module(cx, c"nsh:rt", rt)
+    Native.module(cx, c"nsh/desktop", desktop)
+    (nsh, rt, desktop)
+}
+
+priv fn desk_test_global(cx: Cx, key: str) -> u32 needs { Native } {
+    Cx.get(cx, Native.global(cx), key)
+}
+
+priv fn desk_test_take_error(cx: Cx) -> u32 needs { Native } {
+    if Native.failed(cx) == 0 {
+        return UNDEFINED
+    }
+    Native.error(cx)
+}
+
+priv fn desk_test_ref_op(cx: Cx, record: u32, method: u64, args: [u32]) -> u32 needs { Native } {
+    let capture = Native.list(cx)
+    Cx.push(cx, capture, record)
+    Cx.push(cx, capture, Native.number(cx, method.to_f64()))
+    cx.environment(418, capture, args)
+}
+
+priv fn desk_test_record(cx: Cx, key: str) -> u32 needs { Native } {
+    let desk = Cx.get(cx, STATE, "desktop")
+    Cx.get(cx, desk, key)
+}
+
+priv fn desk_test_render(cx: Cx, on: bool) needs { Native } {
+    let env = Cx.get(cx, STATE, "environment")
+    Cx.set(cx, env, "renderDepth", Native.number(cx, if on { 1.0 } else { 0.0 }))
+}
+
+test "desktop off desktops reports no windows and keeps the surface ref" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        let (_, _, desktop) = desk_test_install(cx)
+        assert Native.truthy(cx, Cx.get(cx, desktop, "isAvailable")) == 0
+        let bar = cx.environment(417, 0, [])
+        assert Native.numeric(cx, Cx.get(cx, bar, "height")) == 0.0
+        assert Native.numeric(cx, Cx.get(cx, bar, "left")) == 0.0
+        assert Native.numeric(cx, Cx.get(cx, bar, "right")) == 0.0
+        let state = cx.environment(416, 0, [])
+        assert cx.kind(state) == .Empty
+        let focused = cx.environment(415, 0, [])
+        assert cx.kind(focused) == .Empty
+        let get_main = cx.environment(412, 0, [Native.string(cx, "main")])
+        assert cx.kind(get_main) == .Empty
+        let windows = cx.environment(414, 0, [])
+        assert Native.length(cx, windows) == 1
+        let main = Native.at(cx, windows, 0)
+        assert cx.text(Cx.get(cx, main, "id")) == "main"
+        assert Native.truthy(cx, Cx.get(cx, main, "main")) != 0
+        assert cx.kind(Cx.get(cx, main, "parent")) == .Empty
+        assert cx.kind(Cx.get(cx, main, "state")) == .Function
+        assert cx.kind(Cx.get(cx, main, "titleBar")) == .Function
+
+        // currentWindow throws a TypeError outside a render and returns the
+        // surface inside one.
+        let outside = cx.environment(413, 0, [])
+        let err = desk_test_take_error(cx)
+        assert outside == EXCEPTION || err != UNDEFINED
+        assert cx.text(err).contains("currentWindow")
+        assert cx.kind(Cx.get(cx, err, "code")) == .Empty
+        desk_test_render(cx, true)
+        let inside = cx.environment(413, 0, [])
+        desk_test_render(cx, false)
+        assert Native.equal(cx, inside, main) != 0
+
+        let surface = desk_test_record(cx, "surface")
+        assert cx.kind(desk_test_ref_op(cx, surface, 0, [])) == .Empty
+        let ref_bar = desk_test_ref_op(cx, surface, 1, [])
+        assert Native.numeric(cx, Cx.get(cx, ref_bar, "height")) == 0.0
+        cx.eval("globalThis.attrs = { title: 'Doc', titleBar: { style: 'hidden', height: 40 }, frame: 'default' };")?
+        let attrs = desk_test_global(cx, "attrs")
+        assert desk_test_ref_op(cx, surface, 2, [attrs]) == UNDEFINED
+        let bad_mode = desk_test_ref_op(cx, surface, 9, [Native.string(cx, "huge")])
+        assert bad_mode == EXCEPTION || Native.failed(cx) != 0
+        assert cx.text(desk_test_take_error(cx)).contains("setMode")
+        assert desk_test_ref_op(cx, surface, 3, []) == UNDEFINED
+        assert desk_test_ref_op(cx, surface, 6, []) == UNDEFINED
+
+        // Global shortcut invalid arguments throw; valid off-desktop ones
+        // resolve false.
+        let missing = cx.environment(427, 0, [UNDEFINED, UNDEFINED])
+        assert missing == EXCEPTION || Native.failed(cx) != 0
+        let err = desk_test_take_error(cx)
+        assert cx.text(err).contains("keystroke")
+        let no_fn = cx.environment(427, 0, [Native.string(cx, "mod+shift+k"), UNDEFINED])
+        assert no_fn == EXCEPTION || Native.failed(cx) != 0
+        let _ = desk_test_take_error(cx)
+        cx.eval("globalThis.noop = () => {};")?
+        let noop = desk_test_global(cx, "noop")
+        let promise = cx.environment(427, 0, [Native.string(cx, "mod+shift+k"), noop])
+        assert cx.kind(promise) == .Object
+        Cx.set(cx, Native.global(cx), "scPromise", promise)
+        cx.eval("globalThis.scResult = 'pending'; scPromise.then(v => scResult = String(v));")?
+        assert cx.text(desk_test_global(cx, "scResult")) == "false"
+        assert cx.environment(428, 0, [Native.string(cx, "mod+shift+k")]) == UNDEFINED
+        assert cx.environment(429, 0, []) == UNDEFINED
+    }
+}
+
+test "desktop menus, tray and application functions follow NSH off-desktop rules" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        let _ = desk_test_install(cx)
+        // Off the desktop an invalid menu is ignored, and popup resolves
+        // at once without validating its items.
+        let invalid_menu = Native.list(cx)
+        Cx.push(cx, invalid_menu, Native.number(cx, 42.0))
+        assert cx.environment(421, 0, [invalid_menu]) == UNDEFINED
+        let popup = cx.environment(423, 0, [invalid_menu])
+        Cx.set(cx, Native.global(cx), "popupPromise", popup)
+        cx.eval("globalThis.popupResult = 'pending'; popupPromise.then(v => popupResult = 'resolved:' + v);")?
+        assert cx.text(desk_test_global(cx, "popupResult")) == "resolved:undefined"
+        assert cx.environment(422, 0, [UNDEFINED]) == UNDEFINED
+        assert cx.environment(424, 0, [Native.string(cx, "copy")]) == UNDEFINED
+        let bad_role = cx.environment(424, 0, [Native.string(cx, "nonsense")])
+        assert bad_role == EXCEPTION || Native.failed(cx) != 0
+        assert cx.text(desk_test_take_error(cx)).contains("Menu.perform")
+        assert cx.environment(425, 0, [Native.string(cx, "autoHide")]) == UNDEFINED
+        let bad_bar = cx.environment(425, 0, [Native.string(cx, "nonsense")])
+        assert bad_bar == EXCEPTION || Native.failed(cx) != 0
+        assert cx.text(desk_test_take_error(cx)).contains("setMenuBar")
+        assert cx.environment(426, 0, [invalid_menu]) == UNDEFINED
+
+        let launch = cx.environment(430, 0, [])
+        assert Native.length(cx, Cx.get(cx, launch, "args")) == 0
+        assert cx.text(Cx.get(cx, launch, "cwd")) == ""
+        Cx.set(cx, Native.global(cx), "lal", cx.environment(433, 0, []))
+        cx.eval("globalThis.lalResult = 'pending'; lal.then(v => lalResult = typeof v + ':' + v);")?
+        assert cx.text(desk_test_global(cx, "lalResult")) == "boolean:false"
+
+        Cx.set(cx, Native.global(cx), "setLal", cx.environment(434, 0, [Native.boolean(cx, 1)]))
+        cx.eval("globalThis.setLalResult = 'pending'; setLal.then(() => setLalResult = 'resolved', e => setLalResult = e.code);")?
+        assert cx.text(desk_test_global(cx, "setLalResult")) == "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"
+        Cx.set(cx, Native.global(cx), "setLalBad", cx.environment(434, 0, [UNDEFINED]))
+        cx.eval("globalThis.setLalBadResult = 'pending'; setLalBad.then(() => setLalBadResult = 'resolved', e => setLalBadResult = e.name);")?
+        assert cx.text(desk_test_global(cx, "setLalBadResult")) == "TypeError"
+
+        let bad_mode = cx.environment(435, 0, [Native.string(cx, "sometimes")])
+        assert bad_mode == EXCEPTION || Native.failed(cx) != 0
+        let _ = desk_test_take_error(cx)
+        assert cx.environment(435, 0, [Native.string(cx, "explicit")]) == UNDEFINED
+        let app_state = desk_test_record(cx, "applicationState")
+        assert cx.text(Cx.get(cx, app_state, "quitMode")) == "explicit"
+        cx.eval("globalThis.options = { system: true, mainWindowClose: true }; globalThis.badOptions = { system: 1 };")?
+        assert cx.environment(436, 0, [desk_test_global(cx, "options")]) == UNDEFINED
+        let bad_options = cx.environment(436, 0, [desk_test_global(cx, "badOptions")])
+        assert bad_options == EXCEPTION || Native.failed(cx) != 0
+        let _ = desk_test_take_error(cx)
+        assert cx.environment(437, 0, []) == UNDEFINED
+        cx.eval("globalThis.appListener = () => { globalThis.quitSeen = (globalThis.quitSeen || 0) + 1; };")?
+        let listener = desk_test_global(cx, "appListener")
+        let stop = cx.environment(438, 0, [Native.string(cx, "quit"), listener])
+        assert cx.kind(stop) == .Function
+        assert cx.environment(431, 0, []) == UNDEFINED
+        assert cx.text(Cx.get(cx, app_state, "lastCommand")) == "quit"
+        assert cx.environment(432, 0, []) == UNDEFINED
+        assert cx.text(Cx.get(cx, app_state, "lastCommand")) == "restart"
+        let bad_event = cx.environment(438, 0, [Native.string(cx, "nonsense"), listener])
+        assert bad_event == EXCEPTION || Native.failed(cx) != 0
+        let _ = desk_test_take_error(cx)
+    }
+}
+
+test "desktop creates the implicit main window after a plain root mounts" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        let _ = desk_test_install(cx)
+        cx.environment_configure("macos", "desktop", 1200.0, 800.0)
+        assert Native.length(cx, cx.environment(414, 0, [])) == 0
+        let dispose = cx.desktop_after_mount(UNDEFINED)
+        assert dispose == UNDEFINED
+        let windows = cx.environment(414, 0, [])
+        assert Native.length(cx, windows) == 1
+        let main = Native.at(cx, windows, 0)
+        assert cx.text(Cx.get(cx, main, "id")) == "main"
+        assert Native.truthy(cx, Cx.get(cx, main, "main")) != 0
+        // Calling after another implicit main already exists adds nothing.
+        let _ = cx.desktop_after_mount(UNDEFINED)
+        assert Native.length(cx, cx.environment(414, 0, [])) == 1
+    }
+}
+
+test "desktop windows on macOS keep capability checks, state and close events" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        let (_, _, desktop) = desk_test_install(cx)
+        cx.environment_configure("macos", "desktop", 1200.0, 800.0)
+        assert Native.truthy(cx, Cx.get(cx, desktop, "isAvailable")) != 0
+        let displays = Cx.env_read_part(cx, "displays")
+        assert cx.kind(displays) == .Array && Native.length(cx, displays) == 0
+
+        cx.desktop_set_capabilities(true, 4, false, false, true)
+        cx.eval("globalThis.Comp = () => undefined; globalThis.closed = 0; globalThis.onClosed = () => { closed += 1; };")?
+        let comp = desk_test_global(cx, "Comp")
+        let on_closed = desk_test_global(cx, "onClosed")
+        // Main window created lazily by currentWindow while rendering.
+        desk_test_render(cx, true)
+        let main = cx.environment(413, 0, [])
+        desk_test_render(cx, false)
+        assert cx.text(Cx.get(cx, main, "id")) == "main"
+
+        cx.eval("globalThis.optA = { id: 'a', kind: 'popup' }; globalThis.optB = { id: 'b' }; globalThis.optC = { id: 'c' }; globalThis.optD = { id: 'd' }; globalThis.optOverlay = { id: 'hud', kind: 'overlay' }; globalThis.optBoxNone = { id: 'palette', kind: 'popup', pointerEvents: 'box-none' };")?
+        let opt_a = desk_test_global(cx, "optA")
+        let opt_b = desk_test_global(cx, "optB")
+        let opt_c = desk_test_global(cx, "optC")
+        let opt_d = desk_test_global(cx, "optD")
+        let opt_overlay = desk_test_global(cx, "optOverlay")
+        let opt_box_none = desk_test_global(cx, "optBoxNone")
+        let handle_a = cx.environment(411, 0, [comp, opt_a])
+        assert cx.kind(handle_a) == .Object
+        let again = cx.environment(411, 0, [comp, opt_a])
+        assert Native.equal(cx, handle_a, again) != 0
+        let handle_b = cx.environment(411, 0, [comp, opt_b])
+        assert cx.kind(handle_b) == .Object
+        let handle_c = cx.environment(411, 0, [comp, opt_c])
+        assert cx.kind(handle_c) == .Object
+        let denied_overlay = cx.environment(411, 0, [comp, opt_overlay])
+        assert denied_overlay == EXCEPTION || Native.failed(cx) != 0
+        let err = desk_test_take_error(cx)
+        assert cx.text(Cx.get(cx, err, "code")) == "ERR_ACCESS_DENIED"
+        assert cx.text(Cx.get(cx, err, "permission")) == "windows"
+        assert cx.text(Cx.get(cx, err, "resource")) == "hud"
+        let denied_box = cx.environment(411, 0, [comp, opt_box_none])
+        assert denied_box == EXCEPTION || Native.failed(cx) != 0
+        err = desk_test_take_error(cx)
+        assert cx.text(Cx.get(cx, err, "resource")) == "palette"
+        let denied_max = cx.environment(411, 0, [comp, opt_d])
+        assert denied_max == EXCEPTION || Native.failed(cx) != 0
+        err = desk_test_take_error(cx)
+        assert cx.text(Cx.get(cx, err, "resource")) == "d"
+
+        let windows = cx.environment(414, 0, [])
+        assert Native.length(cx, windows) == 4
+        assert cx.text(Cx.get(cx, Native.at(cx, windows, 0), "id")) == "main"
+        let get_a = cx.environment(412, 0, [Native.string(cx, "a")])
+        assert Native.equal(cx, get_a, handle_a) != 0
+        assert cx.kind(Cx.get(cx, handle_a, "parent")) == .Empty
+
+        // Close events and per-window state.
+        let desk = Cx.get(cx, STATE, "desktop")
+        let record_a = desk_find_record(cx, desk, "a")
+        assert desk_is_open(cx, record_a)
+        let listen = desk_test_ref_op(cx, record_a, 14, [Native.string(cx, "close"), on_closed])
+        assert cx.kind(listen) == .Function
+        assert cx.kind(desk_test_ref_op(cx, record_a, 0, [])) == .Empty
+        assert desk_test_ref_op(cx, record_a, 6, []) == UNDEFINED
+        // The close event payload is undefined, and the listener ran.
+        assert cx.text(desk_test_global(cx, "closed")) == "1"
+        assert cx.kind(cx.environment(412, 0, [Native.string(cx, "a")])) == .Empty
+        assert Native.length(cx, cx.environment(414, 0, [])) == 3
+        assert desk_test_ref_op(cx, record_a, 6, []) == UNDEFINED
+
+        // Title bar and window state of the main window update reactively.
+        cx.environment_set_title_bar(38.0, 78.0, 0.0)
+        let bar = cx.environment(417, 0, [])
+        assert Native.numeric(cx, Cx.get(cx, bar, "height")) == 38.0
+        assert Native.numeric(cx, Cx.get(cx, bar, "left")) == 78.0
+        cx.eval(r#"
+globalThis.state1 = {
+  mode: "normal", minimized: false, visible: true, focused: false,
+  bounds: { origin: { x: 0, y: 0 }, size: { width: 1200, height: 800 } },
+  contentBounds: { origin: { x: 0, y: 0 }, size: { width: 1200, height: 800 } },
+  placement: { mode: "normal", bounds: { origin: { x: 0, y: 0 }, size: { width: 1200, height: 800 } } },
+  display: null, scaleFactor: 1,
+};
+globalThis.state2 = { ...state1, focused: true };
+"#)?
+        cx.environment_set_window_state(desk_test_global(cx, "state1"))
+        let state = cx.environment(416, 0, [])
+        let state_size = Cx.get(cx, Cx.get(cx, state, "bounds"), "size")
+        assert Native.numeric(cx, Cx.get(cx, state_size, "width")) == 1200.0
+        assert cx.kind(cx.environment(415, 0, [])) == .Empty
+        cx.environment_set_window_state(desk_test_global(cx, "state2"))
+        let focused = cx.environment(415, 0, [])
+        assert Native.equal(cx, focused, main) != 0
+    }
+}

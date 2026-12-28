@@ -9,22 +9,18 @@
 ///   timer and frame behaviour. Rejected promises returned by timer/frame
 ///   handlers after the job checkpoint are reported as unhandled rejections.
 ///   Both are appended to `STATE.consoleLog` (`uncaught exception: ...` /
-///   `unhandled rejection: ...`); the engine/VM must expose the same host
-///   error and rejection handler hooks as Rust `Host::set_error_handler` and
-///   `Host::set_rejection_handler` and route these service reports there
-///   instead of leaving them console-only.
+///   `unhandled rejection: ...`) and queued in `STATE.serviceErrors` as
+///   `{ kind, message }`; the engine drains that queue before ending a turn
+///   and reports it through its host error channel.
 /// - A spent shared turn deadline is fatal: the pending JavaScript exception
 ///   (interruption or `job deadline exceeded`) is left for
 ///   `Engine`/`VM::check_pending` to propagate as `JsError`; services must
 ///   not consume it or advance the clock past unrun work.
-/// - Detached/unawaited promise rejections are not observable through the
-///   current bridge (`Native.jobs` only checks a supplied result promise).
-///   The VM/bridge must install QuickJS's promise rejection tracker
-///   (`JS_SetHostPromiseRejectionTracker`, as Rust `Host` does), collect
-///   rejections until end of turn and route them to a rejection handler
-///   (Rust `Host::set_rejection_handler`) before they can be reported like
-///   ordinary uncaught rejections. Services report the subset they can see
-///   (promises returned by timer/frame handlers) through the same error path.
+/// - Returned promise rejections from timer/frame handlers are marked handled
+///   by `Native.jobs` and reported through `svc_report_rejection`. Detached
+///   rejections stay in the bridge's bounded tracker and the engine drains
+///   them with `Cx.take_rejections` after jobs, before `Native.end`, so each
+///   rejection is reported once.
 namespace bsh.js
 
 const SVC_OP_SET_TIMEOUT: u32 = 250
@@ -40,6 +36,7 @@ const SVC_OP_OWNER_RELEASE: u32 = 259
 const SVC_OP_UNTRACKED_STRING: u32 = 260
 const SVC_OP_UNTRACKED_CALL: u32 = 261
 const SVC_OP_UNTRACKED_GET: u32 = 262
+const SVC_OP_BATCHED_OWNED_CALL: u32 = 263
 
 /// `RX_OP_EXPORT_UNTRACKED` in reactive.blood: runs a zero-argument native
 /// wrapper with the reactive listener cleared and restored afterwards.
@@ -58,6 +55,7 @@ const SVC_FRAME_MS: f64 = 16.666666666666668
 /// scheduled, as an Instant that cannot hold them is skipped.
 const SVC_MAX_TIMER_DELAY: f64 = 9007199254740991.0
 const SVC_CONSOLE_LIMIT: u64 = 512
+const SVC_ERROR_LIMIT: u64 = 512
 const SVC_CONSOLE_LINE_BYTES: u64 = 4096
 /// A self-rescheduling zero-delay callback stops here instead of keeping a
 /// deterministic advance busy forever.
@@ -112,6 +110,7 @@ pub fn Cx.install_services(cx: Cx) needs { Native } {
     Cx.set(cx, services, "isError", is_error)
     Cx.set(cx, STATE, "services", services)
     Cx.set(cx, STATE, "consoleLog", Native.list(cx))
+    Cx.set(cx, STATE, "serviceErrors", Native.list(cx))
 
     let console_obj = Native.object(cx)
     Cx.set(cx, console_obj, "log", Native.function(cx, SVC_OP_CONSOLE, Cx.num(cx, 0)))
@@ -196,6 +195,14 @@ pub fn Cx.services(cx: Cx, op: u32, capture: u32, args: [u32]) -> u32 needs { Na
         Native.release(cx, mark)
         return UNDEFINED
     }
+    if op == SVC_OP_BATCHED_OWNED_CALL {
+        let result = svc_batched_owned_call(cx, capture)
+        if Native.failed(cx) != 0 || result == EXCEPTION {
+            Native.release(cx, mark)
+            return EXCEPTION
+        }
+        return result
+    }
     if op == SVC_OP_OWNER_RELEASE {
         svc_release_owner(cx, capture)
         Native.release(cx, mark)
@@ -235,6 +242,9 @@ pub fn Cx.services(cx: Cx, op: u32, capture: u32, args: [u32]) -> u32 needs { Na
 /// the shared turn deadline expires, the clock stays at the last work run
 /// and remaining work waits for the next turn.
 pub fn Cx.advance(cx: Cx, millis: u64) needs { Native } {
+    if cx.fatal() {
+        return
+    }
     let mark = Native.mark(cx)
     defer Native.release(cx, mark)
     let services = svc_services(cx)
@@ -246,7 +256,7 @@ pub fn Cx.advance(cx: Cx, millis: u64) needs { Native } {
     svc_drain_jobs(cx)
     let rounds: u64 = 0
     while rounds < SVC_MAX_ADVANCE_ROUNDS {
-        if Native.expired(cx) != 0 {
+        if cx.fatal() || Native.expired(cx) != 0 {
             break
         }
         if !svc_advance_once(cx, to) {
@@ -254,19 +264,24 @@ pub fn Cx.advance(cx: Cx, millis: u64) needs { Native } {
         }
         rounds += 1
     }
-    if Native.expired(cx) == 0 {
+    if !cx.fatal() && Native.expired(cx) == 0 {
         let current = svc_clock(cx, services)
         if current < to {
             svc_set_clock(cx, services, to)
         }
     }
-    svc_drain_jobs(cx)
+    if !cx.fatal() {
+        svc_drain_jobs(cx)
+    }
 }
 
 /// Earliest deadline, in milliseconds on this VM's deterministic clock, of
 /// pending timer, animation-frame or queued-microtask work. Returns `None`
 /// when the VM has nothing scheduled; never runs JavaScript.
 pub fn Cx.next_deadline(cx: Cx) -> Option<f64> needs { Native } {
+    if cx.fatal() {
+        return .None
+    }
     let mark = Native.mark(cx)
     defer Native.release(cx, mark)
     let services = svc_services(cx)
@@ -557,49 +572,82 @@ priv fn svc_console(cx: Cx, args: [u32]) needs { Native } {
     svc_append_console(cx, line)
 }
 
-priv fn svc_report_pending_with(cx: Cx, prefix: str) needs { Native } {
+priv fn svc_record_service_error(cx: Cx, kind: str, message: str) needs { Native } {
+    let list = Cx.get(cx, STATE, "serviceErrors")
+    if Native.kind(cx, list) != SVC_KIND_ARRAY {
+        list = Native.list(cx)
+        Cx.set(cx, STATE, "serviceErrors", list)
+    }
+    let len = Native.length(cx, list).to_u64()
+    if len >= SVC_ERROR_LIMIT {
+        let i: u64 = 1
+        while i < len {
+            let value = Native.at(cx, list, i.to_u32())
+            Native.put(cx, list, (i - 1).to_u32(), value)
+            i += 1
+        }
+        Native.truncate(cx, list, (len - 1).to_u32())
+    }
+    let entry = Native.object(cx)
+    Cx.set(cx, entry, "kind", Native.string(cx, kind))
+    Cx.set(cx, entry, "message", Native.string(cx, message))
+    Cx.push(cx, list, entry)
+}
+
+priv fn svc_report_pending_with(cx: Cx, prefix: str, kind: str) needs { Native } {
     if Native.failed(cx) == 0 {
         return
     }
-    // A spent turn deadline is fatal to the current engine turn: keep the
-    // pending exception for Engine/VM check_pending instead of turning an
-    // interrupted turn into a successful callback report.
-    if Native.expired(cx) != 0 {
+    // A fatal stop has its own `Stopped` report from the engine; a spent
+    // turn deadline stays pending for the engine's turn error.
+    if cx.fatal() || Native.expired(cx) != 0 {
         return
     }
     let error = Native.error(cx)
-    let line = prefix.clone()
-    svc_format_value(cx, error, mut line)
+    let detail = ""
+    svc_format_value(cx, error, mut detail)
     if Native.failed(cx) != 0 {
         let _ = Native.error(cx)
     }
+    let line = prefix.clone()
+    line.push(detail)
     svc_append_console(cx, line)
+    if Native.failed(cx) != 0 {
+        let _ = Native.error(cx)
+    }
+    svc_record_service_error(cx, kind, detail)
     if Native.failed(cx) != 0 {
         let _ = Native.error(cx)
     }
 }
 
 priv fn svc_report_pending(cx: Cx) needs { Native } {
-    svc_report_pending_with(cx, "uncaught exception: ")
+    svc_report_pending_with(cx, "uncaught exception: ", "Uncaught")
 }
 
 priv fn svc_report_rejection(cx: Cx) needs { Native } {
-    svc_report_pending_with(cx, "unhandled rejection: ")
+    svc_report_pending_with(cx, "unhandled rejection: ", "Rejection")
 }
 
 priv fn svc_drain_jobs(cx: Cx) needs { Native } {
     let rounds: u64 = 0
     while rounds < SVC_MAX_JOB_ROUNDS {
+        if cx.fatal() {
+            return
+        }
         if Native.failed(cx) != 0 {
             if Native.expired(cx) != 0 {
                 return
             }
             svc_report_pending(cx)
         }
-        if Native.expired(cx) != 0 {
+        if cx.fatal() || Native.expired(cx) != 0 {
             return
         }
         let _ = Native.jobs(cx, UNDEFINED)
+        if cx.fatal() {
+            return
+        }
         if Native.failed(cx) != 0 {
             if Native.expired(cx) != 0 {
                 return
@@ -610,30 +658,36 @@ priv fn svc_drain_jobs(cx: Cx) needs { Native } {
         }
         break
     }
-    if Native.failed(cx) != 0 && Native.expired(cx) == 0 {
+    if !cx.fatal() && Native.failed(cx) != 0 && Native.expired(cx) == 0 {
         svc_report_pending(cx)
     }
 }
 
 priv fn svc_invoke_handler(cx: Cx, owner: u32, callback: u32, args: [u32]) -> u32 needs { Native } {
+    if cx.fatal() {
+        return UNDEFINED
+    }
     if Native.failed(cx) != 0 {
         if Native.expired(cx) != 0 {
             return UNDEFINED
         }
         svc_report_pending(cx)
     }
-    if Native.expired(cx) != 0 {
+    if cx.fatal() || Native.expired(cx) != 0 {
         return UNDEFINED
     }
     let result = Cx.run_owned(cx, owner, callback, args)
-    if Native.expired(cx) != 0 {
+    if cx.fatal() || Native.expired(cx) != 0 {
         return result
     }
     if result == EXCEPTION || Native.failed(cx) != 0 {
         svc_report_pending(cx)
     }
+    if cx.fatal() {
+        return result
+    }
     Cx.flush(cx)
-    if Native.failed(cx) != 0 && Native.expired(cx) == 0 {
+    if !cx.fatal() && Native.failed(cx) != 0 && Native.expired(cx) == 0 {
         svc_report_pending(cx)
     }
     result
@@ -641,22 +695,77 @@ priv fn svc_invoke_handler(cx: Cx, owner: u32, callback: u32, args: [u32]) -> u3
 
 priv fn svc_run_handler(cx: Cx, owner: u32, callback: u32, args: [u32]) needs { Native } {
     let result = svc_invoke_handler(cx, owner, callback, args)
-    if Native.expired(cx) != 0 {
+    if cx.fatal() || Native.expired(cx) != 0 {
         return
     }
     if Native.failed(cx) != 0 {
         svc_report_pending(cx)
     }
     svc_drain_jobs(cx)
-    if Native.expired(cx) != 0 || Native.failed(cx) != 0 {
+    if cx.fatal() || Native.expired(cx) != 0 || Native.failed(cx) != 0 {
         return
     }
     if result != EXCEPTION && result != UNDEFINED {
         let _ = Native.jobs(cx, result)
-        if Native.failed(cx) != 0 && Native.expired(cx) == 0 {
+        if !cx.fatal() && Native.failed(cx) != 0 && Native.expired(cx) == 0 {
             svc_report_rejection(cx)
         }
     }
+}
+
+/// Calls callback with args under a reactive owner inside one handler batch
+/// (`batch_call`): writes in the callback queue computations and effects and
+/// flush together at the batch end, with the callback's error preserved.
+pub fn Cx.call_owned_batched(cx: Cx, owner: u32, callback: u32, args: [u32]) -> u32 needs { Native } {
+    let capture = Native.list(cx)
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    Cx.push(cx, capture, Native.number(cx, owner.to_f64()))
+    Cx.push(cx, capture, callback)
+    let arg_list = Native.list(cx)
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        Cx.push(cx, arg_list, args[i])
+        i += 1
+    }
+    Cx.push(cx, capture, arg_list)
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let wrapper = Native.function(cx, SVC_OP_BATCHED_OWNED_CALL, capture)
+    if Native.failed(cx) != 0 || wrapper == EXCEPTION {
+        return EXCEPTION
+    }
+    let no_args: [u32] = []
+    Cx.batch_call(cx, wrapper, no_args)
+}
+
+priv fn svc_batched_owned_call(cx: Cx, capture: u32) -> u32 needs { Native } {
+    let owner_value = Native.at(cx, capture, 0)
+    let callback = Native.at(cx, capture, 1)
+    let arg_list = Native.at(cx, capture, 2)
+    if Native.failed(cx) != 0 || owner_value == EXCEPTION || callback == EXCEPTION {
+        return EXCEPTION
+    }
+    let owner = Native.numeric(cx, owner_value).to_u32()
+    let args: Vec<u32> = []
+    if Native.kind(cx, arg_list) == SVC_KIND_ARRAY {
+        let len = Native.length(cx, arg_list).to_u64()
+        let i: u64 = 0
+        while i < len {
+            let item = Native.at(cx, arg_list, i.to_u32())
+            if Native.failed(cx) != 0 || item == EXCEPTION {
+                return EXCEPTION
+            }
+            args.push(item)
+            i += 1
+        }
+    }
+    Cx.run_owned(cx, owner, callback, args.view_of())
 }
 
 priv fn svc_parse_handle(cx: Cx, value: u32) -> Option<u32> needs { Native } {
@@ -1282,6 +1391,9 @@ priv fn svc_run_frame(cx: Cx, services: u32, frame_time: f64) needs { Native } {
 }
 
 priv fn svc_advance_once(cx: Cx, to: f64) -> bool needs { Native } {
+    if cx.fatal() {
+        return false
+    }
     let mark = Native.mark(cx)
     defer Native.release(cx, mark)
     let services = svc_services(cx)

@@ -1,0 +1,35 @@
+namespace bsh.js
+
+test "each recycles the literal children of a deleted history row" {
+    provide { Native } {
+        let engine = Engine.open(bsh.geometry.size(390.0, 844.0))?
+        defer Engine.close(move engine)
+        let _ = engine.eval(r#"
+import { mount, signal } from "nsh";
+import { append, each, element, insert, prop, text } from "nsh:rt";
+mount(() => {
+    const value = signal(1);
+    const root = element("view");
+    prop(root, "onPress", () => value.update(n => n + 1));
+    insert(root, each(() => [value()], item => {
+        const row = element("text");
+        append(row, text("• "));
+        insert(row, () => item());
+        return row;
+    }));
+    return root;
+});
+"#)?
+        let root = engine.tree.nodes[1].children[0]
+        let first = engine.tree.nodes[root].children[0]
+        let literal = engine.tree.nodes[first].children[0]
+        assert engine.tree.nodes[first].content == "• 1"
+        let _ = engine.press(root)?
+        assert !engine.tree.nodes[literal].live
+        let _ = engine.press(root)?
+        assert engine.tree.nodes[root].children.len() == 1
+        let row = engine.tree.nodes[root].children[0]
+        assert engine.tree.nodes[row].children.contains(literal)
+        assert engine.tree.nodes[row].content == "• 3"
+    }
+}

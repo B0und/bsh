@@ -1,0 +1,361 @@
+namespace bsh.js
+
+priv fn env_test_install(cx: Cx) -> (u32, u32, u32) needs { Native } {
+    let nsh = Native.object(cx)
+    let rt = Native.object(cx)
+    let desktop = Native.object(cx)
+    cx.install_reactive(nsh)
+    cx.install_dom(nsh, rt, desktop)
+    cx.install_environment(nsh, desktop)
+    Native.module(cx, c"nsh", nsh)
+    Native.module(cx, c"nsh:rt", rt)
+    Native.module(cx, c"nsh/desktop", desktop)
+    (nsh, rt, desktop)
+}
+
+priv fn env_test_global(cx: Cx, key: str) -> u32 needs { Native } {
+    Cx.get(cx, Native.global(cx), key)
+}
+
+priv fn env_test_error(cx: Cx) -> str needs { Native } {
+    if Native.failed(cx) == 0 {
+        return ""
+    }
+    let err = Native.error(cx)
+    cx.text(err)
+}
+
+priv fn env_test_read(cx: Cx, name: str) -> u32 needs { Native } {
+    Cx.env_read_part(cx, name)
+}
+
+priv fn env_test_number_field(cx: Cx, obj: u32, key: str) -> f64 needs { Native } {
+    Native.numeric(cx, Cx.get(cx, obj, key))
+}
+
+test "environment installs the headless NSH defaults and platform exports" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        let (nsh, _, _) = env_test_install(cx)
+        cx.eval(r#"
+import { platform } from "nsh";
+globalThis.platform = platform;
+"#)?
+        let platform = env_test_global(cx, "platform")
+        assert cx.kind(platform) == .Object
+        assert cx.text(Cx.get(cx, platform, "name")) == "ios"
+        assert cx.text(Cx.get(cx, platform, "os")) == "ios"
+        assert cx.text(Cx.get(cx, platform, "idiom")) == "phone"
+        assert cx.text(Cx.get(cx, platform, "version")) == "0.0"
+        assert Native.truthy(cx, Cx.get(cx, platform, "desktop")) == 0
+        assert Native.truthy(cx, Cx.get(cx, platform, "catalyst")) == 0
+        assert cx.kind(Cx.get(cx, platform, "select")) == .Function
+
+        let size = env_test_read(cx, "windowSize")
+        assert env_test_number_field(cx, size, "width") == 390.0
+        assert env_test_number_field(cx, size, "height") == 844.0
+        let classes = ""
+        classes.push(cx.text(env_test_read(cx, "horizontalSizeClass")))
+        classes.push("/")
+        classes.push(cx.text(env_test_read(cx, "verticalSizeClass")))
+        assert classes == "compact/regular"
+        assert cx.text(env_test_read(cx, "colorScheme")) == "light"
+        assert cx.kind(env_test_read(cx, "accentColor")) == .Empty
+        assert Native.numeric(cx, env_test_read(cx, "fontScale")) == 1.0
+        assert Native.numeric(cx, env_test_read(cx, "pixelRatio")) == 1.0
+        assert cx.text(env_test_read(cx, "lifecycle")) == "active"
+        assert Native.numeric(cx, env_test_read(cx, "wakeCount")) == 0.0
+        assert cx.text(env_test_read(cx, "locale")) == "en-US"
+        let settings = env_test_read(cx, "localeSettings")
+        assert cx.text(Cx.get(cx, settings, "timeZone")) == "UTC"
+        assert cx.text(Cx.get(cx, settings, "hourCycle")) == "h12"
+        assert cx.text(Cx.get(cx, settings, "measurementSystem")) == "us"
+        assert cx.text(Cx.get(cx, settings, "temperatureUnit")) == "fahrenheit"
+        assert env_test_number_field(cx, settings, "firstDayOfWeek") == 7.0
+        let network = env_test_read(cx, "network")
+        assert Native.truthy(cx, Cx.get(cx, network, "online")) != 0
+        assert cx.text(Cx.get(cx, network, "kind")) == "unknown"
+        assert Native.truthy(cx, Cx.get(cx, network, "expensive")) == 0
+        assert Native.truthy(cx, Cx.get(cx, network, "constrained")) == 0
+        assert cx.text(Cx.get(cx, network, "cellularData")) == "unknown"
+        assert cx.kind(env_test_read(cx, "perfStats")) == .Empty
+        assert cx.kind(env_test_read(cx, "inputModality")) == .Empty
+        assert Native.truthy(cx, env_test_read(cx, "fpsEnabled")) == 0
+        assert Native.truthy(cx, env_test_read(cx, "shadersAvailable")) != 0
+        assert Native.truthy(cx, env_test_read(cx, "reduceMotion")) == 0
+        assert Native.truthy(cx, env_test_read(cx, "screenReaderEnabled")) == 0
+        let keyboard = env_test_read(cx, "keyboardFrame")
+        assert env_test_number_field(cx, keyboard, "height") == 0.0
+        assert env_test_number_field(cx, keyboard, "duration") == 250.0
+        assert Native.length(cx, env_test_read(cx, "reservedRegions")) == 0
+        let _ = nsh
+    }
+}
+
+test "platform.select picks names, os, desktop/mobile, native and default" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        let _ = env_test_install(cx)
+        cx.eval(r#"
+globalThis.spec1 = { android: "android", ios: "ios", default: "other" };
+globalThis.spec2 = { mobile: "mobile", desktop: "desktop" };
+globalThis.spec3 = { native: "native", default: "default" };
+globalThis.spec4 = { web: "web", default: "other" };
+"#)?
+        let picked = cx.environment(ENV_OP_PLATFORM_SELECT, 0, [env_test_global(cx, "spec1")])
+        assert cx.text(picked) == "ios"
+        picked = cx.environment(ENV_OP_PLATFORM_SELECT, 0, [env_test_global(cx, "spec2")])
+        assert cx.text(picked) == "mobile"
+        picked = cx.environment(ENV_OP_PLATFORM_SELECT, 0, [env_test_global(cx, "spec3")])
+        assert cx.text(picked) == "native"
+        picked = cx.environment(ENV_OP_PLATFORM_SELECT, 0, [env_test_global(cx, "spec4")])
+        assert cx.text(picked) == "other"
+
+        // A browser on the web has no `native` key.
+        cx.environment_configure("web", "phone", 390.0, 844.0)
+        picked = cx.environment(ENV_OP_PLATFORM_SELECT, 0, [env_test_global(cx, "spec3")])
+        assert cx.text(picked) == "default"
+
+        // A desktop platform selects desktop and its OS.
+        cx.environment_configure("macos", "desktop", 1200.0, 800.0)
+        picked = cx.environment(ENV_OP_PLATFORM_SELECT, 0, [env_test_global(cx, "spec2")])
+        assert cx.text(picked) == "desktop"
+        let env = Cx.get(cx, STATE, "environment")
+        let plat = Cx.get(cx, env, "platform")
+        assert cx.text(Cx.get(cx, plat, "os")) == "macos"
+        assert cx.text(Cx.get(cx, plat, "idiom")) == "desktop"
+        assert Native.truthy(cx, Cx.get(cx, plat, "desktop")) != 0
+    }
+}
+
+test "color scheme and font scale validate input and update reactive parts" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        let _ = env_test_install(cx)
+        // Expose the readonly accessors in a fixture module so JS effects can
+        // track them before the host wires the environment dispatcher.
+        let fixture = Native.object(cx)
+        Cx.set(cx, fixture, "colorScheme", Cx.env_accessor(cx, "colorScheme"))
+        Cx.set(cx, fixture, "fontScale", Cx.env_accessor(cx, "fontScale"))
+        Native.module(cx, c"fixture", fixture)
+        cx.eval(r#"
+import { effect } from "nsh";
+import { colorScheme, fontScale } from "fixture";
+globalThis.log = [];
+effect(() => log.push("scheme:" + colorScheme()));
+effect(() => log.push("font:" + fontScale()));
+"#)?
+        cx.flush()
+        assert cx.text(env_test_global(cx, "log")).contains("scheme:light")
+        cx.eval("globalThis.log = [];")?
+        assert cx.environment(ENV_OP_SET_COLOR_SCHEME, 0, [Native.string(cx, "dark")]) == UNDEFINED
+        assert cx.text(env_test_read(cx, "colorScheme")) == "dark"
+        let dark = Cx.get(cx, Native.global(cx), "log")
+        assert Native.length(cx, dark) > 0
+        assert cx.text(Native.at(cx, dark, 0)) == "scheme:dark"
+        // system returns to the system light scheme.
+        assert cx.environment(ENV_OP_SET_COLOR_SCHEME, 0, [Native.string(cx, "system")]) == UNDEFINED
+        assert cx.text(env_test_read(cx, "colorScheme")) == "light"
+        cx.environment_set_system_scheme("dark")
+        cx.environment_set_system_scheme("light")
+        // Forced light ignores a system change.
+        let _ = cx.environment(ENV_OP_SET_COLOR_SCHEME, 0, [Native.string(cx, "light")])
+        cx.environment_set_system_scheme("dark")
+        assert cx.text(env_test_read(cx, "colorScheme")) == "light"
+        cx.environment_set_system_scheme("light")
+
+        // Invalid colour scheme throws TypeError and leaves the part.
+        let invalid = cx.environment(ENV_OP_SET_COLOR_SCHEME, 0, [Native.string(cx, "sepia")])
+        assert invalid == EXCEPTION || Native.failed(cx) != 0
+        let err = env_test_error(cx)
+        assert err.contains("setColorScheme")
+        assert cx.text(env_test_read(cx, "colorScheme")) == "light"
+
+        assert cx.environment(ENV_OP_SET_FONT_SCALE, 0, [Native.number(cx, 1.3)]) == UNDEFINED
+        assert Native.numeric(cx, env_test_read(cx, "fontScale")) == 1.3
+        assert cx.environment(ENV_OP_SET_FONT_SCALE, 0, [Native.string(cx, "system")]) == UNDEFINED
+        assert Native.numeric(cx, env_test_read(cx, "fontScale")) == 1.0
+        let bad_font = cx.environment(ENV_OP_SET_FONT_SCALE, 0, [Native.number(cx, -1.0)])
+        assert bad_font == EXCEPTION || Native.failed(cx) != 0
+        assert env_test_error(cx).contains("setFontScale")
+    }
+}
+
+test "default theme tokens and setTheme colors, radius, var and calc resolve" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        let _ = env_test_install(cx)
+        let primary = cx.environment(ENV_OP_TOKEN, 0, [Native.string(cx, "primary")])
+        assert cx.kind(primary) == .String
+        assert cx.text(primary).starts_with("#")
+        let radius = cx.environment(ENV_OP_TOKEN, 0, [Native.string(cx, "radius")])
+        assert cx.kind(radius) == .Number
+        assert Native.numeric(cx, radius) == 10.0
+        let missing = cx.environment(ENV_OP_TOKEN, 0, [Native.string(cx, "not-a-token")])
+        assert cx.kind(missing) == .Empty
+
+        cx.eval(r##"
+globalThis.theme1 = {
+  cssVars: {
+    theme: {
+      radius: "0.5rem",
+      "radius-card": "var(--radius)",
+      "radius-popover": "calc(var(--radius) + 4px)",
+    },
+    light: { brand: "#00ff00" },
+    dark: { brand: "#003300" },
+  },
+};
+globalThis.themeBad = { cssVars: { light: { brand: "#0000ff" }, dark: { brand: "#zz" } } };
+"##)?
+        assert cx.environment(ENV_OP_SET_THEME, 0, [env_test_global(cx, "theme1")]) == UNDEFINED
+        assert Native.numeric(cx, cx.environment(ENV_OP_TOKEN, 0, [Native.string(cx, "radius")])) == 8.0
+        assert Native.numeric(cx, cx.environment(ENV_OP_TOKEN, 0, [Native.string(cx, "radius-card")])) == 8.0
+        assert Native.numeric(cx, cx.environment(ENV_OP_TOKEN, 0, [Native.string(cx, "radius-popover")])) == 12.0
+        assert cx.text(cx.environment(ENV_OP_TOKEN, 0, [Native.string(cx, "brand")])) == "#00ff00ff"
+        let _ = cx.environment(ENV_OP_SET_COLOR_SCHEME, 0, [Native.string(cx, "dark")])
+        assert cx.text(cx.environment(ENV_OP_TOKEN, 0, [Native.string(cx, "brand")])) == "#003300ff"
+        let _ = cx.environment(ENV_OP_SET_COLOR_SCHEME, 0, [Native.string(cx, "light")])
+
+        let bad = cx.environment(ENV_OP_SET_THEME, 0, [env_test_global(cx, "themeBad")])
+        assert bad == EXCEPTION || Native.failed(cx) != 0
+        assert env_test_error(cx).contains("no color in the dark appearance")
+        assert cx.text(cx.environment(ENV_OP_TOKEN, 0, [Native.string(cx, "brand")])) == "#00ff00ff"
+
+        // null restores the built-in default theme.
+        cx.eval("globalThis.nullTheme = null;")?
+        let null_value = env_test_global(cx, "nullTheme")
+        let restored = cx.environment(ENV_OP_SET_THEME, 0, [null_value])
+        assert restored == UNDEFINED
+        assert Native.numeric(cx, cx.environment(ENV_OP_TOKEN, 0, [Native.string(cx, "radius")])) == 10.0
+        assert cx.kind(cx.environment(ENV_OP_TOKEN, 0, [Native.string(cx, "brand")])) == .Empty
+    }
+}
+
+test "root options from setup provide appInfo, appearance and built theme" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        let _ = env_test_install(cx)
+        cx.eval(r##"
+import { setup } from "nsh:rt";
+setup(
+  null,
+  '{"cssVars":{"light":{"brand":"#112233"},"theme":{"radius":"12px"}}}',
+  "dark",
+  null,
+  '{"id":"com.example.app","name":"Example","version":"1.2.3","build":7,"development":false}'
+);
+"##)?
+        let info = cx.environment(ENV_OP_APP_INFO, 0, [])
+        assert cx.text(Cx.get(cx, info, "id")) == "com.example.app"
+        assert cx.text(Cx.get(cx, info, "name")) == "Example"
+        assert cx.text(Cx.get(cx, info, "version")) == "1.2.3"
+        assert Native.numeric(cx, Cx.get(cx, info, "build")) == 7.0
+        assert Native.truthy(cx, Cx.get(cx, info, "development")) == 0
+        // colorScheme syncs the root appearance option before reading.
+        assert cx.text(cx.environment(ENV_OP_COLOR_SCHEME, 0, [])) == "dark"
+        assert Native.numeric(cx, cx.environment(ENV_OP_TOKEN, 0, [Native.string(cx, "radius")])) == 12.0
+        // The built theme follows the appearance: the light-only brand is
+        // the same in dark (NSH themes given in one section apply to both).
+        assert cx.text(cx.environment(ENV_OP_TOKEN, 0, [Native.string(cx, "brand")])) == "#112233ff"
+        // setTheme(null) returns the built nsh.json theme, not defaults.
+        cx.eval("globalThis.nullTheme = null;")?
+        let _ = cx.environment(ENV_OP_SET_THEME, 0, [env_test_global(cx, "nullTheme")])
+        assert Native.numeric(cx, cx.environment(ENV_OP_TOKEN, 0, [Native.string(cx, "radius")])) == 12.0
+
+        // Default appInfo has null fields and development false.
+        let .Some(other) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(other)
+        Native.begin(other, 5000)
+        defer Native.end(other)
+        let _ = env_test_install(other)
+        let empty_info = other.environment(ENV_OP_APP_INFO, 0, [])
+        assert other.kind(Cx.get(other, empty_info, "id")) == .Empty
+        assert Native.truthy(other, Cx.get(other, empty_info, "development")) == 0
+    }
+}
+
+test "environment config, safe area, title bar and per-surface isolation" {
+    provide { Native } {
+        let .Some(first) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(first)
+        let .Some(second) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(second)
+        Native.begin(first, 5000)
+        defer Native.end(first)
+        Native.begin(second, 5000)
+        defer Native.end(second)
+        let _ = env_test_install(first)
+        let _ = env_test_install(second)
+        first.environment_configure("macos", "desktop", 1200.0, 800.0)
+        first.environment_set_window(1000.0, 700.0)
+        first.environment_set_safe_area(24.0, 0.0, 10.0, 0.0)
+        let safe = env_test_read(first, "safeArea")
+        assert env_test_number_field(first, safe, "top") == 24.0
+        assert env_test_number_field(first, safe, "bottom") == 10.0
+        let size = env_test_read(first, "windowSize")
+        assert env_test_number_field(first, size, "width") == 1000.0
+        assert first.text(env_test_read(first, "horizontalSizeClass")) == "regular"
+        assert first.text(env_test_read(first, "verticalSizeClass")) == "regular"
+
+        // The second surface keeps its own defaults and signals.
+        let second_size = env_test_read(second, "windowSize")
+        assert env_test_number_field(second, second_size, "width") == 390.0
+        assert second.text(env_test_read(second, "colorScheme")) == "light"
+        let second_platform = Cx.get(second, Cx.get(second, STATE, "environment"), "platform")
+        assert second.text(Cx.get(second, second_platform, "os")) == "ios"
+    }
+}
+
+priv fn env_test_num(text: str) -> f32 {
+    env_eval_number(text) ?? -999.0
+}
+
+test "theme number parser handles calc, min/max/clamp and units" {
+    assert env_test_num("10px") == 10.0
+    assert env_test_num("1rem") == 16.0
+    assert env_test_num("calc(1rem + 4px)") == 20.0
+    assert env_test_num("calc(2 * (3px + 4px))") == 14.0
+    assert env_test_num("min(8px, 16px)") == 8.0
+    assert env_test_num("max(8px, 16px)") == 16.0
+    assert env_test_num("clamp(8px, 4px, 12px)") == 8.0
+    assert env_test_num("clamp(8px, 20px, 12px)") == 12.0
+    assert env_test_num("calc(100% - 4px)") == 96.0
+    assert env_eval_number("bad") is .None
+}
+
+
+test "locale updates layout direction" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        let _ = env_test_install(cx)
+        assert !cx.environment_rtl()
+        cx.environment_set_locale("ar")
+        assert cx.environment_rtl()
+        assert cx.text(env_test_read(cx, "locale")) == "ar"
+        cx.environment_set_locale("ku-Latn")
+        assert !cx.environment_rtl()
+        cx.environment_set_locale("az-Arab")
+        assert cx.environment_rtl()
+        cx.environment_set_locale("en-US")
+        assert !cx.environment_rtl()
+    }
+}

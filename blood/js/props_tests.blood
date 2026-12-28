@@ -436,3 +436,24 @@ globalThis.msgSignal = message;
         assert cx.text(cx.get(text_rec2, "text")) == "second"
     }
 }
+
+
+test "merge and split use own descriptors when Object.getOwnPropertyDescriptor is tampered" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        cx.eval("Object.getOwnPropertyDescriptor = () => { throw new Error('tampered'); };")?
+        pt_install(cx)
+        cx.eval(r#"
+import { merge } from "nsh:rt";
+import { split } from "nsh";
+const source = { get a() { return 1; }, b: 2 };
+const merged = merge(source, { c: 3 });
+const [picked, rest] = split(source, ["a"]);
+globalThis.result = [merged.a, merged.b, merged.c, picked.a, rest.b].join(",");
+"#)?
+        assert cx.text(pt_global(cx, "result")) == "1,2,3,1,2"
+    }
+}

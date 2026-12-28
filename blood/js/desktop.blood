@@ -1,0 +1,1853 @@
+/// `nsh/desktop`: windows, `WindowRef`s, `currentWindow`, `titleBar`,
+/// `windowState`, `windows`, `focusedWindow`, menus, tray, global shortcuts
+/// and the application API. Native operations use 410..499, in the
+/// environment range; the surface state lives in the per-VM environment so
+/// two VMs never share windows or signals.
+namespace bsh.js
+
+pub const DESK_OP_WINDOW: u32 = 410
+pub const DESK_OP_WINDOW_OPEN: u32 = 411
+pub const DESK_OP_WINDOW_GET: u32 = 412
+pub const DESK_OP_CURRENT_WINDOW: u32 = 413
+pub const DESK_OP_WINDOWS: u32 = 414
+pub const DESK_OP_FOCUSED_WINDOW: u32 = 415
+pub const DESK_OP_WINDOW_STATE: u32 = 416
+pub const DESK_OP_TITLE_BAR: u32 = 417
+pub const DESK_OP_REF: u32 = 418
+pub const DESK_OP_WINDOW_CHILDREN: u32 = 419
+pub const DESK_OP_SCOPED_CALL: u32 = 420
+pub const DESK_OP_MENU_SET_APP: u32 = 421
+pub const DESK_OP_MENU_SET_DOCK: u32 = 422
+pub const DESK_OP_MENU_POPUP: u32 = 423
+pub const DESK_OP_MENU_PERFORM: u32 = 424
+pub const DESK_OP_MENU_SET_BAR: u32 = 425
+pub const DESK_OP_TRAY_SET: u32 = 426
+pub const DESK_OP_GLOBAL_REGISTER: u32 = 427
+pub const DESK_OP_GLOBAL_UNREGISTER: u32 = 428
+pub const DESK_OP_GLOBAL_UNREGISTER_ALL: u32 = 429
+pub const DESK_OP_APP_LAUNCH: u32 = 430
+pub const DESK_OP_APP_QUIT: u32 = 431
+pub const DESK_OP_APP_RESTART: u32 = 432
+pub const DESK_OP_APP_LAUNCH_AT_LOGIN: u32 = 433
+pub const DESK_OP_APP_SET_LAUNCH_AT_LOGIN: u32 = 434
+pub const DESK_OP_APP_SET_QUIT_MODE: u32 = 435
+pub const DESK_OP_APP_SET_QUIT_REQ_OPTS: u32 = 436
+pub const DESK_OP_APP_CANCEL_QUIT_REQ: u32 = 437
+pub const DESK_OP_APP_ON: u32 = 438
+pub const DESK_OP_STOP: u32 = 439
+pub const DESK_OP_NOOP: u32 = 440
+
+
+const DESK_METHODS: [str; 15] = [
+    "state", "titleBar", "set", "show", "hide", "focus", "close",
+    "minimize", "restore", "setMode", "setBounds", "setPlacement",
+    "center", "requestAttention", "on",
+]
+
+priv fn desk_state(cx: Cx) -> u32 needs { Native } {
+    Cx.get(cx, STATE, "desktop")
+}
+
+priv fn desk_env(cx: Cx) -> u32 needs { Native } {
+    Cx.get(cx, STATE, "environment")
+}
+
+priv fn desk_null(cx: Cx) -> u32 needs { Native } {
+    let global = Native.global(cx)
+    let json = Cx.get(cx, global, "JSON")
+    let parse = Cx.get(cx, json, "parse")
+    let text = Native.string(cx, "null")
+    let args: [u32] = [text]
+    let value = Native.call(cx, parse, json, args)
+    if Native.failed(cx) != 0 {
+        let _ = Native.error(cx)
+        return UNDEFINED
+    }
+    value
+}
+
+priv fn desk_signal_read(cx: Cx, signal: u32) -> u32 needs { Native } {
+    if cx.kind(signal) != .Function {
+        return UNDEFINED
+    }
+    let args: [u32] = []
+    Native.call(cx, signal, UNDEFINED, args)
+}
+
+priv fn desk_signal_set(cx: Cx, signal: u32, value: u32) needs { Native } {
+    if cx.kind(signal) != .Function {
+        return
+    }
+    let setter = Cx.get(cx, signal, "set")
+    if cx.kind(setter) != .Function {
+        return
+    }
+    let args: [u32] = [value]
+    let _ = Native.call(cx, setter, UNDEFINED, args)
+    if Native.failed(cx) != 0 {
+        let err = Native.error(cx)
+        let _ = Native.rethrow(cx, err)
+    }
+}
+
+priv fn desk_title_area(cx: Cx, height: f64, left: f64, right: f64) -> u32 needs { Native } {
+    let area = Native.object(cx)
+    Cx.set(cx, area, "height", Native.number(cx, height))
+    Cx.set(cx, area, "left", Native.number(cx, left))
+    Cx.set(cx, area, "right", Native.number(cx, right))
+    area
+}
+
+priv fn desk_zero_title(cx: Cx) -> u32 needs { Native } {
+    desk_title_area(cx, 0.0, 0.0, 0.0)
+}
+
+priv fn desk_bump(cx: Cx, desk: u32) needs { Native } {
+    let signal = Cx.get(cx, desk, "versionSignal")
+    let current = Native.numeric(cx, desk_signal_read(cx, signal))
+    desk_signal_set(cx, signal, Native.number(cx, current + 1.0))
+}
+
+priv fn desk_stop_function(cx: Cx, list: u32, id: u32) -> u32 needs { Native } {
+    let capture = Native.list(cx)
+    Cx.push(cx, capture, list)
+    Cx.push(cx, capture, Native.number(cx, id.to_f64()))
+    Native.function(cx, DESK_OP_STOP, capture)
+}
+
+priv fn desk_remove_listener_entry(cx: Cx, list: u32, id: u32) needs { Native } {
+    if cx.kind(list) != .Array {
+        return
+    }
+    let count = Native.length(cx, list)
+    let out = Native.list(cx)
+    let i: u32 = 0
+    while i < count {
+        let entry = Native.at(cx, list, i)
+        if cx.kind(entry) == .Object {
+            let entry_id = Native.numeric(cx, Cx.get(cx, entry, "id")).to_u32()
+            if entry_id != id {
+                Cx.push(cx, out, entry)
+            }
+        }
+        i += 1
+    }
+    let new_count = Native.length(cx, out)
+    let j: u32 = 0
+    while j < new_count {
+        Native.put(cx, list, j, Native.at(cx, out, j))
+        j += 1
+    }
+    Native.truncate(cx, list, new_count)
+}
+
+priv fn desk_fire(cx: Cx, record: u32, event: str, payload: u32) needs { Native } {
+    let listeners = Cx.get(cx, record, "listeners")
+    if cx.kind(listeners) != .Array {
+        return
+    }
+    let count = Native.length(cx, listeners)
+    let calls = Native.list(cx)
+    let i: u32 = 0
+    while i < count {
+        let entry = Native.at(cx, listeners, i)
+        if cx.kind(entry) == .Object {
+            let name = Cx.get(cx, entry, "event")
+            if cx.kind(name) == .String && cx.text(name) == event {
+                let f = Cx.get(cx, entry, "fn")
+                if cx.kind(f) == .Function {
+                    Cx.push(cx, calls, f)
+                }
+            }
+        }
+        i += 1
+    }
+    let n = Native.length(cx, calls)
+    let j: u32 = 0
+    while j < n {
+        let f = Native.at(cx, calls, j)
+        let args: [u32] = [payload]
+        let _ = Native.call(cx, f, UNDEFINED, args)
+        if Native.failed(cx) != 0 {
+            let _ = Native.error(cx)
+        }
+        j += 1
+    }
+}
+
+priv fn desk_new_record(cx: Cx, id: str, parent: u32, element: bool) -> u32 needs { Native } {
+    let record = Native.object(cx)
+    Cx.set(cx, record, "id", Native.string(cx, id))
+    Cx.set(cx, record, "open", Native.boolean(cx, 0))
+    Cx.set(cx, record, "closed", Native.boolean(cx, 0))
+    Cx.set(cx, record, "element", Native.boolean(cx, if element { 1 } else { 0 }))
+    Cx.set(cx, record, "surface", Native.boolean(cx, 0))
+    let null = desk_null(cx)
+    let zeros = desk_zero_title(cx)
+    let state_sig = cx.signal(null, UNDEFINED)
+    let title_sig = cx.signal(zeros, UNDEFINED)
+    Cx.set(cx, record, "stateSignal", state_sig)
+    Cx.set(cx, record, "titleBarSignal", title_sig)
+    let listeners = Native.list(cx)
+    Cx.set(cx, record, "listeners", listeners)
+    Cx.set(cx, record, "attrs", Native.object(cx))
+    Cx.set(cx, record, "nodeId", Native.number(cx, 0.0))
+    Cx.set(cx, record, "onOpenChange", UNDEFINED)
+    Cx.set(cx, record, "props", UNDEFINED)
+    Cx.set(cx, record, "elementState", UNDEFINED)
+
+    let handle = Native.object(cx)
+    Cx.set(cx, handle, "id", Native.string(cx, id))
+    Cx.set(cx, handle, "main", Native.boolean(cx, if id == "main" { 1 } else { 0 }))
+    if cx.kind(parent) == .Object {
+        Cx.set(cx, handle, "parent", parent)
+    } else {
+        Cx.set(cx, handle, "parent", null)
+    }
+    let i: u64 = 0
+    while i < DESK_METHODS.len() {
+        let capture = Native.list(cx)
+        Cx.push(cx, capture, record)
+        Cx.push(cx, capture, Native.number(cx, i.to_f64()))
+        let method = Native.function(cx, DESK_OP_REF, capture)
+        Cx.set(cx, handle, DESK_METHODS[i], method)
+        i += 1
+    }
+    Cx.set(cx, record, "handle", handle)
+    record
+}
+
+priv fn desk_surface_record(cx: Cx, desk: u32) -> u32 needs { Native } {
+    let surface = Cx.get(cx, desk, "surface")
+    if cx.kind(surface) == .Object {
+        return surface
+    }
+    let record = desk_new_record(cx, "main", desk_null(cx), false)
+    Cx.set(cx, record, "surface", Native.boolean(cx, 1))
+    Cx.set(cx, record, "open", Native.boolean(cx, 1))
+    Cx.set(cx, desk, "surface", record)
+    record
+}
+
+priv fn desk_find_record(cx: Cx, desk: u32, id: str) -> u32 needs { Native } {
+    let windows = Cx.get(cx, desk, "windows")
+    let count = Native.length(cx, windows)
+    let i: u32 = 0
+    while i < count {
+        let record = Native.at(cx, windows, i)
+        if cx.kind(record) == .Object {
+            let key = Cx.get(cx, record, "id")
+            if cx.kind(key) == .String && cx.text(key) == id {
+                return record
+            }
+        }
+        i += 1
+    }
+    UNDEFINED
+}
+
+priv fn desk_main_record(cx: Cx, desk: u32) -> u32 needs { Native } {
+    let record = desk_find_record(cx, desk, "main")
+    if cx.kind(record) == .Object {
+        return record
+    }
+    let windows = Cx.get(cx, desk, "windows")
+    let count = Native.length(cx, windows)
+    let i: u32 = 0
+    while i < count {
+        let candidate = Native.at(cx, windows, i)
+        if cx.kind(candidate) == .Object {
+            let handle = Cx.get(cx, candidate, "handle")
+            let main = Cx.get(cx, handle, "main")
+            if cx.kind(main) != .Empty && Native.truthy(cx, main) != 0 {
+                return candidate
+            }
+        }
+        i += 1
+    }
+    UNDEFINED
+}
+
+priv fn desk_register(cx: Cx, desk: u32, record: u32) needs { Native } {
+    if cx.kind(record) != .Object {
+        return
+    }
+    let open = Cx.get(cx, record, "open")
+    if cx.kind(open) != .Empty && Native.truthy(cx, open) != 0 {
+        return
+    }
+    Cx.set(cx, record, "open", Native.boolean(cx, 1))
+    Cx.set(cx, record, "closed", Native.boolean(cx, 0))
+    let windows = Cx.get(cx, desk, "windows")
+    Cx.push(cx, windows, record)
+    desk_bump(cx, desk)
+}
+
+priv fn desk_remove_from_list(cx: Cx, desk: u32, record: u32) needs { Native } {
+    let windows = Cx.get(cx, desk, "windows")
+    let count = Native.length(cx, windows)
+    let kept = Native.list(cx)
+    let i: u32 = 0
+    while i < count {
+        let item = Native.at(cx, windows, i)
+        if Native.equal(cx, item, record) == 0 {
+            Cx.push(cx, kept, item)
+        }
+        i += 1
+    }
+    let new_count = Native.length(cx, kept)
+    let j: u32 = 0
+    while j < new_count {
+        Native.put(cx, windows, j, Native.at(cx, kept, j))
+        j += 1
+    }
+    Native.truncate(cx, windows, new_count)
+}
+
+priv fn desk_remove_node(cx: Cx, record: u32) needs { Native } {
+    let node = Cx.get(cx, record, "nodeId")
+    let id = if cx.kind(node) == .Number { Native.numeric(cx, node).to_u32() } else { 0 }
+    if id > 1 && cx.kind(Cx.get(cx, STATE, "nodes")) == .Array {
+        let _ = dom_remove_and_delete(cx, 1, id)
+    }
+    Cx.set(cx, record, "nodeId", Native.number(cx, 0.0))
+}
+
+priv fn desk_unregister(cx: Cx, desk: u32, record: u32, fire_close: bool) needs { Native } {
+    if cx.kind(record) != .Object {
+        return
+    }
+    let open = Cx.get(cx, record, "open")
+    let was_open = cx.kind(open) != .Empty && Native.truthy(cx, open) != 0
+    Cx.set(cx, record, "open", Native.boolean(cx, 0))
+    Cx.set(cx, record, "closed", Native.boolean(cx, 1))
+    if was_open {
+        desk_remove_from_list(cx, desk, record)
+        desk_remove_node(cx, record)
+        desk_signal_set(cx, Cx.get(cx, record, "stateSignal"), desk_null(cx))
+        desk_signal_set(cx, Cx.get(cx, record, "titleBarSignal"), desk_zero_title(cx))
+        desk_bump(cx, desk)
+        if fire_close {
+            desk_fire(cx, record, "close", UNDEFINED)
+        }
+    }
+}
+
+// --- Validated attributes ---------------------------------------------------
+
+priv fn desk_string_in(cx: Cx, obj: u32, key: str, allowed: [str]) -> bool needs { Native } {
+    let value = Cx.get(cx, obj, key)
+    if cx.kind(value) == .Empty {
+        return true
+    }
+    if cx.kind(value) != .String {
+        return false
+    }
+    let text = cx.text(value)
+    let i: u64 = 0
+    while i < allowed.len() {
+        if allowed[i] == text {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn desk_bool_if_present(cx: Cx, obj: u32, key: str) -> bool needs { Native } {
+    let value = Cx.get(cx, obj, key)
+    if cx.kind(value) == .Empty {
+        return true
+    }
+    cx.kind(value) == .Bool
+}
+
+priv fn desk_validate_attrs(cx: Cx, value: u32) -> bool needs { Native } {
+    if cx.kind(value) != .Object {
+        let _ = Cx.env_type_error(cx, "WindowRef.set: expected an object of window attributes")
+        return false
+    }
+    let title = Cx.get(cx, value, "title")
+    if cx.kind(title) != .Empty && cx.kind(title) != .String {
+        let _ = Cx.env_type_error(cx, "WindowRef.set: `title`: expected a string")
+        return false
+    }
+    if !desk_string_in(cx, value, "frame", ["default", "none"]) {
+        let _ = Cx.env_type_error(cx, "WindowRef.set: `frame`: expected \"default\" or \"none\"")
+        return false
+    }
+    if !desk_string_in(cx, value, "level", ["normal", "floating", "aboveDock", "desktopIcon", "screenSaver"]) {
+        let _ = Cx.env_type_error(cx, "WindowRef.set: `level`: expected a window level")
+        return false
+    }
+    if !desk_string_in(cx, value, "workspaces", ["current", "all"]) {
+        let _ = Cx.env_type_error(cx, "WindowRef.set: `workspaces`: expected \"current\" or \"all\"")
+        return false
+    }
+    if !desk_string_in(cx, value, "pointerEvents", ["auto", "none", "box-none", "boxOnly", "boxNone"]) {
+        let _ = Cx.env_type_error(cx, "WindowRef.set: `pointerEvents`: expected \"auto\", \"none\" or \"box-none\"")
+        return false
+    }
+    if !desk_string_in(cx, value, "backdrop", ["none", "window", "sidebar", "popover", "hud"]) {
+        let _ = Cx.env_type_error(cx, "WindowRef.set: `backdrop`: expected a window backdrop")
+        return false
+    }
+    let size_to_content = Cx.get(cx, value, "sizeToContent")
+    let stc_kind = cx.kind(size_to_content)
+    if stc_kind != .Empty && stc_kind != .Bool && stc_kind != .String {
+        let _ = Cx.env_type_error(cx, "WindowRef.set: `sizeToContent`: expected a boolean, \"width\" or \"height\"")
+        return false
+    }
+    if stc_kind == .String {
+        let t = cx.text(size_to_content)
+        if t != "width" && t != "height" {
+            let _ = Cx.env_type_error(cx, "WindowRef.set: `sizeToContent`: expected a boolean, \"width\" or \"height\"")
+            return false
+        }
+    }
+    let booleans: [str; 16] = [
+        "resizable", "movable", "minimizable", "maximizable", "closable",
+        "focusable", "activate", "smoothWheel", "closeOnPress", "closeOnEscape",
+        "closeOnBlur", "taskbar", "transparent", "shadow", "capture", "aspectRatio",
+    ]
+    let i: u64 = 0
+    while i < 16 {
+        let key = booleans[i]
+        if key == "aspectRatio" {
+            let ratio = Cx.get(cx, value, key)
+            if cx.kind(ratio) != .Empty && cx.kind(ratio) != .Number {
+                let _ = Cx.env_type_error(cx, "WindowRef.set: `aspectRatio`: expected a number or null")
+                return false
+            }
+        } else if !desk_bool_if_present(cx, value, key) {
+            let message = "WindowRef.set: `${key}`: expected a boolean"
+            let _ = Cx.env_type_error(cx, message)
+            return false
+        }
+        i += 1
+    }
+    let title_bar = Cx.get(cx, value, "titleBar")
+    if cx.kind(title_bar) != .Empty {
+        if cx.kind(title_bar) != .Object {
+            let _ = Cx.env_type_error(cx, "WindowRef.set: `titleBar`: expected an object")
+            return false
+        }
+        if !desk_string_in(cx, title_bar, "style", ["default", "hidden"]) {
+            let _ = Cx.env_type_error(cx, "WindowRef.set: `titleBar`: `style` must be \"default\" or \"hidden\"")
+            return false
+        }
+        if !desk_string_in(cx, title_bar, "controls", ["system", "app"]) {
+            let _ = Cx.env_type_error(cx, "WindowRef.set: `titleBar`: `controls` must be \"system\" or \"app\"")
+            return false
+        }
+    }
+    let progress = Cx.get(cx, value, "progress")
+    if cx.kind(progress) != .Empty && cx.kind(progress) != .Object {
+        // null is Empty in the bridge, so a non-object non-empty is invalid.
+        let _ = Cx.env_type_error(cx, "WindowRef.set: `progress`: expected an object or null")
+        return false
+    }
+    if cx.kind(progress) == .Object {
+        if !desk_string_in(cx, progress, "state", ["normal", "indeterminate", "paused", "error"]) {
+            let _ = Cx.env_type_error(cx, "WindowRef.set: `progress.state`: expected normal, indeterminate, paused or error")
+            return false
+        }
+    }
+    true
+}
+
+// --- WindowRef methods ------------------------------------------------------
+
+priv fn desk_record_from_capture(cx: Cx, capture: u32) -> (u32, u64) needs { Native } {
+    let record = Native.at(cx, capture, 0)
+    let method = Native.numeric(cx, Native.at(cx, capture, 1)).to_u64()
+    (record, method)
+}
+
+priv fn desk_is_open(cx: Cx, record: u32) -> bool needs { Native } {
+    if cx.kind(record) != .Object {
+        return false
+    }
+    let open = Cx.get(cx, record, "open")
+    cx.kind(open) != .Empty && Native.truthy(cx, open) != 0
+}
+
+priv fn desk_is_surface(cx: Cx, record: u32) -> bool needs { Native } {
+    let surface = Cx.get(cx, record, "surface")
+    cx.kind(surface) != .Empty && Native.truthy(cx, surface) != 0
+}
+
+priv fn desk_apply_set(cx: Cx, record: u32, value: u32) needs { Native } {
+    if cx.kind(record) != .Object || !desk_is_open(cx, record) {
+        return
+    }
+    if desk_is_surface(cx, record) {
+        return
+    }
+    let attrs = Cx.get(cx, record, "attrs")
+    let keys = Native.keys(cx, value)
+    let count = Native.length(cx, keys)
+    let i: u32 = 0
+    while i < count {
+        let key_value = Native.at(cx, keys, i)
+        if cx.kind(key_value) == .String {
+            let key = cx.text(key_value)
+            Cx.set(cx, attrs, key, Cx.get(cx, value, key))
+        }
+        i += 1
+    }
+}
+
+priv fn desk_on(cx: Cx, record: u32, event_value: u32, listener: u32) -> u32 needs { Native } {
+    if cx.kind(event_value) != .String {
+        return Cx.env_type_error(cx, "WindowRef.on: the event is \"closePress\", \"close\", \"focusChange\", \"modeChange\", \"boundsChange\" or \"displayChange\"")
+    }
+    let event = cx.text(event_value)
+    if event != "closePress" && event != "close" && event != "focusChange"
+        && event != "modeChange" && event != "boundsChange" && event != "displayChange"
+    {
+        return Cx.env_type_error(cx, "WindowRef.on: the event is \"closePress\", \"close\", \"focusChange\", \"modeChange\", \"boundsChange\" or \"displayChange\"")
+    }
+    if cx.kind(listener) != .Function {
+        return Cx.env_type_error(cx, "WindowRef.on: the listener is a function")
+    }
+    let desk = desk_state(cx)
+    let id = Native.numeric(cx, Cx.get(cx, desk, "nextListener")).to_u32()
+    Cx.set(cx, desk, "nextListener", Native.number(cx, (id.wrapping_add(1)).to_f64()))
+    let entry = Native.object(cx)
+    Cx.set(cx, entry, "id", Native.number(cx, id.to_f64()))
+    Cx.set(cx, entry, "event", Native.string(cx, event))
+    Cx.set(cx, entry, "fn", listener)
+    let listeners = Cx.get(cx, record, "listeners")
+    Cx.push(cx, listeners, entry)
+    let stop = desk_stop_function(cx, listeners, id)
+    if cx.owner() != 0 {
+        cx.on_cleanup(stop)
+    }
+    stop
+}
+
+priv fn desk_ref_call(cx: Cx, capture: u32, args: [u32]) -> u32 needs { Native } {
+    let (record, method) = desk_record_from_capture(cx, capture)
+    if cx.kind(record) != .Object {
+        return UNDEFINED
+    }
+    if method == 0 {
+        // state()
+        if desk_is_surface(cx, record) {
+            return desk_null(cx)
+        }
+        let value = desk_signal_read(cx, Cx.get(cx, record, "stateSignal"))
+        if cx.kind(value) == .Function && Native.failed(cx) != 0 {
+            return EXCEPTION
+        }
+        // A closed window has null state.
+        if !desk_is_open(cx, record) {
+            return desk_null(cx)
+        }
+        return value
+    }
+    if method == 1 {
+        // titleBar()
+        if desk_is_surface(cx, record) {
+            return desk_zero_title(cx)
+        }
+        if !desk_is_open(cx, record) {
+            return desk_zero_title(cx)
+        }
+        return desk_signal_read(cx, Cx.get(cx, record, "titleBarSignal"))
+    }
+    if method == 2 {
+        let value = arg(args, 0)
+        if !desk_validate_attrs(cx, value) {
+            return EXCEPTION
+        }
+        desk_apply_set(cx, record, value)
+        return UNDEFINED
+    }
+    if method == 9 {
+        // setMode
+        let value = arg(args, 0)
+        let text = if cx.kind(value) == .String { cx.text(value) } else { "" }
+        if text != "normal" && text != "maximized" && text != "fullScreen" {
+            return Cx.env_type_error(cx, "WindowRef.setMode: expected \"normal\", \"maximized\" or \"fullScreen\"")
+        }
+        if !desk_is_open(cx, record) || desk_is_surface(cx, record) {
+            return UNDEFINED
+        }
+        Cx.set(cx, Cx.get(cx, record, "attrs"), "mode", Native.string(cx, text))
+        return UNDEFINED
+    }
+    if method == 10 {
+        // setBounds
+        let value = arg(args, 0)
+        if cx.kind(value) != .Object {
+            return Cx.env_type_error(cx, "WindowRef.setBounds: takes { origin?, size?, animated? }")
+        }
+        let origin = Cx.get(cx, value, "origin")
+        if cx.kind(origin) != .Empty && cx.kind(origin) != .Object {
+            return Cx.env_type_error(cx, "WindowRef.setBounds: `origin`: expected a point")
+        }
+        if cx.kind(origin) == .Object {
+            let x = Cx.get(cx, origin, "x")
+            let y = Cx.get(cx, origin, "y")
+            if (cx.kind(x) != .Empty && cx.kind(x) != .Number)
+                || (cx.kind(y) != .Empty && cx.kind(y) != .Number)
+            {
+                return Cx.env_type_error(cx, "WindowRef.setBounds: `origin`: expected numbers")
+            }
+        }
+        let size = Cx.get(cx, value, "size")
+        if cx.kind(size) != .Empty && cx.kind(size) != .Object {
+            return Cx.env_type_error(cx, "WindowRef.setBounds: `size`: expected a size")
+        }
+        if cx.kind(size) == .Object {
+            let w = Cx.get(cx, size, "width")
+            let h = Cx.get(cx, size, "height")
+            if (cx.kind(w) != .Empty && cx.kind(w) != .Number)
+                || (cx.kind(h) != .Empty && cx.kind(h) != .Number)
+            {
+                return Cx.env_type_error(cx, "WindowRef.setBounds: `size`: expected numbers")
+            }
+        }
+        if !desk_is_open(cx, record) || desk_is_surface(cx, record) {
+            return UNDEFINED
+        }
+        Cx.set(cx, Cx.get(cx, record, "attrs"), "bounds", value)
+        return UNDEFINED
+    }
+    if method == 11 {
+        // setPlacement
+        let value = arg(args, 0)
+        if cx.kind(value) != .Object {
+            return Cx.env_type_error(cx, "WindowRef.setPlacement: expected a placement")
+        }
+        let mode = Cx.get(cx, value, "mode")
+        if cx.kind(mode) == .String {
+            let t = cx.text(mode)
+            if t != "normal" && t != "maximized" && t != "fullScreen" {
+                return Cx.env_type_error(cx, "WindowRef.setPlacement: `mode`: expected a window mode")
+            }
+        }
+        let bounds = Cx.get(cx, value, "bounds")
+        if cx.kind(bounds) != .Object {
+            return Cx.env_type_error(cx, "WindowRef.setPlacement: `bounds`: expected bounds")
+        }
+        if !desk_is_open(cx, record) || desk_is_surface(cx, record) {
+            return UNDEFINED
+        }
+        Cx.set(cx, Cx.get(cx, record, "attrs"), "placement", value)
+        return UNDEFINED
+    }
+    if method == 12 {
+        // center options
+        let value = arg(args, 0)
+        if cx.kind(value) != .Empty && cx.kind(value) != .Object {
+            return Cx.env_type_error(cx, "WindowRef.center: expected options")
+        }
+        if !desk_is_open(cx, record) || desk_is_surface(cx, record) {
+            return UNDEFINED
+        }
+        return UNDEFINED
+    }
+    if method == 13 {
+        // requestAttention options
+        let value = arg(args, 0)
+        if cx.kind(value) != .Empty && cx.kind(value) != .Object {
+            return Cx.env_type_error(cx, "WindowRef.requestAttention: expected options")
+        }
+        return UNDEFINED
+    }
+    if method == 14 {
+        // on
+        return desk_on(cx, record, arg(args, 0), arg(args, 1))
+    }
+    if method == 6 {
+        // close
+        if !desk_is_open(cx, record) || desk_is_surface(cx, record) {
+            return UNDEFINED
+        }
+        let desk = desk_state(cx)
+        let element = Cx.get(cx, record, "element")
+        let is_element = cx.kind(element) != .Empty && Native.truthy(cx, element) != 0
+        if is_element {
+            let on_open_change = Cx.get(cx, record, "onOpenChange")
+            let element_state = Cx.get(cx, record, "elementState")
+            if cx.kind(element_state) == .Object {
+                Cx.set(cx, element_state, "record", desk_null(cx))
+            }
+            desk_unregister(cx, desk, record, true)
+            if cx.kind(on_open_change) == .Function {
+                let event = Native.object(cx)
+                Cx.set(cx, event, "open", Native.boolean(cx, 0))
+                Cx.set(cx, event, "reason", Native.string(cx, "close"))
+                let call_args: [u32] = [event]
+                let _ = Native.call(cx, on_open_change, UNDEFINED, call_args)
+                if Native.failed(cx) != 0 {
+                    let err = Native.error(cx)
+                    let _ = Native.rethrow(cx, err)
+                    return EXCEPTION
+                }
+            }
+            return UNDEFINED
+        }
+        desk_unregister(cx, desk, record, true)
+        return UNDEFINED
+    }
+    // Other window requests do nothing on a closed window or the surface.
+    let _ = args
+    UNDEFINED
+}
+
+// --- Window / currentWindow / windows --------------------------------------
+
+priv fn desk_current_stack(cx: Cx) -> u32 needs { Native } {
+    let env = desk_env(cx)
+    Cx.get(cx, env, "windowsStack")
+}
+
+priv fn desk_push_window(cx: Cx, record: u32) needs { Native } {
+    let stack = desk_current_stack(cx)
+    if cx.kind(stack) == .Array {
+        Cx.push(cx, stack, record)
+    }
+}
+
+priv fn desk_pop_window(cx: Cx) needs { Native } {
+    let stack = desk_current_stack(cx)
+    if cx.kind(stack) == .Array {
+        let len = Native.length(cx, stack)
+        if len > 0 {
+            Native.truncate(cx, stack, len - 1)
+        }
+    }
+}
+
+priv fn desk_stack_top(cx: Cx) -> u32 needs { Native } {
+    let stack = desk_current_stack(cx)
+    if cx.kind(stack) != .Array {
+        return UNDEFINED
+    }
+    let len = Native.length(cx, stack)
+    if len == 0 {
+        return UNDEFINED
+    }
+    Native.at(cx, stack, len - 1)
+}
+
+priv fn desk_rendering(cx: Cx) -> bool needs { Native } {
+    let env = desk_env(cx)
+    Native.numeric(cx, Cx.get(cx, env, "renderDepth")) > 0.0
+}
+
+priv fn desk_current_record(cx: Cx, create_main: bool) -> u32 needs { Native } {
+    let top = desk_stack_top(cx)
+    if cx.kind(top) == .Object {
+        return top
+    }
+    if !desk_rendering(cx) {
+        return UNDEFINED
+    }
+    let desk = desk_state(cx)
+    if !Cx.env_windows_supported(cx) {
+        return desk_surface_record(cx, desk)
+    }
+    let main = desk_main_record(cx, desk)
+    if cx.kind(main) == .Object {
+        return main
+    }
+    if !create_main {
+        return UNDEFINED
+    }
+    let record = desk_new_record(cx, "main", desk_null(cx), false)
+    desk_register(cx, desk, record)
+    record
+}
+
+pub fn Cx.desktop_current_record(cx: Cx) -> u32 needs { Native } {
+    desk_current_record(cx, true)
+}
+
+priv fn desk_make_scoped(cx: Cx, record: u32, value: u32, depth: u32) -> u32 needs { Native } {
+    if depth > 32 {
+        return value
+    }
+    let kind = cx.kind(value)
+    if kind == .Function {
+        let capture = Native.list(cx)
+        Cx.push(cx, capture, record)
+        Cx.push(cx, capture, value)
+        return Native.function(cx, DESK_OP_SCOPED_CALL, capture)
+    }
+    if kind == .Array {
+        let out = Native.array(cx)
+        let len = Native.length(cx, value)
+        let i: u32 = 0
+        while i < len {
+            let item = Native.at(cx, value, i)
+            let scoped = desk_make_scoped(cx, record, item, depth + 1)
+            Cx.push(cx, out, scoped)
+            i += 1
+        }
+        return out
+    }
+    value
+}
+
+priv fn desk_scoped_call(cx: Cx, capture: u32, args: [u32]) -> u32 needs { Native } {
+    let record = Native.at(cx, capture, 0)
+    let f = Native.at(cx, capture, 1)
+    if cx.kind(f) != .Function {
+        return UNDEFINED
+    }
+    desk_push_window(cx, record)
+    let result = Native.call(cx, f, UNDEFINED, args)
+    desk_pop_window(cx)
+    if Native.failed(cx) != 0 || result == EXCEPTION {
+        return EXCEPTION
+    }
+    desk_make_scoped(cx, record, result, 0)
+}
+
+priv fn desk_prop_truthy(cx: Cx, props: u32, key: str) -> Option<bool> needs { Native } {
+    let value = Cx.get(cx, props, key)
+    if Native.failed(cx) != 0 {
+        return .None
+    }
+    if cx.kind(value) == .Empty {
+        return .None
+    }
+    .Some(Native.truthy(cx, value) != 0)
+}
+
+priv fn desk_children(cx: Cx, record: u32, props: u32) -> u32 needs { Native } {
+    desk_push_window(cx, record)
+    let children = Cx.get(cx, props, "children")
+    let result = if Native.failed(cx) != 0 || children == EXCEPTION {
+        EXCEPTION
+    } else {
+        desk_make_scoped(cx, record, children, 0)
+    }
+    desk_pop_window(cx)
+    result
+}
+
+priv fn desk_window_component(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let props = arg(args, 0)
+    if cx.kind(props) != .Object {
+        return UNDEFINED
+    }
+    let desk = desk_state(cx)
+    if cx.kind(desk) == .Object {
+        Cx.set(cx, desk, "declaredWindows", Native.boolean(cx, 1))
+    }
+    let state = Native.object(cx)
+    Cx.set(cx, state, "record", Native.object(cx))
+    let capture = Native.list(cx)
+    Cx.push(cx, capture, props)
+    Cx.push(cx, capture, state)
+    Native.function(cx, DESK_OP_WINDOW_CHILDREN, capture)
+}
+
+priv fn desk_window_children(cx: Cx, capture: u32, args: [u32]) -> u32 needs { Native } {
+    let props = Native.at(cx, capture, 0)
+    let state = Native.at(cx, capture, 1)
+    if cx.kind(props) != .Object {
+        return UNDEFINED
+    }
+    let open = desk_prop_truthy(cx, props, "open")
+    let default_open = desk_prop_truthy(cx, props, "defaultOpen")
+    let is_open = match open {
+        .Some(value) => value
+        .None => match default_open {
+            .Some(value) => value
+            .None => true
+        }
+    }
+    let id_value = Cx.get(cx, props, "id")
+    let id = if cx.kind(id_value) == .String {
+        cx.text(id_value)
+    } else {
+        "main"
+    }
+    let existing = Cx.get(cx, state, "record")
+    if !is_open {
+        if cx.kind(existing) == .Object {
+            let is_open_record = desk_is_open(cx, existing)
+            if is_open_record {
+                let desk = desk_state(cx)
+                desk_unregister(cx, desk, existing, false)
+            }
+            Cx.set(cx, state, "record", Native.object(cx))
+        }
+        return UNDEFINED
+    }
+    let desk = desk_state(cx)
+    let supported = Cx.env_windows_supported(cx)
+    let mut_record = existing
+    if !supported {
+        // Off the desktops the app's one surface is the window.
+        let surface = desk_surface_record(cx, desk)
+        return desk_children(cx, surface, props)
+    }
+    if cx.kind(mut_record) == .Object && desk_is_open(cx, mut_record) {
+        // Update the callbacks of the already open element.
+        let on_change = Cx.get(cx, props, "onOpenChange")
+        if cx.kind(on_change) == .Function {
+            Cx.set(cx, mut_record, "onOpenChange", on_change)
+        }
+        Cx.set(cx, mut_record, "props", props)
+        return desk_children(cx, mut_record, props)
+    }
+    // Reuse an open window of the same id (for example the implicit main
+    // window) or open a new element window.
+    let existing_open = desk_find_record(cx, desk, id.clone())
+    if cx.kind(existing_open) == .Object && desk_is_open(cx, existing_open) {
+        Cx.set(cx, state, "record", existing_open)
+        return desk_children(cx, existing_open, props)
+    }
+    let parent_value = Cx.get(cx, props, "parent")
+    let parent = desk_resolve_parent(cx, desk, parent_value)
+    let record = desk_new_record(cx, id.clone(), parent, true)
+    Cx.set(cx, record, "elementState", state)
+    Cx.set(cx, record, "props", props)
+    let on_change = Cx.get(cx, props, "onOpenChange")
+    if cx.kind(on_change) == .Function {
+        Cx.set(cx, record, "onOpenChange", on_change)
+    }
+    Cx.set(cx, state, "record", record)
+    desk_register(cx, desk, record)
+    let _ = args
+    desk_children(cx, record, props)
+}
+
+priv fn desk_resolve_parent(cx: Cx, desk: u32, value: u32) -> u32 needs { Native } {
+    if cx.kind(value) == .String {
+        let id = cx.text(value)
+        let record = desk_find_record(cx, desk, id)
+        if cx.kind(record) == .Object {
+            return Cx.get(cx, record, "handle")
+        }
+        return desk_null(cx)
+    }
+    if cx.kind(value) == .Object {
+        let id = Cx.get(cx, value, "id")
+        if cx.kind(id) == .String {
+            // Return the exact handle the app passed when it belongs to a
+            // window (parent === main must compare by identity).
+            let record = desk_find_record(cx, desk, cx.text(id))
+            if cx.kind(record) == .Object {
+                let handle = Cx.get(cx, record, "handle")
+                if Native.equal(cx, handle, value) != 0 {
+                    return handle
+                }
+            }
+            let windows = Cx.get(cx, desk, "windows")
+            let count = Native.length(cx, windows)
+            let i: u32 = 0
+            while i < count {
+                let candidate = Native.at(cx, windows, i)
+                if cx.kind(candidate) == .Object {
+                    let handle = Cx.get(cx, candidate, "handle")
+                    if Native.equal(cx, handle, value) != 0 {
+                        return value
+                    }
+                }
+                i += 1
+            }
+            return value
+        }
+    }
+    desk_null(cx)
+}
+
+priv fn desk_window_open(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let component = arg(args, 0)
+    let options = arg(args, 1)
+    if cx.kind(component) != .Function {
+        return Cx.env_type_error(cx, "Window.open: the first argument is a component")
+    }
+    if cx.kind(options) != .Object {
+        return Cx.env_type_error(cx, "Window.open: options with an id")
+    }
+    let id_value = Cx.get(cx, options, "id")
+    if cx.kind(id_value) != .String {
+        return Cx.env_type_error(cx, "Window.open: the id is a string")
+    }
+    let id = cx.text(id_value)
+    let desk = desk_state(cx)
+    if Cx.env_windows_supported(cx) {
+        let existing = desk_find_record(cx, desk, id.clone())
+        if cx.kind(existing) == .Object && desk_is_open(cx, existing) {
+            return Cx.get(cx, existing, "handle")
+        }
+    }
+    if !Cx.env_windows_supported(cx) {
+        return Cx.env_error(cx, "Window.open: windows of the app's own open on the desktops (`isAvailable`)", "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM")
+    }
+    let kind_value = Cx.get(cx, options, "kind")
+    let kind = if cx.kind(kind_value) == .String { cx.text(kind_value) } else { "normal" }
+    let pointer = Cx.get(cx, options, "pointerEvents")
+    let pointer_text = if cx.kind(pointer) == .String { cx.text(pointer) } else { "auto" }
+    let level = Cx.get(cx, options, "level")
+    let level_text = if cx.kind(level) == .String { cx.text(level) } else { "normal" }
+    let caps = Cx.get(cx, desk, "capabilities")
+    let can_windows = cx.kind(Cx.get(cx, caps, "windows")) != .Empty && Native.truthy(cx, Cx.get(cx, caps, "windows")) != 0
+    let allow_overlay = cx.kind(Cx.get(cx, caps, "overlay")) != .Empty && Native.truthy(cx, Cx.get(cx, caps, "overlay")) != 0
+    let allow_screensaver = cx.kind(Cx.get(cx, caps, "screenSaver")) != .Empty && Native.truthy(cx, Cx.get(cx, caps, "screenSaver")) != 0
+    let max_open = Native.numeric(cx, Cx.get(cx, caps, "max")).to_u32()
+    let open_count = Native.length(cx, Cx.get(cx, desk, "windows"))
+    let kinds = Cx.get(cx, caps, "kinds")
+    let checked_kind = if cx.kind(kinds) == .Array && Native.length(cx, kinds) > 0 {
+        let found = false
+        let n = Native.length(cx, kinds)
+        let i: u32 = 0
+        while i < n {
+            let item = Native.at(cx, kinds, i)
+            if cx.kind(item) == .String && cx.text(item) == kind {
+                found = true
+            }
+            i += 1
+        }
+        found
+    } else {
+        kind == "normal" || kind == "dialog" || kind == "panel" || kind == "popup"
+    }
+    let denied = ""
+    if !can_windows {
+        denied = "windows of the app's own are not granted by capabilities.windows"
+    } else if kind == "overlay" && !allow_overlay {
+        denied = "a window of kind `overlay` is not granted by capabilities.windows"
+    } else if !checked_kind {
+        denied = "a window of this kind is not granted by capabilities.windows"
+    } else if max_open > 0 && open_count >= max_open {
+        denied = "capabilities.windows.max windows are open already"
+    } else if (pointer_text == "none" || pointer_text == "box-none" || pointer_text == "boxNone") && !allow_overlay {
+        denied = "the window attribute `pointerEvents` is not granted by capabilities.windows"
+    } else if level_text == "screenSaver" && !allow_screensaver {
+        denied = "the window level `screenSaver` is not granted by capabilities.windows"
+    }
+    if denied.len() > 0 {
+        return Cx.env_error_with_permission(cx, "Window.open: $denied", "ERR_ACCESS_DENIED", "windows", id)
+    }
+    let parent_value = Cx.get(cx, options, "parent")
+    let parent = desk_resolve_parent(cx, desk, parent_value)
+    let record = desk_new_record(cx, id, parent, false)
+    desk_register(cx, desk, record)
+    // Render the component under this window's context.
+    desk_push_window(cx, record)
+    let env = desk_env(cx)
+    let depth = Native.numeric(cx, Cx.get(cx, env, "renderDepth")).to_u32()
+    Cx.set(cx, env, "renderDepth", Native.number(cx, (depth + 1).to_f64()))
+    let call_args: [u32] = [Native.object(cx)]
+    let content = Native.call(cx, component, UNDEFINED, call_args)
+    Cx.set(cx, env, "renderDepth", Native.number(cx, depth.to_f64()))
+    desk_pop_window(cx)
+    if Native.failed(cx) != 0 || content == EXCEPTION {
+        desk_unregister(cx, desk, record, false)
+        if Native.failed(cx) != 0 {
+            return EXCEPTION
+        }
+        return EXCEPTION
+    }
+    let scoped = desk_make_scoped(cx, record, content, 0)
+    let wrapper = dom_create_element_id(cx, "view")
+    if wrapper != 0 {
+        let status = dom_insert_id(cx, wrapper, scoped, 0)
+        if status != 0 {
+            desk_unregister(cx, desk, record, false)
+            return EXCEPTION
+        }
+        let handle = dom_handle(cx, wrapper)
+        let root_status = dom_insert_id(cx, 1, handle, 0)
+        if root_status != 0 {
+            desk_unregister(cx, desk, record, false)
+            return EXCEPTION
+        }
+        Cx.set(cx, record, "nodeId", Native.number(cx, wrapper.to_f64()))
+    }
+    Cx.get(cx, record, "handle")
+}
+
+priv fn desk_window_get(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let value = arg(args, 0)
+    if cx.kind(value) != .String {
+        return Cx.env_type_error(cx, "Window.get: the id is a string")
+    }
+    let desk = desk_state(cx)
+    let version = Cx.get(cx, desk, "versionSignal")
+    let _ = desk_signal_read(cx, version)
+    if !Cx.env_windows_supported(cx) {
+        return desk_null(cx)
+    }
+    let id = cx.text(value)
+    let record = desk_find_record(cx, desk, id)
+    if cx.kind(record) == .Object && desk_is_open(cx, record) {
+        return Cx.get(cx, record, "handle")
+    }
+    desk_null(cx)
+}
+
+priv fn desk_current_window(cx: Cx, _args: [u32]) -> u32 needs { Native } {
+    let record = desk_current_record(cx, true)
+    if cx.kind(record) == .Object {
+        return Cx.get(cx, record, "handle")
+    }
+    Cx.env_type_error(cx, "currentWindow() reads the window a component renders in: call it while rendering and keep the WindowRef it returns")
+}
+
+priv fn desk_all_windows(cx: Cx, _args: [u32]) -> u32 needs { Native } {
+    let desk = desk_state(cx)
+    let version = Cx.get(cx, desk, "versionSignal")
+    let _ = desk_signal_read(cx, version)
+    let out = Native.array(cx)
+    if !Cx.env_windows_supported(cx) {
+        let surface = desk_surface_record(cx, desk)
+        Cx.push(cx, out, Cx.get(cx, surface, "handle"))
+        return out
+    }
+    let windows = Cx.get(cx, desk, "windows")
+    let count = Native.length(cx, windows)
+    let i: u32 = 0
+    while i < count {
+        let record = Native.at(cx, windows, i)
+        if cx.kind(record) == .Object && desk_is_open(cx, record) {
+            Cx.push(cx, out, Cx.get(cx, record, "handle"))
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn desk_focused_window(cx: Cx, _args: [u32]) -> u32 needs { Native } {
+    let desk = desk_state(cx)
+    let version = Cx.get(cx, desk, "versionSignal")
+    let _ = desk_signal_read(cx, version)
+    if !Cx.env_windows_supported(cx) {
+        return desk_null(cx)
+    }
+    let windows = Cx.get(cx, desk, "windows")
+    let count = Native.length(cx, windows)
+    let i: u32 = 0
+    while i < count {
+        let record = Native.at(cx, windows, i)
+        if cx.kind(record) == .Object && desk_is_open(cx, record) {
+            let state = desk_signal_read(cx, Cx.get(cx, record, "stateSignal"))
+            if cx.kind(state) == .Object {
+                let focused = Cx.get(cx, state, "focused")
+                if cx.kind(focused) != .Empty && Native.truthy(cx, focused) != 0 {
+                    return Cx.get(cx, record, "handle")
+                }
+            }
+        }
+        i += 1
+    }
+    desk_null(cx)
+}
+
+priv fn desk_window_state(cx: Cx, _args: [u32]) -> u32 needs { Native } {
+    if !Cx.env_windows_supported(cx) {
+        return desk_null(cx)
+    }
+    let desk = desk_state(cx)
+    let version = Cx.get(cx, desk, "versionSignal")
+    let _ = desk_signal_read(cx, version)
+    let record = desk_current_record(cx, false)
+    let selected = if cx.kind(record) == .Object {
+        record
+    } else {
+        desk_main_record(cx, desk)
+    }
+    if cx.kind(selected) != .Object || !desk_is_open(cx, selected) {
+        return desk_null(cx)
+    }
+    desk_signal_read(cx, Cx.get(cx, selected, "stateSignal"))
+}
+
+priv fn desk_title_bar(cx: Cx, _args: [u32]) -> u32 needs { Native } {
+    if !Cx.env_windows_supported(cx) {
+        return desk_zero_title(cx)
+    }
+    let desk = desk_state(cx)
+    let version = Cx.get(cx, desk, "versionSignal")
+    let _ = desk_signal_read(cx, version)
+    let record = desk_current_record(cx, false)
+    let selected = if cx.kind(record) == .Object {
+        record
+    } else {
+        desk_main_record(cx, desk)
+    }
+    if cx.kind(selected) == .Object && desk_is_open(cx, selected) {
+        return desk_signal_read(cx, Cx.get(cx, selected, "titleBarSignal"))
+    }
+    Cx.env_read_part(cx, "titleBar")
+}
+
+// --- Menus, tray, shortcuts, application -----------------------------------
+
+priv fn desk_menu_role_valid(role: str) -> bool {
+    role == "about" || role == "hide" || role == "hideOthers" || role == "showAll"
+        || role == "quit" || role == "undo" || role == "redo" || role == "cut"
+        || role == "copy" || role == "paste" || role == "selectAll"
+        || role == "minimize" || role == "zoom" || role == "toggleFullScreen"
+        || role == "close"
+}
+
+priv fn desk_menu_shortcut_valid(shortcut: str) -> bool {
+    let text = shortcut.trim()
+    if text.len() == 0 {
+        return false
+    }
+    let parts = text.split("+")
+    if parts.len() == 0 {
+        return false
+    }
+    let key = parts[parts.len() - 1].trim().ascii_lower_str()
+    if key.len() == 0 {
+        return false
+    }
+    let i: u64 = 0
+    while i + 1 < parts.len() {
+        let mod_text = parts[i].trim().ascii_lower_str()
+        if mod_text != "mod" && mod_text != "cmdorctrl" && mod_text != "commandorcontrol"
+            && mod_text != "cmd" && mod_text != "command" && mod_text != "meta"
+            && mod_text != "super" && mod_text != "win" && mod_text != "ctrl"
+            && mod_text != "control" && mod_text != "alt" && mod_text != "option"
+            && mod_text != "opt" && mod_text != "shift"
+        {
+            return false
+        }
+        i += 1
+    }
+    // Key names and single characters are accepted; a bare unknown word is
+    // left to the keymap's later validation.
+    key.len() > 0
+}
+
+priv fn desk_decode_menu(cx: Cx, list: u32, depth: u32) -> bool needs { Native } {
+    if depth > 64 {
+        let _ = Cx.env_type_error(cx, "nsh/desktop: submenus nested too deeply")
+        return false
+    }
+    if cx.kind(list) != .Array {
+        let _ = Cx.env_type_error(cx, "nsh/desktop: a menu is an array of items")
+        return false
+    }
+    let count = Native.length(cx, list)
+    if count > 1_048_576 {
+        let _ = Cx.env_type_error(cx, "nsh/desktop: a menu has too many items")
+        return false
+    }
+    let i: u32 = 0
+    while i < count {
+        let item = Native.at(cx, list, i)
+        let kind = cx.kind(item)
+        if kind != .Object && kind != .Array && kind != .Function {
+            if Native.truthy(cx, item) == 0 {
+                i += 1
+                continue
+            }
+            let _ = Cx.env_type_error(cx, "nsh/desktop: a menu item is an object")
+            return false
+        }
+        let type_value = Cx.get(cx, item, "type")
+        let type_text = if cx.kind(type_value) == .String { cx.text(type_value) } else { "" }
+        if type_text == "separator" {
+            i += 1
+            continue
+        }
+        let label_value = Cx.get(cx, item, "label")
+        let has_label = cx.kind(label_value) == .String
+        if cx.kind(label_value) != .Empty && cx.kind(label_value) != .String {
+            let _ = Cx.env_type_error(cx, "nsh/desktop: a menu item's label is a string")
+            return false
+        }
+        let submenu = Cx.get(cx, item, "submenu")
+        if cx.kind(submenu) != .Empty && Native.truthy(cx, Cx.get(cx, item, "submenu")) != 0 {
+            if cx.kind(submenu) != .Empty && cx.kind(submenu) != .Bool {
+                if !has_label {
+                    let _ = Cx.env_type_error(cx, "nsh/desktop: a submenu needs a label")
+                    return false
+                }
+                if !desk_decode_menu(cx, submenu, depth + 1) {
+                    return false
+                }
+                i += 1
+                continue
+            }
+        }
+        let role_value = Cx.get(cx, item, "role")
+        let has_role = false
+        if cx.kind(role_value) != .Empty {
+            if cx.kind(role_value) != .String {
+                let _ = Cx.env_type_error(cx, "nsh/desktop: a menu role is a string")
+                return false
+            }
+            let role_text = cx.text(role_value)
+            if !desk_menu_role_valid(role_text) {
+                let message = "nsh/desktop: unknown menu role `$role_text`"
+                let _ = Cx.env_type_error(cx, message)
+                return false
+            }
+            has_role = true
+        }
+        if !has_label && !has_role {
+            let _ = Cx.env_type_error(cx, "nsh/desktop: a menu item needs a label or a role")
+            return false
+        }
+        let shortcut = Cx.get(cx, item, "shortcut")
+        if cx.kind(shortcut) != .Empty {
+            if cx.kind(shortcut) != .String || !desk_menu_shortcut_valid(cx.text(shortcut)) {
+                let _ = Cx.env_type_error(cx, "nsh/desktop: invalid menu shortcut")
+                return false
+            }
+        }
+        let when = Cx.get(cx, item, "when")
+        if cx.kind(when) != .Empty {
+            if cx.kind(when) != .String {
+                let _ = Cx.env_type_error(cx, "nsh/desktop: `when` must be \"always\", \"auto\" or \"notEditing\"")
+                return false
+            }
+            let w = cx.text(when)
+            if w != "always" && w != "auto" && w != "notEditing" {
+                let _ = Cx.env_type_error(cx, "nsh/desktop: `when` must be \"always\", \"auto\" or \"notEditing\"")
+                return false
+            }
+        }
+        let on_select = Cx.get(cx, item, "onSelect")
+        if cx.kind(on_select) != .Empty && cx.kind(on_select) != .Function {
+            let _ = Cx.env_type_error(cx, "nsh/desktop: a menu item's onSelect is a function")
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn desk_menu_set_app(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    if !Cx.env_is_desktop_os(cx) {
+        return UNDEFINED
+    }
+    let value = arg(args, 0)
+    if cx.kind(value) == .Empty {
+        let desk = desk_state(cx)
+        let menu = Cx.get(cx, desk, "menu")
+        Cx.set(cx, menu, "application", desk_null(cx))
+        return UNDEFINED
+    }
+    if !desk_decode_menu(cx, value, 0) {
+        return EXCEPTION
+    }
+    let desk = desk_state(cx)
+    let menu = Cx.get(cx, desk, "menu")
+    Cx.set(cx, menu, "application", value)
+    UNDEFINED
+}
+
+priv fn desk_menu_set_dock(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    if cx.env_os() != "macos" {
+        return UNDEFINED
+    }
+    let value = arg(args, 0)
+    if cx.kind(value) == .Empty {
+        let desk = desk_state(cx)
+        let menu = Cx.get(cx, desk, "menu")
+        Cx.set(cx, menu, "dock", desk_null(cx))
+        return UNDEFINED
+    }
+    if !desk_decode_menu(cx, value, 0) {
+        return EXCEPTION
+    }
+    let desk = desk_state(cx)
+    let menu = Cx.get(cx, desk, "menu")
+    Cx.set(cx, menu, "dock", value)
+    UNDEFINED
+}
+
+priv fn desk_pending_promise(cx: Cx) -> u32 needs { Native } {
+    let thenable = Native.object(cx)
+    Cx.set(cx, thenable, "then", Native.function(cx, DESK_OP_NOOP, UNDEFINED))
+    Cx.env_promise_resolve(cx, thenable)
+}
+
+priv fn desk_menu_popup(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    if !Cx.env_is_desktop_os(cx) {
+        return Cx.env_promise_resolve(cx, UNDEFINED)
+    }
+    let value = arg(args, 0)
+    if !desk_decode_menu(cx, value, 0) {
+        let err = Cx.env_error_object(cx, "TypeError", "nsh/desktop: invalid menu", "", "", "")
+        return Cx.env_promise_reject(cx, err)
+    }
+    // Headless has no platform to report the menu closing: the promise
+    // stays pending until the host reports it.
+    desk_pending_promise(cx)
+}
+
+priv fn desk_menu_perform(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let value = arg(args, 0)
+    if cx.kind(value) != .String {
+        return Cx.env_type_error(cx, "Menu.perform: expected a menu role (\"copy\", \"paste\", …)")
+    }
+    let role = cx.text(value)
+    if !desk_menu_role_valid(role) {
+        return Cx.env_type_error(cx, "Menu.perform: expected a menu role (\"copy\", \"paste\", …)")
+    }
+    if !Cx.env_is_desktop_os(cx) {
+        return UNDEFINED
+    }
+    let desk = desk_state(cx)
+    let menu = Cx.get(cx, desk, "menu")
+    Cx.set(cx, menu, "lastRole", Native.string(cx, role))
+    UNDEFINED
+}
+
+priv fn desk_menu_set_bar(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let value = arg(args, 0)
+    if cx.kind(value) != .String {
+        return Cx.env_type_error(cx, "Menu.setMenuBar: the mode is \"shown\" or \"autoHide\"")
+    }
+    let mode = cx.text(value)
+    if mode != "shown" && mode != "autoHide" {
+        return Cx.env_type_error(cx, "Menu.setMenuBar: the mode is \"shown\" or \"autoHide\"")
+    }
+    let desk = desk_state(cx)
+    let menu = Cx.get(cx, desk, "menu")
+    Cx.set(cx, menu, "barMode", Native.string(cx, mode))
+    UNDEFINED
+}
+
+priv fn desk_tray_set(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    if !Cx.env_is_desktop_os(cx) {
+        return UNDEFINED
+    }
+    let value = arg(args, 0)
+    let desk = desk_state(cx)
+    let tray = Cx.get(cx, desk, "tray")
+    if cx.kind(value) == .Empty {
+        Cx.set(cx, desk, "tray", desk_null(cx))
+        return UNDEFINED
+    }
+    if cx.kind(value) != .Object {
+        return Cx.env_type_error(cx, "nsh/desktop: Tray.set takes an object or null")
+    }
+    let menu = Cx.get(cx, value, "menu")
+    if cx.kind(menu) != .Empty {
+        if !desk_decode_menu(cx, menu, 0) {
+            return EXCEPTION
+        }
+    }
+    Cx.set(cx, tray, "options", value)
+    let click = Cx.get(cx, value, "onClick")
+    if cx.kind(click) == .Function {
+        Cx.set(cx, tray, "onClick", click)
+    }
+    let menu_open = Cx.get(cx, value, "onMenuOpen")
+    if cx.kind(menu_open) == .Function {
+        Cx.set(cx, tray, "onMenuOpen", menu_open)
+    }
+    UNDEFINED
+}
+
+priv fn desk_global_register(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let key = arg(args, 0)
+    if cx.kind(key) != .String || cx.text(key).trim().len() == 0 {
+        return Cx.env_type_error(cx, "nsh/desktop: GlobalShortcut.register takes a keystroke such as \"mod+shift+k\"")
+    }
+    if !desk_menu_shortcut_valid(cx.text(key)) {
+        return Cx.env_type_error(cx, "nsh/desktop: GlobalShortcut.register: invalid keystroke")
+    }
+    let on_press = arg(args, 1)
+    if cx.kind(on_press) != .Function {
+        return Cx.env_type_error(cx, "nsh/desktop: GlobalShortcut.register takes a function to call at each press")
+    }
+    if !Cx.env_is_desktop_os(cx) {
+        return Cx.env_promise_resolve(cx, Native.boolean(cx, 0))
+    }
+    let desk = desk_state(cx)
+    let globals = Cx.get(cx, desk, "globals")
+    let entry = Native.object(cx)
+    Cx.set(cx, entry, "shortcut", Native.string(cx, cx.text(key)))
+    Cx.set(cx, entry, "onPress", on_press)
+    Cx.push(cx, globals, entry)
+    desk_pending_promise(cx)
+}
+
+priv fn desk_global_unregister(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let key = arg(args, 0)
+    if cx.kind(key) != .String || cx.text(key).trim().len() == 0 {
+        return Cx.env_type_error(cx, "nsh/desktop: GlobalShortcut.unregister takes a keystroke such as \"mod+shift+k\"")
+    }
+    if !desk_menu_shortcut_valid(cx.text(key)) {
+        return Cx.env_type_error(cx, "nsh/desktop: GlobalShortcut.unregister: invalid keystroke")
+    }
+    let desk = desk_state(cx)
+    let globals = Cx.get(cx, desk, "globals")
+    let kept = Native.list(cx)
+    let count = Native.length(cx, globals)
+    let target = cx.text(key)
+    let i: u32 = 0
+    while i < count {
+        let entry = Native.at(cx, globals, i)
+        if cx.kind(entry) == .Object {
+            let shortcut = Cx.get(cx, entry, "shortcut")
+            if !(cx.kind(shortcut) == .String && cx.text(shortcut) == target) {
+                Cx.push(cx, kept, entry)
+            }
+        }
+        i += 1
+    }
+    let new_count = Native.length(cx, kept)
+    let j: u32 = 0
+    while j < new_count {
+        Native.put(cx, globals, j, Native.at(cx, kept, j))
+        j += 1
+    }
+    Native.truncate(cx, globals, new_count)
+    UNDEFINED
+}
+
+priv fn desk_global_unregister_all(cx: Cx, _args: [u32]) -> u32 needs { Native } {
+    let desk = desk_state(cx)
+    let globals = Cx.get(cx, desk, "globals")
+    Native.truncate(cx, globals, 0)
+    UNDEFINED
+}
+
+priv fn desk_app_launch(cx: Cx, _args: [u32]) -> u32 needs { Native } {
+    let out = Native.object(cx)
+    Cx.set(cx, out, "args", Native.array(cx))
+    Cx.set(cx, out, "cwd", Native.string(cx, ""))
+    out
+}
+
+priv fn desk_app_note(cx: Cx, command: str) needs { Native } {
+    let desk = desk_state(cx)
+    let app = Cx.get(cx, desk, "applicationState")
+    Cx.set(cx, app, "lastCommand", Native.string(cx, command))
+}
+
+priv fn desk_app_quit(cx: Cx, _args: [u32]) -> u32 needs { Native } {
+    desk_app_note(cx, "quit")
+    if Cx.env_is_desktop_os(cx) {
+        let desk = desk_state(cx)
+        let listeners = Cx.get(cx, desk, "appListeners")
+        let quit_list = Cx.get(cx, listeners, "quit")
+        if cx.kind(quit_list) == .Array {
+            let count = Native.length(cx, quit_list)
+            let i: u32 = 0
+            while i < count {
+                let entry = Native.at(cx, quit_list, i)
+                if cx.kind(entry) == .Object {
+                    let f = Cx.get(cx, entry, "fn")
+                    if cx.kind(f) == .Function {
+                        let args: [u32] = []
+                        let _ = Native.call(cx, f, UNDEFINED, args)
+                        if Native.failed(cx) != 0 {
+                            let _ = Native.error(cx)
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    UNDEFINED
+}
+
+priv fn desk_app_restart(cx: Cx, _args: [u32]) -> u32 needs { Native } {
+    desk_app_note(cx, "restart")
+    UNDEFINED
+}
+
+priv fn desk_app_launch_at_login(cx: Cx, _args: [u32]) -> u32 needs { Native } {
+    Cx.env_promise_resolve(cx, Native.boolean(cx, 0))
+}
+
+priv fn desk_app_set_launch_at_login(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let value = arg(args, 0)
+    if cx.kind(value) != .Bool {
+        let err = Cx.env_error_object(cx, "TypeError", "Application.setLaunchAtLogin: expected a boolean", "", "", "")
+        return Cx.env_promise_reject(cx, err)
+    }
+    let err = Cx.env_error_object(
+        cx,
+        "Error",
+        "Launch at login is unavailable on this platform",
+        "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM",
+        "",
+        "",
+    )
+    Cx.env_promise_reject(cx, err)
+}
+
+priv fn desk_app_set_quit_mode(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let value = arg(args, 0)
+    let text = if cx.kind(value) == .String { cx.text(value) } else { "" }
+    if text != "platform" && text != "lastWindowClosed" && text != "explicit" {
+        return Cx.env_type_error(cx, "Application.setQuitMode: expected \"platform\", \"lastWindowClosed\" or \"explicit\"")
+    }
+    let desk = desk_state(cx)
+    let app = Cx.get(cx, desk, "applicationState")
+    Cx.set(cx, app, "quitMode", Native.string(cx, text))
+    UNDEFINED
+}
+
+priv fn desk_app_set_quit_req_opts(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let value = arg(args, 0)
+    if cx.kind(value) != .Object {
+        return Cx.env_type_error(cx, "Application.setQuitRequestOptions: expected an object")
+    }
+    let booleans: [str; 2] = ["system", "mainWindowClose"]
+    let i: u64 = 0
+    while i < 2 {
+        let field = Cx.get(cx, value, booleans[i])
+        if cx.kind(field) != .Empty && cx.kind(field) != .Bool {
+            return Cx.env_type_error(cx, "Application.setQuitRequestOptions: options are booleans")
+        }
+        i += 1
+    }
+    let desk = desk_state(cx)
+    let app = Cx.get(cx, desk, "applicationState")
+    let options = Native.object(cx)
+    Cx.set(cx, options, "system", Cx.get(cx, value, "system"))
+    Cx.set(cx, options, "mainWindowClose", Cx.get(cx, value, "mainWindowClose"))
+    Cx.set(cx, app, "quitRequestOptions", options)
+    UNDEFINED
+}
+
+priv fn desk_app_cancel_quit_req(cx: Cx, _args: [u32]) -> u32 needs { Native } {
+    let desk = desk_state(cx)
+    let app = Cx.get(cx, desk, "applicationState")
+    Cx.set(cx, app, "quitRequestPending", Native.boolean(cx, 0))
+    UNDEFINED
+}
+
+priv fn desk_app_on(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let event_value = arg(args, 0)
+    let listener = arg(args, 1)
+    if cx.kind(event_value) != .String {
+        return Cx.env_type_error(cx, "Application.on: the event is a string")
+    }
+    let event = cx.text(event_value)
+    let valid = event == "secondInstance" || event == "openFiles" || event == "openText"
+        || event == "quit" || event == "quitRequest" || event == "reopen"
+        || event == "lastWindowClosed"
+    if !valid {
+        return Cx.env_type_error(cx, "Application.on: unknown event `$event`")
+    }
+    if cx.kind(listener) != .Function {
+        return Cx.env_type_error(cx, "Application.on: the listener is a function")
+    }
+    let desk = desk_state(cx)
+    let id = Native.numeric(cx, Cx.get(cx, desk, "nextListener")).to_u32()
+    Cx.set(cx, desk, "nextListener", Native.number(cx, (id.wrapping_add(1)).to_f64()))
+    let listeners = Cx.get(cx, desk, "appListeners")
+    let list = Cx.get(cx, listeners, event)
+    if cx.kind(list) != .Array {
+        list = Native.list(cx)
+        Cx.set(cx, listeners, event, list)
+    }
+    let entry = Native.object(cx)
+    Cx.set(cx, entry, "id", Native.number(cx, id.to_f64()))
+    Cx.set(cx, entry, "fn", listener)
+    Cx.push(cx, list, entry)
+    let stop = desk_stop_function(cx, list, id)
+    if cx.owner() != 0 {
+        cx.on_cleanup(stop)
+    }
+    stop
+}
+
+// --- Installation and dispatch ---------------------------------------------
+
+pub fn Cx.install_desktop_environment(cx: Cx, env: u32, desktop_exports: u32) needs { Native } {
+    let _ = env
+    let desk = Native.object(cx)
+    Cx.set(cx, STATE, "desktop", desk)
+    Cx.set(cx, desk, "exports", desktop_exports)
+    let version = cx.signal(Native.number(cx, 0.0), UNDEFINED)
+    Cx.set(cx, desk, "versionSignal", version)
+    Cx.set(cx, desk, "windows", Native.list(cx))
+    Cx.set(cx, desk, "nextListener", Native.number(cx, 1.0))
+    Cx.set(cx, desk, "menu", Native.object(cx))
+    Cx.set(cx, desk, "tray", desk_null(cx))
+    Cx.set(cx, desk, "globals", Native.list(cx))
+    Cx.set(cx, desk, "applicationState", Native.object(cx))
+    Cx.set(cx, desk, "appListeners", Native.object(cx))
+    Cx.set(cx, desk, "declaredWindows", Native.boolean(cx, 0))
+    let caps = Native.object(cx)
+    Cx.set(cx, caps, "windows", Native.boolean(cx, 1))
+    Cx.set(cx, caps, "max", Native.number(cx, 0.0))
+    Cx.set(cx, caps, "overlay", Native.boolean(cx, 0))
+    Cx.set(cx, caps, "screenSaver", Native.boolean(cx, 0))
+    Cx.set(cx, caps, "application", Native.boolean(cx, 1))
+    Cx.set(cx, caps, "kinds", Native.array(cx))
+    Cx.set(cx, desk, "capabilities", caps)
+
+    Cx.set(cx, desktop_exports, "isAvailable", Native.boolean(cx, if Cx.env_windows_supported(cx) { 1 } else { 0 }))
+    Cx.set(cx, desktop_exports, "displays", Cx.env_accessor(cx, "displays"))
+
+    let window = Native.function(cx, DESK_OP_WINDOW, UNDEFINED)
+    Cx.set(cx, window, "open", Native.function(cx, DESK_OP_WINDOW_OPEN, UNDEFINED))
+    Cx.set(cx, window, "get", Native.function(cx, DESK_OP_WINDOW_GET, UNDEFINED))
+    Cx.set(cx, desktop_exports, "Window", window)
+    Cx.set(cx, desktop_exports, "currentWindow", Native.function(cx, DESK_OP_CURRENT_WINDOW, UNDEFINED))
+    Cx.set(cx, desktop_exports, "windows", Native.function(cx, DESK_OP_WINDOWS, UNDEFINED))
+    Cx.set(cx, desktop_exports, "focusedWindow", Native.function(cx, DESK_OP_FOCUSED_WINDOW, UNDEFINED))
+    Cx.set(cx, desktop_exports, "windowState", Native.function(cx, DESK_OP_WINDOW_STATE, UNDEFINED))
+    Cx.set(cx, desktop_exports, "titleBar", Native.function(cx, DESK_OP_TITLE_BAR, UNDEFINED))
+
+    let menu = Native.object(cx)
+    Cx.set(cx, menu, "setApplicationMenu", Native.function(cx, DESK_OP_MENU_SET_APP, UNDEFINED))
+    Cx.set(cx, menu, "setDockMenu", Native.function(cx, DESK_OP_MENU_SET_DOCK, UNDEFINED))
+    Cx.set(cx, menu, "popup", Native.function(cx, DESK_OP_MENU_POPUP, UNDEFINED))
+    Cx.set(cx, menu, "perform", Native.function(cx, DESK_OP_MENU_PERFORM, UNDEFINED))
+    Cx.set(cx, menu, "setMenuBar", Native.function(cx, DESK_OP_MENU_SET_BAR, UNDEFINED))
+    Cx.set(cx, desktop_exports, "Menu", menu)
+
+    let tray = Native.object(cx)
+    Cx.set(cx, tray, "set", Native.function(cx, DESK_OP_TRAY_SET, UNDEFINED))
+    Cx.set(cx, desktop_exports, "Tray", tray)
+
+    let shortcuts = Native.object(cx)
+    Cx.set(cx, shortcuts, "register", Native.function(cx, DESK_OP_GLOBAL_REGISTER, UNDEFINED))
+    Cx.set(cx, shortcuts, "unregister", Native.function(cx, DESK_OP_GLOBAL_UNREGISTER, UNDEFINED))
+    Cx.set(cx, shortcuts, "unregisterAll", Native.function(cx, DESK_OP_GLOBAL_UNREGISTER_ALL, UNDEFINED))
+    Cx.set(cx, desktop_exports, "GlobalShortcut", shortcuts)
+
+    let application = Native.object(cx)
+    Cx.set(cx, application, "launch", Native.function(cx, DESK_OP_APP_LAUNCH, UNDEFINED))
+    Cx.set(cx, application, "quit", Native.function(cx, DESK_OP_APP_QUIT, UNDEFINED))
+    Cx.set(cx, application, "restart", Native.function(cx, DESK_OP_APP_RESTART, UNDEFINED))
+    Cx.set(cx, application, "launchAtLogin", Native.function(cx, DESK_OP_APP_LAUNCH_AT_LOGIN, UNDEFINED))
+    Cx.set(cx, application, "setLaunchAtLogin", Native.function(cx, DESK_OP_APP_SET_LAUNCH_AT_LOGIN, UNDEFINED))
+    Cx.set(cx, application, "setQuitMode", Native.function(cx, DESK_OP_APP_SET_QUIT_MODE, UNDEFINED))
+    Cx.set(cx, application, "setQuitRequestOptions", Native.function(cx, DESK_OP_APP_SET_QUIT_REQ_OPTS, UNDEFINED))
+    Cx.set(cx, application, "cancelQuitRequest", Native.function(cx, DESK_OP_APP_CANCEL_QUIT_REQ, UNDEFINED))
+    Cx.set(cx, application, "on", Native.function(cx, DESK_OP_APP_ON, UNDEFINED))
+    Cx.set(cx, desktop_exports, "Application", application)
+}
+
+/// A desktop app whose root does not declare `<Window>` renders in the
+/// implicit first window `"main"`, opened when its mount succeeds.
+pub fn Cx.desktop_after_mount(cx: Cx, dispose: u32) -> u32 needs { Native } {
+    let desk = Cx.get(cx, STATE, "desktop")
+    if cx.kind(desk) == .Object && Cx.env_windows_supported(cx) {
+        let declared = Cx.get(cx, desk, "declaredWindows")
+        let has_declared = cx.kind(declared) != .Empty && Native.truthy(cx, declared) != 0
+        if !has_declared && cx.kind(desk_main_record(cx, desk)) == .Empty {
+            let record = desk_new_record(cx, "main", desk_null(cx), false)
+            desk_register(cx, desk, record)
+        }
+    }
+    dispose
+}
+
+pub fn Cx.env_refresh_desktop_exports(cx: Cx) needs { Native } {
+    let desk = Cx.get(cx, STATE, "desktop")
+    if cx.kind(desk) != .Object {
+        return
+    }
+    let exports = Cx.get(cx, desk, "exports")
+    if cx.kind(exports) == .Object {
+        Cx.set(cx, exports, "isAvailable", Native.boolean(cx, if Cx.env_windows_supported(cx) { 1 } else { 0 }))
+    }
+}
+
+pub fn Cx.env_title_bar_changed(cx: Cx) needs { Native } {
+    let desk = Cx.get(cx, STATE, "desktop")
+    if cx.kind(desk) != .Object {
+        return
+    }
+    let main = desk_main_record(cx, desk)
+    if cx.kind(main) == .Object && desk_is_open(cx, main) {
+        let area = Cx.env_read_part(cx, "titleBar")
+        desk_signal_set(cx, Cx.get(cx, main, "titleBarSignal"), area)
+    }
+}
+
+pub fn Cx.env_window_state_changed(cx: Cx, state: u32) needs { Native } {
+    let desk = Cx.get(cx, STATE, "desktop")
+    if cx.kind(desk) != .Object {
+        return
+    }
+    let main = desk_main_record(cx, desk)
+    if cx.kind(main) == .Object && desk_is_open(cx, main) {
+        desk_signal_set(cx, Cx.get(cx, main, "stateSignal"), state)
+    }
+}
+
+/// Configures the app's desktop capabilities (normally read from nsh.json).
+/// `max` 0 means unlimited; kinds empty grants every standard kind except
+/// overlay.
+pub fn Cx.desktop_set_capabilities(cx: Cx, windows: bool, max: u32, overlay: bool, screen_saver: bool, application: bool) needs { Native } {
+    let desk = desk_state(cx)
+    if cx.kind(desk) != .Object {
+        return
+    }
+    let caps = Cx.get(cx, desk, "capabilities")
+    Cx.set(cx, caps, "windows", Native.boolean(cx, if windows { 1 } else { 0 }))
+    Cx.set(cx, caps, "max", Native.number(cx, max.to_f64()))
+    Cx.set(cx, caps, "overlay", Native.boolean(cx, if overlay { 1 } else { 0 }))
+    Cx.set(cx, caps, "screenSaver", Native.boolean(cx, if screen_saver { 1 } else { 0 }))
+    Cx.set(cx, caps, "application", Native.boolean(cx, if application { 1 } else { 0 }))
+}
+
+pub fn Cx.desktop_set_window_kinds(cx: Cx, kinds: [str]) needs { Native } {
+    let desk = desk_state(cx)
+    if cx.kind(desk) != .Object {
+        return
+    }
+    let caps = Cx.get(cx, desk, "capabilities")
+    let list = Native.array(cx)
+    let i: u64 = 0
+    while i < kinds.len() {
+        Cx.push(cx, list, Native.string(cx, kinds[i]))
+        i += 1
+    }
+    Cx.set(cx, caps, "kinds", list)
+}
+
+pub fn Cx.desktop_environment(cx: Cx, op: u32, capture: u32, args: [u32]) -> u32 needs { Native } {
+    if op == DESK_OP_WINDOW { return desk_window_component(cx, args) }
+    if op == DESK_OP_WINDOW_OPEN { return desk_window_open(cx, args) }
+    if op == DESK_OP_WINDOW_GET { return desk_window_get(cx, args) }
+    if op == DESK_OP_CURRENT_WINDOW { return desk_current_window(cx, args) }
+    if op == DESK_OP_WINDOWS { return desk_all_windows(cx, args) }
+    if op == DESK_OP_FOCUSED_WINDOW { return desk_focused_window(cx, args) }
+    if op == DESK_OP_WINDOW_STATE { return desk_window_state(cx, args) }
+    if op == DESK_OP_TITLE_BAR { return desk_title_bar(cx, args) }
+    if op == DESK_OP_REF { return desk_ref_call(cx, capture, args) }
+    if op == DESK_OP_WINDOW_CHILDREN { return desk_window_children(cx, capture, args) }
+    if op == DESK_OP_SCOPED_CALL { return desk_scoped_call(cx, capture, args) }
+    if op == DESK_OP_MENU_SET_APP { return desk_menu_set_app(cx, args) }
+    if op == DESK_OP_MENU_SET_DOCK { return desk_menu_set_dock(cx, args) }
+    if op == DESK_OP_MENU_POPUP { return desk_menu_popup(cx, args) }
+    if op == DESK_OP_MENU_PERFORM { return desk_menu_perform(cx, args) }
+    if op == DESK_OP_MENU_SET_BAR { return desk_menu_set_bar(cx, args) }
+    if op == DESK_OP_TRAY_SET { return desk_tray_set(cx, args) }
+    if op == DESK_OP_GLOBAL_REGISTER { return desk_global_register(cx, args) }
+    if op == DESK_OP_GLOBAL_UNREGISTER { return desk_global_unregister(cx, args) }
+    if op == DESK_OP_GLOBAL_UNREGISTER_ALL { return desk_global_unregister_all(cx, args) }
+    if op == DESK_OP_APP_LAUNCH { return desk_app_launch(cx, args) }
+    if op == DESK_OP_APP_QUIT { return desk_app_quit(cx, args) }
+    if op == DESK_OP_APP_RESTART { return desk_app_restart(cx, args) }
+    if op == DESK_OP_APP_LAUNCH_AT_LOGIN { return desk_app_launch_at_login(cx, args) }
+    if op == DESK_OP_APP_SET_LAUNCH_AT_LOGIN { return desk_app_set_launch_at_login(cx, args) }
+    if op == DESK_OP_APP_SET_QUIT_MODE { return desk_app_set_quit_mode(cx, args) }
+    if op == DESK_OP_APP_SET_QUIT_REQ_OPTS { return desk_app_set_quit_req_opts(cx, args) }
+    if op == DESK_OP_APP_CANCEL_QUIT_REQ { return desk_app_cancel_quit_req(cx, args) }
+    if op == DESK_OP_APP_ON { return desk_app_on(cx, args) }
+    if op == DESK_OP_STOP {
+        let list = Native.at(cx, capture, 0)
+        let id = Native.numeric(cx, Native.at(cx, capture, 1)).to_u32()
+        desk_remove_listener_entry(cx, list, id)
+        return UNDEFINED
+    }
+    if op == DESK_OP_NOOP {
+        return UNDEFINED
+    }
+    let _ = (capture, args)
+    Native.raise(cx, "Unknown native desktop operation")
+}

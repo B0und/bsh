@@ -245,7 +245,8 @@ priv fn dom_record_new(cx: Cx, kind: str, owner: u32) -> u32 needs { Native } {
     rec
 }
 
-priv fn dom_alloc_id(cx: Cx) -> u32 needs { Native } {
+/// Returns the id and whether it came from the free list.
+priv fn dom_alloc_id(cx: Cx) -> (u32, bool) needs { Native } {
     let free = dom_free(cx)
     if cx.kind(free) == .Array {
         let count = Native.length(cx, free)
@@ -255,7 +256,7 @@ priv fn dom_alloc_id(cx: Cx) -> u32 needs { Native } {
             let id = Native.index(cx, item)
             Native.truncate(cx, free, last)
             if Native.failed(cx) == 0 && id >= 2 && id <= DOM_MAX_NODE_ID && !dom_has_node(cx, id) {
-                return id
+                return (id, true)
             }
             count = last
         }
@@ -264,11 +265,11 @@ priv fn dom_alloc_id(cx: Cx) -> u32 needs { Native } {
     let id = if current < 2 { 2 } else { current }
     if id > DOM_MAX_NODE_ID {
         let _ = Native.raise(cx, "nsh: node ids ran out")
-        return 0
+        return (0, false)
     }
     let next = id + 2
     cx.set(STATE, "next", cx.num(next))
-    id
+    (id, false)
 }
 
 /// Adds a successfully created node id to an active mount allocation journal,
@@ -303,7 +304,7 @@ priv fn dom_emit(cx: Cx, tag: str, id: u32, a: u32, b: u32) needs { Native } {
 }
 
 priv fn dom_create_element_id(cx: Cx, kind: str) -> u32 needs { Native } {
-    let id = dom_alloc_id(cx)
+    let (id, _) = dom_alloc_id(cx)
     if id == 0 {
         return 0
     }
@@ -323,7 +324,7 @@ priv fn dom_create_element_id(cx: Cx, kind: str) -> u32 needs { Native } {
 }
 
 priv fn dom_create_text_id(cx: Cx, content: str) -> u32 needs { Native } {
-    let id = dom_alloc_id(cx)
+    let (id, recycled) = dom_alloc_id(cx)
     if id == 0 {
         return 0
     }
@@ -341,6 +342,11 @@ priv fn dom_create_text_id(cx: Cx, content: str) -> u32 needs { Native } {
         return 0
     }
     dom_journal_add(cx, id)
+    // Text alone creates a literal only in an unused slot. A deleted slot
+    // needs an explicit create to distinguish reuse from a stale update.
+    if recycled {
+        dom_emit(cx, "create", id, Native.string(cx, "literal"), cx.num(0))
+    }
     dom_emit(cx, "text", id, value, cx.num(0))
     id
 }

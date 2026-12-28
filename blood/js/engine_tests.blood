@@ -159,3 +159,451 @@ test "engine reports stable JavaScript and input failures" {
         let _ = engine.eval("if (globalThis.recovered !== 1) throw new Error('not recovered')")?
     }
 }
+
+priv const ENGINE_TEST_THROWING: str = r#"
+import { append, component, element, insert, prop, setup } from "nsh:rt";
+import { mount, signal } from "nsh";
+import { Window } from "nsh/desktop";
+setup(null, null, null, null, "{\"id\":\"test.throwing\",\"name\":\"Throwing\",\"version\":null,\"build\":null,\"development\":true}");
+function App() {
+    const value = signal(0);
+    const later = signal("");
+    return (() => {
+        const root = element("view");
+        const label = element("text");
+        prop(label, "testID", "label");
+        insert(label, () => "v:" + value() + ":" + later());
+        const button = element("view");
+        prop(button, "testID", "button");
+        prop(button, "onPress", () => {
+            const next = value() + 1;
+            value.set(next);
+            queueMicrotask(() => later.set("job" + next));
+            throw new Error("press boom");
+        });
+        append(root, label);
+        append(root, button);
+        return root;
+    })();
+}
+mount(() => component(Window, { id: "main", get children() { return App; } }));
+"#
+
+test "throwing press preserves state and jobs, returns batch and separate error" {
+    provide { Native } {
+        let engine = Engine.open(bsh.geometry.size(390.0, 844.0))?
+        defer Engine.close(move engine)
+        let _ = engine.eval(ENGINE_TEST_THROWING)?
+        let label = engine_test_node_id(engine.tree, "label")
+        let button = engine_test_node_id(engine.tree, "button")
+        assert label > 0 && button > 0
+        let turn = engine.press_turn(button)
+        assert turn.batch.items.len() > 0
+        assert engine_test_text(engine.tree, label) == "v:1:job1"
+        assert turn.errors.len() == 1
+        assert turn.errors[0].kind == "Uncaught"
+        assert turn.errors[0].message.contains("press boom")
+        assert !engine.is_stopped()
+
+        // The compatibility wrapper still returns the batch and queues the
+        // non-fatal error for the host's error channel.
+        let batch = engine.press(button)?
+        assert batch.items.len() > 0
+        assert engine_test_text(engine.tree, label) == "v:2:job2"
+        let errors = engine.take_errors()
+        assert errors.len() == 1
+        assert errors[0].kind == "Uncaught"
+        assert errors[0].message.contains("press boom")
+        assert engine.take_errors().len() == 0
+    }
+}
+
+priv const ENGINE_TEST_BATCHING: str = r#"
+import { append, component, element, insert, prop, setup } from "nsh:rt";
+import { computed, effect, mount, signal } from "nsh";
+import { Window } from "nsh/desktop";
+setup(null, null, null, null, "{\"id\":\"test.batch\",\"name\":\"Batch\",\"version\":null,\"build\":null,\"development\":true}");
+function App() {
+    const noise = [];
+    for (let i = 0; i < 32; i++) noise.push(signal(i));
+    globalThis.noiseSum = computed(() => noise.reduce((s, f) => s + f(), 0));
+    const a = signal(0);
+    const b = signal(0);
+    globalThis.sumLog = [];
+    const sum = computed(() => {
+        const total = a() + b();
+        globalThis.sumLog.push(total);
+        return total;
+    });
+    return (() => {
+        const root = element("view");
+        const label = element("text");
+        prop(label, "testID", "label");
+        insert(label, () => String(sum()));
+        const ok = element("view");
+        prop(ok, "testID", "ok");
+        prop(ok, "onPress", () => {
+            a.set(1);
+            b.set(1);
+        });
+        const bad = element("view");
+        prop(bad, "testID", "bad");
+        prop(bad, "onPress", () => {
+            a.set(2);
+            b.set(2);
+            effect(() => {
+                a();
+                return () => { globalThis.cleanups = (globalThis.cleanups || 0) + 1; };
+            });
+            throw new Error("batch boom");
+        });
+        append(root, label);
+        append(root, ok);
+        append(root, bad);
+        return root;
+    })();
+}
+globalThis.disposeApp = mount(() => component(Window, { id: "main", get children() { return App; } }));
+"#
+
+test "listener batches keep computed glitches out and route owner by numeric id" {
+    provide { Native } {
+        let engine = Engine.open(bsh.geometry.size(390.0, 844.0))?
+        defer Engine.close(move engine)
+        let _ = engine.eval(ENGINE_TEST_BATCHING)?
+        let label = engine_test_node_id(engine.tree, "label")
+        let ok = engine_test_node_id(engine.tree, "ok")
+        let bad = engine_test_node_id(engine.tree, "bad")
+        assert label > 0 && ok > 0 && bad > 0
+        assert engine_test_text(engine.tree, label) == "0"
+        let _ = engine.press(ok)?
+        assert engine_test_text(engine.tree, label) == "2"
+        // The computed ran once for both writes, not after each signal set.
+        let _ = engine.eval("if (globalThis.sumLog.join(',') !== '0,2') throw new Error('sumLog=' + globalThis.sumLog.join(','));")?
+
+        let turn = engine.press_turn(bad)
+        assert turn.errors.len() == 1
+        assert turn.errors[0].kind == "Uncaught"
+        assert turn.errors[0].message.contains("batch boom")
+        assert engine_test_text(engine.tree, label) == "4"
+        let _ = engine.eval("if (globalThis.sumLog.join(',') !== '0,2,4') throw new Error('sumLog=' + globalThis.sumLog.join(','));")?
+        let _ = engine.eval("globalThis.disposeApp();")?
+        let _ = engine.eval("if (globalThis.cleanups !== 1) throw new Error('cleanups=' + globalThis.cleanups);")?
+    }
+}
+
+priv const ENGINE_TEST_PROMISES: str = r#"
+import { append, component, element, insert, prop, setup } from "nsh:rt";
+import { mount, signal } from "nsh";
+import { Window } from "nsh/desktop";
+setup(null, null, null, null, "{\"id\":\"test.promises\",\"name\":\"Promises\",\"version\":null,\"build\":null,\"development\":true}");
+function App() {
+    const value = signal(0);
+    globalThis.startJobs = () => {
+        Promise.reject(new Error("detached job"));
+        Promise.reject(new Error("handled job")).catch(() => {});
+        Promise.resolve().then(() => { throw new Error("micro job boom"); });
+        value.set(1);
+    };
+    globalThis.startTimers = () => {
+        setTimeout(() => { Promise.reject(new Error("timer detached")); value.set(2); }, 5);
+        setTimeout(() => { throw new Error("timer boom"); }, 6);
+        setTimeout(() => Promise.reject(new Error("timer returned")), 7);
+    };
+    globalThis.startMicro = () => {
+        queueMicrotask(() => { throw new Error("micro task boom"); });
+    };
+    return (() => {
+        const root = element("view");
+        const label = element("text");
+        prop(label, "testID", "label");
+        insert(label, () => "v" + value());
+        append(root, label);
+        return root;
+    })();
+}
+mount(() => component(Window, { id: "main", get children() { return App; } }));
+"#
+
+priv fn engine_test_error_count(errors: Vec<EngineError>, kind: str, needle: str) -> u32 {
+    let count: u32 = 0
+    let i: u64 = 0
+    while i < errors.len() {
+        if errors[i].kind == kind && errors[i].message.contains(needle) {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+test "promise jobs and timer callbacks report once without duplication" {
+    provide { Native } {
+        let engine = Engine.open(bsh.geometry.size(390.0, 844.0))?
+        defer Engine.close(move engine)
+        let _ = engine.eval(ENGINE_TEST_PROMISES)?
+        let label = engine_test_node_id(engine.tree, "label")
+        assert label > 0
+
+        let _ = engine.eval("globalThis.startJobs();")?
+        let after_jobs = engine.take_errors()
+        // eval() reports non-fatal errors through its queue, not a failure.
+        assert engine_test_error_count(after_jobs, "Rejection", "micro job boom") == 1
+        assert engine_test_error_count(after_jobs, "Rejection", "detached job") == 1
+        assert engine_test_error_count(after_jobs, "Rejection", "handled job") == 0
+        assert engine_test_text(engine.tree, label) == "v1"
+
+        let _ = engine.eval("globalThis.startTimers();")?
+        let advanced = engine.advance_turn(10u64)
+        assert engine_test_error_count(advanced.errors, "Uncaught", "timer boom") == 1
+        assert engine_test_error_count(advanced.errors, "Rejection", "timer detached") == 1
+        assert engine_test_error_count(advanced.errors, "Rejection", "timer returned") == 1
+        assert engine_test_text(engine.tree, label) == "v2"
+        let next = engine.advance_turn(10u64)
+        assert next.errors.len() == 0
+
+        let _ = engine.eval("globalThis.startMicro();")?
+        let micro = engine.take_errors()
+        assert engine_test_error_count(micro, "Uncaught", "micro task boom") == 1
+        let next = engine.advance_turn(1u64)
+        assert next.errors.len() == 0
+    }
+}
+
+test "fatal stop is reported once as Stopped and stops later schedules" {
+    provide { Native } {
+        let engine = Engine.open(bsh.geometry.size(390.0, 844.0))?
+        defer Engine.close(move engine)
+        let turn = engine.eval_turn("new Uint8Array(64 << 20)")
+        assert turn.batch.items.len() == 0
+        assert turn.errors.len() == 1
+        assert turn.errors[0].kind == "Stopped"
+        assert turn.errors[0].message.contains("out of memory")
+        assert engine.is_stopped()
+        let again = engine.eval_turn("globalThis.shouldNotRun = 1")
+        assert again.batch.items.len() == 0 && again.errors.len() == 0
+        let advanced = engine.advance_turn(100u64)
+        assert advanced.batch.items.len() == 0 && advanced.errors.len() == 0
+        let resized = engine.resize_turn(bsh.geometry.size(400.0, 800.0))
+        assert resized.batch.items.len() == 0 && resized.errors.len() == 0
+        assert engine.is_stopped()
+    }
+}
+
+priv const ENGINE_TEST_STYLE: str = r##"
+import { append, component, element, insert, prop, setup } from "nsh:rt";
+import { mount, signal, token } from "nsh";
+import { Window } from "nsh/desktop";
+setup(
+  "{\"rem\":16}",
+  '{"cssVars":{"light":{"brand":"#112233"},"theme":{"radius":"12px"}}}',
+  "dark",
+  null,
+  "{\"id\":\"test.style\",\"name\":\"Style\",\"version\":null,\"build\":null,\"development\":true}"
+);
+function App() {
+    return (() => {
+        const root = element("view");
+        prop(root, "testID", "root");
+        const styled = element("view");
+        prop(styled, "testID", "styled");
+        prop(styled, "style", [
+            { opacity: 0.5 },
+            false,
+            null,
+            [{
+                opacity: null,
+                translate: [10, 20],
+                scale: [2, 3],
+                transform: [{ perspective: 800 }, { rotateY: "45deg" }],
+                boxShadow: [{ x: 1, y: 2, blur: 3, spread: 4, color: "#ff0000" }],
+                textShadow: null,
+            }],
+        ]);
+        const label = element("text");
+        prop(label, "testID", "label");
+        insert(label, () => token("brand") + ":" + token("radius"));
+        append(root, styled);
+        append(root, label);
+        return root;
+    })();
+}
+mount(() => component(Window, { id: "main", get children() { return App; } }));
+"##
+
+test "engine decodes themed root props, structured styles and style bounds" {
+    provide { Native } {
+        let engine = Engine.open(bsh.geometry.size(390.0, 844.0))?
+        defer Engine.close(move engine)
+        let _ = engine.eval(ENGINE_TEST_STYLE)?
+        let label = engine_test_node_id(engine.tree, "label")
+        let styled = engine_test_node_id(engine.tree, "styled")
+        assert label > 0 && styled > 0
+        assert engine_test_text(engine.tree, label) == "#112233ff:12"
+        let node = engine.tree.nodes[styled.to_u64()]
+        assert node.style.paint.opacity == 1.0
+        assert node.style.transforms.translate.ops().len() == 2
+        assert node.style.transforms.translate.ops()[0].value == 10.0
+        assert node.style.transforms.translate.ops()[1].value == 20.0
+        assert node.style.transforms.scale.ops().len() == 2
+        assert node.style.transforms.scale.ops()[0].value == 2.0
+        assert node.style.transforms.scale.ops()[1].value == 3.0
+        assert node.style.transforms.transform.ops().len() == 2
+        assert node.style.transforms.transform.ops()[0].kind == bsh.transform.TransformKind.Perspective
+        assert node.style.transforms.transform.ops()[0].value == 800.0
+        assert node.style.transforms.transform.ops()[1].kind == bsh.transform.TransformKind.RotateY
+        assert node.style.transforms.transform.ops()[1].value == 45.0
+        assert node.style.effects.box_shadows.len() == 1
+        let shadow = node.style.effects.box_shadows[0]
+        assert shadow.offset_x == bsh.geometry.px(1.0)
+        assert shadow.offset_y == bsh.geometry.px(2.0)
+        assert shadow.blur == bsh.geometry.px(3.0)
+        assert shadow.spread == bsh.geometry.px(4.0)
+        assert node.style.font.text_shadow is .None
+
+        // Deeply nested style arrays reject like Rust's style decoder.
+        let deep = try engine.eval(
+            "import { element, prop } from 'nsh:rt'; const v = element('view'); let s = { opacity: 0.5 }; for (let i = 0; i < 70; i++) s = [s]; prop(v, 'style', s);"
+        )
+        let .Err(deep_err) = deep else { assert false; return }
+        assert deep_err.message.contains("styles nested too deeply")
+
+        // Total array items across the style share Rust's 1,048,576 budget.
+        let wide = try engine.eval(
+            "import { element, prop } from 'nsh:rt'; const v = element('view'); const w = []; w.length = 1048576; prop(v, 'style', [w, w]);"
+        )
+        let .Err(wide_err) = wide else { assert false; return }
+        assert wide_err.message.contains("arrays of more than 1048576 items in all cannot be read")
+        assert wide_err.message.contains("one says it has 1048576")
+    }
+}
+
+priv const ENGINE_TEST_RECYCLE: str = r#"
+import { append, component, element, insert, prop, setup } from "nsh:rt";
+import { mount, signal } from "nsh";
+import { Window } from "nsh/desktop";
+setup(null, null, null, null, "{\"id\":\"test.recycle\",\"name\":\"Recycle\",\"version\":null,\"build\":null,\"development\":true}");
+function App() {
+    const show = signal(true);
+    globalThis.toggleItem = () => show.update((v) => !v);
+    return (() => {
+        const root = element("view");
+        insert(root, () => {
+            if (!show()) return [];
+            const box = element("view");
+            prop(box, "testID", "item");
+            return [box];
+        });
+        return root;
+    })();
+}
+mount(() => component(Window, { id: "main", get children() { return App; } }));
+"#
+
+test "engine releases deleted DOM ids only after a successful commit" {
+    provide { Native } {
+        let engine = Engine.open(bsh.geometry.size(390.0, 844.0))?
+        defer Engine.close(move engine)
+        let _ = engine.eval(ENGINE_TEST_RECYCLE)?
+        let first = engine_test_node_id(engine.tree, "item")
+        assert first > 0
+        let _ = engine.eval("globalThis.toggleItem();")?
+        assert engine_test_node_id(engine.tree, "item") == 0
+        let _ = engine.eval("globalThis.toggleItem();")?
+        let second = engine_test_node_id(engine.tree, "item")
+        assert second == first
+        // A rejected apply does not release pending ids or mutate the tree.
+        let bad = try engine.eval("globalThis.toggleItem();")
+        assert bad is .Ok(_)
+        let turn = engine.resize_turn(bsh.geometry.size(-1.0, 100.0))
+        assert turn.errors.len() == 1 && turn.errors[0].kind == "Input"
+        let restored = try engine.resize(bsh.geometry.size(390.0, 844.0))
+        assert restored is .Ok(_)
+    }
+}
+
+
+priv const ENGINE_TEST_VIEWPORT: str = r#"
+import { append, component, element, insert, prop, setup } from "nsh:rt";
+import { mount, platform, windowSize } from "nsh";
+import { Window } from "nsh/desktop";
+setup(null, null, null, null, "{\"id\":\"test.viewport\",\"name\":\"Viewport\",\"version\":null,\"build\":null,\"development\":true}");
+function App() {
+    return (() => {
+        const root = element("view");
+        const label = element("text");
+        prop(label, "testID", "label");
+        insert(label, () => windowSize().width + "x" + windowSize().height + ":" + platform.os);
+        append(root, label);
+        return root;
+    })();
+}
+mount(() => component(Window, { id: "main", get children() { return App; } }));
+"#
+
+test "engine environment tracks its viewport and resize" {
+    provide { Native } {
+        let engine = Engine.open(bsh.geometry.size(320.0, 480.0))?
+        defer Engine.close(move engine)
+        let _ = engine.eval(ENGINE_TEST_VIEWPORT)?
+        let label = engine_test_node_id(engine.tree, "label")
+        assert label > 0
+        assert engine_test_text(engine.tree, label) == "320x480:ios"
+        let _ = engine.resize(bsh.geometry.size(400.0, 300.0))?
+        assert engine_test_text(engine.tree, label) == "400x300:ios"
+    }
+}
+
+priv const ENGINE_TEST_PLATFORM: str = r#"
+import { append, component, element, insert, prop, setup } from "nsh:rt";
+import { mount, platform, windowSize } from "nsh";
+import { Window } from "nsh/desktop";
+setup(null, null, null, null, "{\"id\":\"test.platform\",\"name\":\"Platform\",\"version\":null,\"build\":null,\"development\":true}");
+function App() {
+    return (() => {
+        const root = element("view");
+        const label = element("text");
+        prop(label, "testID", "label");
+        insert(label, () => {
+            const size = windowSize();
+            return platform.os + ":" + platform.idiom + ":" + platform.name + ":"
+                + platform.desktop + ":" + size.width + "x" + size.height;
+        });
+        append(root, label);
+        return root;
+    })();
+}
+mount(() => component(Window, { id: "main", get children() { return App; } }));
+"#
+
+test "Engine.open_for configures Android per engine without platform cross-talk" {
+    provide { Native } {
+        let android = Engine.open_for(bsh.geometry.size(320.0, 640.0), "android", "phone")?
+        defer Engine.close(move android)
+        let ios = Engine.open(bsh.geometry.size(390.0, 844.0))?
+        defer Engine.close(move ios)
+        let _ = android.eval(ENGINE_TEST_PLATFORM)?
+        let _ = ios.eval(ENGINE_TEST_PLATFORM)?
+        let android_label = engine_test_node_id(android.tree, "label")
+        let ios_label = engine_test_node_id(ios.tree, "label")
+        assert android_label > 0 && ios_label > 0
+        assert engine_test_text(android.tree, android_label) == "android:phone:android:false:320x640"
+        assert engine_test_text(ios.tree, ios_label) == "ios:phone:ios:false:390x844"
+
+        let _ = android.resize(bsh.geometry.size(360.0, 700.0))?
+        assert engine_test_text(android.tree, android_label) == "android:phone:android:false:360x700"
+        assert engine_test_text(ios.tree, ios_label) == "ios:phone:ios:false:390x844"
+
+        // Invalid dimensions still configure the requested platform; the
+        // environment sanitizes its own window size independently.
+        let zero = Engine.open_for(bsh.geometry.size(0.0, 0.0), "android", "phone")?
+        defer Engine.close(move zero)
+        let _ = zero.eval(ENGINE_TEST_PLATFORM)?
+        let zero_label = engine_test_node_id(zero.tree, "label")
+        assert zero_label > 0
+        assert engine_test_text(zero.tree, zero_label) == "android:phone:android:false:390x844"
+
+        let invalid = try Engine.open_for(bsh.geometry.size(320.0, 640.0), "androidx", "phone")
+        assert invalid is .Err(_)
+    }
+}
