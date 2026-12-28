@@ -1,0 +1,436 @@
+/// A slab stored in fixed-size chunks that releases empty chunks.
+///
+/// The core keeps a record per node in a slab. A `Vec`-backed slab doubles
+/// when it is full, so a tree of 33,000 nodes held 65,536 slots, half of
+/// them empty, and each record is hundreds of bytes. This one grows a
+/// chunk at a time so nothing moves when it grows, and releases chunks back
+/// to the allocator once their last live entry is removed (retaining at
+/// most one spare chunk buffer for hysteresis across chunk boundaries).
+///
+/// Each chunk maintains its own local freelist and participates in an
+/// intrusive doubly-linked list of either partial chunks or empty directory
+/// holes, keeping `get`, `insert`, and `try_remove` O(1) with stable keys.
+///
+/// Ported from `crates/nsh-core/src/chunked_slab.rs`. Blood has no `Index`
+/// operator overloading or panic expressions, so lookup goes through
+/// `get_view`/`with_mut` and invalid removal is the `Option` of `try_remove`.
+namespace bsh.chunked_slab
+
+priv const SHIFT: u64 = 8u64
+/// Entries per chunk.
+pub const CHUNK: u64 = 256u64
+priv const MASK: u64 = CHUNK - 1u64
+priv const NONE: u16 = 65535u16
+priv const NO_CHUNK: u32 = 4294967295u32
+
+priv enum Entry<T> {
+    /// Next vacant local slot (`0..CHUNK`) in this chunk's freelist, or `NONE`.
+    Vacant(u16)
+    Occupied(T)
+}
+
+priv struct Chunk<T> {
+    /// Allocated backing storage for this chunk (`len == 0` when released).
+    entries: Vec<Entry<T>>
+    /// Intrusive doubly-linked list links (used when the chunk is partial or
+    /// an empty directory hole; both are `NO_CHUNK` when full).
+    prev: u32
+    next: u32
+    /// Number of currently occupied entries (`0..=CHUNK`).
+    live: u16
+    /// High-water bump index within `entries` (`0..=CHUNK`); slots in
+    /// `used..CHUNK` are always `Entry.Vacant(_)`.
+    used: u16
+    /// Head of this chunk's local freelist among slots `< used`, or `NONE`.
+    free_head: u16
+}
+
+priv fn list_push<T>(
+    mut chunks: Vec<Chunk<T>>, head: u32, ci: u32,
+) -> u32 {
+    let old_head = head
+    chunks[ci.to_u64()].prev = NO_CHUNK
+    chunks[ci.to_u64()].next = old_head
+    if old_head != NO_CHUNK {
+        chunks[old_head.to_u64()].prev = ci
+    }
+    ci
+}
+
+priv fn list_remove<T>(
+    mut chunks: Vec<Chunk<T>>, head: u32, ci: u32,
+) -> u32 {
+    let prev = chunks[ci.to_u64()].prev
+    let next = chunks[ci.to_u64()].next
+    if prev != NO_CHUNK {
+        chunks[prev.to_u64()].next = next
+    } else {
+        assert(head == ci)
+    }
+    if next != NO_CHUNK {
+        chunks[next.to_u64()].prev = prev
+    }
+    chunks[ci.to_u64()].prev = NO_CHUNK
+    chunks[ci.to_u64()].next = NO_CHUNK
+    if prev == NO_CHUNK {
+        next
+    } else {
+        head
+    }
+}
+
+/// A slab of entries keyed by stable, reusable `u64` keys.
+pub struct Slab<T> {
+    priv chunks: Vec<Chunk<T>>
+    /// One recently emptied chunk buffer kept for immediate reuse so 1-in/1-out
+    /// churn across a chunk boundary does not allocate and free on every op.
+    /// Every slot in `spare` is guaranteed to be `Entry.Vacant(_)`.
+    priv spare: Vec<Entry<T>>
+    /// Head of the intrusive list of allocated chunks with `1 <= live < CHUNK`.
+    priv partial_head: u32
+    /// Head of the intrusive list of released chunk directory holes
+    /// (`entries.len() == 0` and index `< chunks.len()`).
+    priv empty_head: u32
+    priv len: u64
+    /// Heap chunk buffer allocations; kept for the churn tests' zero-allocation
+    /// boundary checks and bumped only when a new buffer is actually allocated.
+    priv allocs: u64
+}
+
+impl<T> std.Default for Slab<T> {
+    fn default() -> Self {
+        Slab.new()
+    }
+}
+
+/// An empty slab; chunks are allocated as entries are inserted.
+pub fn Slab.new<T>() -> Slab<T> {
+    Slab {
+        chunks: [],
+        spare: [],
+        partial_head: NO_CHUNK,
+        empty_head: NO_CHUNK,
+        len: 0u64,
+        allocs: 0u64,
+    }
+}
+
+/// Like [`Slab.new`]: chunks are allocated as entries are inserted.
+pub fn Slab.with_capacity<T>(_capacity: u64) -> Slab<T> {
+    Slab.new()
+}
+
+/// How many entries the slab holds.
+pub fn Slab.len<T>(value: Slab<T>) -> u64 {
+    value.len
+}
+
+/// Whether the slab holds no entries.
+pub fn Slab.is_empty<T>(value: Slab<T>) -> bool {
+    value.len == 0u64
+}
+
+/// Number of heap-allocated chunk buffers currently held (active chunks
+/// plus the optional spare chunk).
+pub fn Slab.allocated_chunks<T>(value: Slab<T>) -> u64 {
+    let count = 0u64
+    for chunk in value.chunks {
+        if chunk.entries.len() > 0u64 {
+            count += 1u64
+        }
+    }
+    if value.spare.len() > 0u64 {
+        count + 1u64
+    } else {
+        count
+    }
+}
+
+/// Slots allocated: a multiple of the chunk size.
+pub fn Slab.capacity<T>(value: Slab<T>) -> u64 {
+    value.allocated_chunks() * CHUNK
+}
+
+/// Count of chunk buffer allocations so far, for boundary churn tests.
+pub fn Slab.allocations<T>(value: Slab<T>) -> u64 {
+    value.allocs
+}
+
+/// The entry at `key`.
+pub fn Slab.get_view<T>(value: Slab<T>, key: u64) -> Option<view T> {
+    let ci = key >> SHIFT
+    if ci >= value.chunks.len() {
+        return .None
+    }
+    if value.chunks[ci].entries.len() == 0u64 {
+        return .None
+    }
+    let slot = key & MASK
+    if value.chunks[ci].entries[slot] is .Occupied(entry) {
+        return .Some(entry)
+    }
+    .None
+}
+
+/// Whether `key` has an entry.
+pub fn Slab.contains<T>(value: Slab<T>, key: u64) -> bool {
+    value.get_view(key).is_some()
+}
+
+/// The key the next [`Slab.insert`] returns.
+pub fn Slab.vacant_key<T>(value: Slab<T>) -> u64 {
+    if value.partial_head != NO_CHUNK {
+        let ci = value.partial_head.to_u64()
+        let chunk = value.chunks[ci]
+        let slot = if chunk.free_head != NONE {
+            chunk.free_head.to_u64()
+        } else {
+            chunk.used.to_u64()
+        }
+        (ci << SHIFT) | slot
+    } else if value.empty_head != NO_CHUNK {
+        value.empty_head.to_u64() << SHIFT
+    } else {
+        value.chunks.len() << SHIFT
+    }
+}
+
+priv fn blank_entries<T>() -> Vec<Entry<T>> {
+    let entries: Vec<Entry<T>> = Vec.with_capacity(CHUNK)
+    let i = 0u64
+    while i < CHUNK {
+        entries.push(Entry.Vacant(NONE))
+        i += 1u64
+    }
+    entries
+}
+
+priv fn take_or_alloc_entries<T: std.Storable>(mut slab: Slab<T>) -> Vec<Entry<T>> {
+    if slab.spare.len() > 0u64 {
+        std.mem.take(mut slab.spare)
+    } else {
+        slab.allocs += 1u64
+        blank_entries()
+    }
+}
+
+/// Inserts `value`, returning its stable key.
+pub fn Slab.insert<T: std.Storable>(mut slab: Slab<T>, move value: T) -> u64 {
+    let head = slab.partial_head
+    if head != NO_CHUNK {
+        let ci = head.to_u64()
+        let free = slab.chunks[ci].free_head
+        let slot: u16 = if free != NONE {
+            let next_free = match slab.chunks[ci].entries[free.to_u64()] {
+                .Vacant(next) => next,
+                .Occupied(_) => NONE,
+            }
+            slab.chunks[ci].free_head = next_free
+            free
+        } else {
+            let bump = slab.chunks[ci].used
+            assert(bump.to_u64() < CHUNK)
+            slab.chunks[ci].used = bump + 1u16
+            bump
+        }
+        slab.chunks[ci].entries[slot.to_u64()] = Entry.Occupied(move value)
+        slab.chunks[ci].live += 1u16
+        if slab.chunks[ci].live == CHUNK.to_u16() {
+            let next_head = list_remove(mut slab.chunks, slab.partial_head, head)
+            slab.partial_head = next_head
+        }
+        slab.len += 1u64
+        return (ci << SHIFT) | slot.to_u64()
+    }
+    insert_into_new_chunk(mut slab, move value)
+}
+
+priv fn insert_into_new_chunk<T: std.Storable>(
+    mut slab: Slab<T>, move value: T,
+) -> u64 {
+    let entries = take_or_alloc_entries(mut slab)
+    entries[0u64] = Entry.Occupied(move value)
+    let ci: u64 = if slab.empty_head != NO_CHUNK {
+        let ci_u32 = slab.empty_head
+        let next_empty = list_remove(mut slab.chunks, slab.empty_head, ci_u32)
+        slab.empty_head = next_empty
+        let ci64 = ci_u32.to_u64()
+        slab.chunks[ci64].entries = move entries
+        slab.chunks[ci64].live = 1u16
+        slab.chunks[ci64].used = 1u16
+        slab.chunks[ci64].free_head = NONE
+        let next_partial = list_push(mut slab.chunks, slab.partial_head, ci_u32)
+        slab.partial_head = next_partial
+        ci64
+    } else {
+        let ci64 = slab.chunks.len()
+        assert(ci64 < NO_CHUNK.to_u64())
+        let ci_u32 = ci64.to_u32()
+        slab.chunks.push(Chunk {
+            entries: move entries,
+            prev: NO_CHUNK,
+            next: NO_CHUNK,
+            live: 1u16,
+            used: 1u16,
+            free_head: NONE,
+        })
+        let next_partial = list_push(mut slab.chunks, slab.partial_head, ci_u32)
+        slab.partial_head = next_partial
+        ci64
+    }
+    slab.len += 1u64
+    ci << SHIFT
+}
+
+/// Removes the entry at `key`, if any.
+pub fn Slab.try_remove<T: std.Storable>(mut slab: Slab<T>, key: u64) -> Option<T> {
+    let ci = key >> SHIFT
+    if ci >= slab.chunks.len() {
+        return .None
+    }
+    if slab.chunks[ci].entries.len() == 0u64 {
+        return .None
+    }
+    let slot = key & MASK
+    let occupied = match slab.chunks[ci].entries[slot] {
+        .Occupied(_) => true,
+        .Vacant(_) => false,
+    }
+    if !occupied {
+        return .None
+    }
+    let next_free = slab.chunks[ci].free_head
+    let old = std.mem.replace(
+        mut slab.chunks[ci].entries[slot],
+        Entry.Vacant(next_free),
+    )
+    let value = match move old {
+        .Occupied(entry) => entry,
+        .Vacant(_) => return .None,
+    }
+    slab.chunks[ci].free_head = slot.to_u16()
+    let was_full = slab.chunks[ci].live == CHUNK.to_u16()
+    slab.chunks[ci].live -= 1u16
+    let now_live = slab.chunks[ci].live
+    slab.len -= 1u64
+    if now_live == 0u16 {
+        release_empty_chunk(mut slab, ci)
+    } else if was_full {
+        let next_partial = list_push(mut slab.chunks, slab.partial_head, ci.to_u32())
+        slab.partial_head = next_partial
+    }
+    .Some(move value)
+}
+
+priv fn release_empty_chunk<T: std.Storable>(mut slab: Slab<T>, ci: u64) {
+    let ci_u32 = ci.to_u32()
+    let next_partial = list_remove(mut slab.chunks, slab.partial_head, ci_u32)
+    slab.partial_head = next_partial
+    let freed = std.mem.replace(mut slab.chunks[ci].entries, Vec.new())
+    slab.chunks[ci].used = 0u16
+    slab.chunks[ci].free_head = NONE
+    if slab.spare.len() == 0u64 {
+        slab.spare = move freed
+    } else {
+        let _ = move freed
+    }
+
+    if ci + 1u64 == slab.chunks.len() {
+        let new_len = slab.chunks.len()
+        while new_len > 0u64 && slab.chunks[new_len - 1u64].entries.len() == 0u64 {
+            let last_u32 = (new_len - 1u64).to_u32()
+            if last_u32 != ci_u32 {
+                let next_empty = list_remove(mut slab.chunks, slab.empty_head, last_u32)
+                slab.empty_head = next_empty
+            }
+            new_len -= 1u64
+        }
+        slab.chunks.truncate(new_len)
+    } else {
+        let next_empty = list_push(mut slab.chunks, slab.empty_head, ci_u32)
+        slab.empty_head = next_empty
+    }
+}
+
+/// Runs `body` with the entry at `key` to change it in place, if present.
+pub fn Slab.with_mut<T: std.Storable, R: ?Discard>(
+    mut slab: Slab<T>,
+    key: u64,
+    body: (mut T) -> R from { body },
+) -> Option<R> {
+    let ci = key >> SHIFT
+    if ci >= slab.chunks.len() || slab.chunks[ci].entries.len() == 0u64 {
+        return .None
+    }
+    let slot = key & MASK
+    let old = std.mem.replace(mut slab.chunks[ci].entries[slot], Entry.Vacant(NONE))
+    match move old {
+        .Vacant(next) => {
+            slab.chunks[ci].entries[slot] = Entry.Vacant(next)
+            .None
+        },
+        .Occupied(entry) => {
+            let out = body(mut entry)
+            slab.chunks[ci].entries[slot] = Entry.Occupied(move entry)
+            .Some(out)
+        },
+    }
+}
+
+/// Removes every entry and releases all allocated chunks.
+pub fn Slab.clear<T>(mut slab: Slab<T>) {
+    slab.chunks = []
+    slab.spare = []
+    slab.partial_head = NO_CHUNK
+    slab.empty_head = NO_CHUNK
+    slab.len = 0u64
+}
+
+/// Calls `body` with each live key and its entry in ascending key order.
+pub fn Slab.for_each<T>(value: Slab<T>, body: (u64, T) -> ()) {
+    let ci = 0u64
+    while ci < value.chunks.len() {
+        let chunk = value.chunks[ci]
+        if chunk.entries.len() > 0u64 {
+            let slot = 0u64
+            while slot < chunk.used.to_u64() {
+                match chunk.entries[slot] {
+                    .Occupied(entry) => body((ci << SHIFT) | slot, entry),
+                    .Vacant(_) => {}
+                }
+                slot += 1u64
+            }
+        }
+        ci += 1u64
+    }
+}
+
+/// [`Slab.for_each`], to change the entries in place.
+pub fn Slab.for_each_mut<T: std.Storable>(
+    mut slab: Slab<T>, body: (u64, mut T) -> (),
+) {
+    let ci = 0u64
+    while ci < slab.chunks.len() {
+        if slab.chunks[ci].entries.len() > 0u64 {
+            let used = slab.chunks[ci].used.to_u64()
+            let slot = 0u64
+            while slot < used {
+                let old = std.mem.replace(
+                    mut slab.chunks[ci].entries[slot],
+                    Entry.Vacant(NONE),
+                )
+                match move old {
+                    .Occupied(entry) => {
+                        body((ci << SHIFT) | slot, mut entry)
+                        slab.chunks[ci].entries[slot] = Entry.Occupied(move entry)
+                    },
+                    .Vacant(next) => {
+                        slab.chunks[ci].entries[slot] = Entry.Vacant(next)
+                    },
+                }
+                slot += 1u64
+            }
+        }
+        ci += 1u64
+    }
+}

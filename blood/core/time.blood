@@ -1,0 +1,447 @@
+/// A monotonic clock that also works in WebAssembly, and the clocks of
+/// engines.
+///
+/// `std::time::Instant::now` panics on `wasm32-unknown-unknown`, which has
+/// no clock of its own. Here [`Instant`] counts monotonic nanoseconds and
+/// [`Instant.now`] reads `std.sys.Clock`, which a host can provide on every
+/// target (including a fixed or test clock on WebAssembly).
+///
+/// An engine runs on a [`Clock`]: the system's, or a manual one that moves
+/// only when told ([`Clock.advance_to`]), for tests that skip through
+/// timers and animations. Rust's engine makes its clock its thread's via a
+/// thread-local; Blood has no thread-locals or `Drop`, so the same ambient
+/// clock is an explicit [`ClockContext`] entered and left by the engine (or a
+/// `provide` layer around [`now`] and [`unix_ms`]).
+///
+/// Ported from `crates/nsh-core/src/time.rs`. Two representational changes:
+/// alarms carry a `u64` token returned by [`Clock.advance_to`] (or passed to
+/// [`Clock.advance_to_run`]) instead of storing arbitrary capturing
+/// `FnOnce` closures, because Blood cannot store capturing closures; and a
+/// manual clock's alarm queue is only driven on manual clocks (system-clock
+/// alarms need the host's timer service). [`Clock.at`] reports whether it
+/// queued the alarm.
+namespace bsh.time
+
+/// A span of one display frame at 60 Hz.
+pub const FRAME: std.time.Duration = std.time.Duration { ns: 16_666_667i64 }
+
+/// A point in time, in monotonic nanoseconds.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Instant {
+    priv ns: u64
+}
+
+/// An instant at `ns` nanoseconds from an arbitrary origin; only differences
+/// between instants mean anything.
+pub fn Instant.from_ns(ns: u64) -> Instant {
+    Instant { ns: ns }
+}
+
+/// The value as raw nanoseconds from its arbitrary origin.
+pub fn Instant.as_ns(value: Instant) -> u64 {
+    value.ns
+}
+
+/// Now on the system's monotonic clock.
+pub fn Instant.now() -> Instant needs { std.sys.Clock } {
+    Instant { ns: std.sys.Clock.now() }
+}
+
+/// The time from `earlier` to `value` (zero if `earlier` is later).
+pub fn Instant.duration_since(
+    value: Instant, earlier: Instant,
+) -> std.time.Duration {
+    if value.ns <= earlier.ns {
+        std.time.nanos(0u64)
+    } else {
+        std.time.nanos(value.ns - earlier.ns)
+    }
+}
+
+/// The time from `earlier` to `value` (zero if `earlier` is later).
+pub fn Instant.saturating_duration_since(
+    value: Instant, earlier: Instant,
+) -> std.time.Duration {
+    value.duration_since(earlier)
+}
+
+/// The time elapsed since `value`.
+pub fn Instant.elapsed(value: Instant) -> std.time.Duration needs { std.sys.Clock } {
+    Instant.now().duration_since(value)
+}
+
+/// `value + d`, if representable.
+pub fn Instant.checked_add(
+    value: Instant, d: std.time.Duration,
+) -> Option<Instant> {
+    if d.ns >= 0i64 {
+        let add = d.ns.to_u64()
+        if value.ns > std.u64.MAX - add {
+            .None
+        } else {
+            .Some(Instant { ns: value.ns + add })
+        }
+    } else {
+        let sub = duration_magnitude(d)
+        if value.ns < sub {
+            .None
+        } else {
+            .Some(Instant { ns: value.ns - sub })
+        }
+    }
+}
+
+/// `value - d`, if representable.
+pub fn Instant.checked_sub(
+    value: Instant, d: std.time.Duration,
+) -> Option<Instant> {
+    if d.ns >= 0i64 {
+        let sub = d.ns.to_u64()
+        if value.ns < sub {
+            .None
+        } else {
+            .Some(Instant { ns: value.ns - sub })
+        }
+    } else {
+        let add = duration_magnitude(d)
+        if value.ns > std.u64.MAX - add {
+            .None
+        } else {
+            .Some(Instant { ns: value.ns + add })
+        }
+    }
+}
+
+/// `value + d`; traps on overflow, as Rust's `Add<Duration>` does.
+pub fn Instant.add(value: Instant, d: std.time.Duration) -> Instant {
+    assert(d.ns >= 0i64)
+    Instant { ns: value.ns + d.ns.to_u64() }
+}
+
+/// `value - d`, saturating at the origin of the clock, as the WebAssembly
+/// `Instant` in Rust does.
+pub fn Instant.sub(value: Instant, d: std.time.Duration) -> Instant {
+    assert(d.ns >= 0i64)
+    let amount = d.ns.to_u64()
+    if value.ns <= amount {
+        Instant { ns: 0u64 }
+    } else {
+        Instant { ns: value.ns - amount }
+    }
+}
+
+priv fn duration_magnitude(d: std.time.Duration) -> u64 {
+    if d.ns == std.i64.MIN {
+        9_223_372_036_854_775_808u64
+    } else {
+        (-d.ns).to_u64()
+    }
+}
+
+/// One queued alarm: when it is due and the token to hand back.
+@derive(Copy, Eq)
+priv struct Alarm {
+    when: Instant
+    token: u64
+}
+
+/// The time an engine runs on: the system's, or a manual clock that moves
+/// only when told, shared by the threads that drive the engine (a test's).
+/// Blood values move between threads as `Clock` handles; `std.sys.Clock`
+/// lives in the system clock variant.
+pub struct Clock {
+    priv manual: bool
+    priv elapsed_ns: u64
+    priv unix_origin_ms: f64
+    priv alarms: Vec<Alarm>
+    priv frames: bool
+}
+
+impl std.Default for Clock {
+    fn default() -> Self {
+        Clock.system()
+    }
+}
+
+/// The system's clock.
+pub fn Clock.system() -> Clock {
+    Clock {
+        manual: false,
+        elapsed_ns: 0u64,
+        unix_origin_ms: 0.0,
+        alarms: [],
+        frames: false,
+    }
+}
+
+/// A manual clock standing at the wall time `start`, which moves only
+/// when told. Its monotonic instants count from zero; only differences
+/// between them matter.
+pub fn Clock.manual(start: std.time.Timestamp) -> Clock {
+    Clock {
+        manual: true,
+        elapsed_ns: 0u64,
+        unix_origin_ms: epoch_ms(start.ns),
+        alarms: [],
+        frames: false,
+    }
+}
+
+/// A manual clock that also moves by a frame's time
+/// ([`FRAME`]) with each frame the display shows its engine, before
+/// the frame runs: a test's app on a real platform, whose time passes
+/// while it animates and stands still while it is idle, as a headless
+/// run's does. Nothing for the system's clock.
+pub fn Clock.with_frames(move value: Clock) -> Clock {
+    let out = move value
+    if out.manual {
+        out.frames = true
+    }
+    out
+}
+
+/// Whether it is a manual clock that moves with the display's frames
+/// ([`Clock.with_frames`]).
+pub fn Clock.moves_with_frames(value: Clock) -> bool {
+    value.manual && value.frames
+}
+
+/// Stops a clock's moving with the display's frames, or starts it
+/// again ([`Clock.with_frames`]): the engine does it as a test holds
+/// the app's clock (`nsh test`'s `clock.pause()`), which stops it, and
+/// lets it move on `clock.resume()`. Nothing on the system's clock.
+/// Not for apps: a test's hold of the clock is the engine's to take.
+pub fn Clock.move_with_frames(mut value: Clock, frames: bool) {
+    if value.manual {
+        value.frames = frames
+    }
+}
+
+/// Whether it is manual.
+pub fn Clock.is_manual(value: Clock) -> bool {
+    value.manual
+}
+
+/// Now.
+pub fn Clock.now(value: Clock) -> Instant needs { std.sys.Clock } {
+    if value.manual {
+        Instant { ns: value.elapsed_ns }
+    } else {
+        Instant { ns: std.sys.Clock.now() }
+    }
+}
+
+/// Milliseconds since the Unix epoch.
+pub fn Clock.unix_ms(value: Clock) -> f64 needs { std.sys.Clock } {
+    if value.manual {
+        value.unix_origin_ms + value.elapsed_ns.to_f64() / 1_000_000.0
+    } else {
+        whole_unix_ms(std.sys.Clock.wall().ns)
+    }
+}
+
+/// Sets a manual clock's wall time to `at`, without moving its instants:
+/// no timer comes due. Nothing on the system's.
+pub fn Clock.set_system_time(mut value: Clock, at: std.time.Timestamp) {
+    if value.manual {
+        value.unix_origin_ms = epoch_ms(at.ns) - value.elapsed_ns.to_f64() / 1_000_000.0
+    }
+}
+
+/// Moves a manual clock forward to `at` (never back), and returns the
+/// tokens of the alarms due by then, in order. Nothing on the system's.
+pub fn Clock.advance_to(mut value: Clock, at: Instant) -> Vec<u64> {
+    if !value.manual {
+        return []
+    }
+    if at.ns > value.elapsed_ns {
+        value.elapsed_ns = at.ns
+    }
+    let now_ns = value.elapsed_ns
+    let alarms = std.mem.take(mut value.alarms)
+    let due: Vec<u64> = []
+    let rest: Vec<Alarm> = []
+    let taking = true
+    for alarm in alarms {
+        if taking && alarm.when.ns <= now_ns {
+            due.push(alarm.token)
+        } else {
+            taking = false
+            rest.push(alarm)
+        }
+    }
+    value.alarms = move rest
+    due
+}
+
+/// [`Clock.advance_to`] with a callback run for each due alarm token in order.
+pub fn Clock.advance_to_run(
+    mut value: Clock, at: Instant, run: (u64) -> (),
+) {
+    let due = value.advance_to(at)
+    for token in due {
+        run(token)
+    }
+}
+
+/// Queues alarm `token` at `at` on a manual clock; returns whether it was
+/// queued. Nothing on the system's clock: its alarms belong to the host's
+/// timer service.
+pub fn Clock.at(mut value: Clock, at: Instant, token: u64) -> bool {
+    if !value.manual {
+        return false
+    }
+    let at_index = alarm_insert_index(value, at)
+    value.alarms.push(Alarm { when: at, token: token })
+    let incoming = value.alarms[value.alarms.len() - 1u64]
+    let index = value.alarms.len() - 1u64
+    while index > at_index {
+        let previous = value.alarms[index - 1u64]
+        value.alarms[index] = previous
+        index -= 1u64
+    }
+    value.alarms[at_index] = incoming
+    true
+}
+
+priv fn alarm_insert_index(value: Clock, at: Instant) -> u64 {
+    let index = 0u64
+    while index < value.alarms.len() && value.alarms[index].when.ns <= at.ns {
+        index += 1u64
+    }
+    index
+}
+
+/// When a manual clock's next alarm is due.
+pub fn Clock.next_alarm(value: Clock) -> Option<Instant> {
+    if !value.manual || value.alarms.len() == 0u64 {
+        .None
+    } else {
+        .Some(value.alarms[0u64].when)
+    }
+}
+
+/// How many alarms are still pending.
+pub fn Clock.alarms_pending(value: Clock) -> u64 {
+    if value.manual {
+        value.alarms.len()
+    } else {
+        0u64
+    }
+}
+
+/// The explicit ambient clock standing in for Rust's thread-local
+/// `CURRENT`: enter a [`Clock`] before engine work and leave it after.
+pub struct ClockContext {
+    priv current: Option<Clock>
+}
+
+/// The previous ambient clock, restored by [`ClockContext.leave`].
+pub struct ClockGuard {
+    priv previous: Option<Clock>
+}
+
+/// A context with no engine clock: reads use the system's.
+pub fn ClockContext.new() -> ClockContext {
+    ClockContext { current: .None }
+}
+
+/// Makes `clock` the context's clock until [`ClockContext.leave`].
+pub fn ClockContext.enter(mut ctx: ClockContext, move clock: Clock) -> ClockGuard {
+    let previous = std.mem.take(mut ctx.current)
+    ctx.current = .Some(move clock)
+    ClockGuard { previous: previous }
+}
+
+/// Restores the clock the matching enter replaced.
+pub fn ClockContext.leave(mut ctx: ClockContext, move guard: ClockGuard) {
+    let ClockGuard { previous } = move guard
+    ctx.current = previous
+}
+
+/// The context's clock, or the system's when none was entered.
+pub fn current(ctx: ClockContext) -> Clock {
+    match ctx.current {
+        .Some(clock) => clock.clone(),
+        .None => Clock.system(),
+    }
+}
+
+/// Whether the context's clock is manual.
+pub fn manual(ctx: ClockContext) -> bool {
+    match ctx.current {
+        .Some(clock) => clock.is_manual(),
+        .None => false,
+    }
+}
+
+/// Now on the context's clock, else the system's.
+pub fn now(ctx: ClockContext) -> Instant needs { std.sys.Clock } {
+    match ctx.current {
+        .Some(clock) => clock.now(),
+        .None => Instant.now(),
+    }
+}
+
+/// Milliseconds since the Unix epoch on the context's clock, else the
+/// system's.
+pub fn unix_ms(ctx: ClockContext) -> f64 needs { std.sys.Clock } {
+    match ctx.current {
+        .Some(clock) => clock.unix_ms(),
+        .None => whole_unix_ms(std.sys.Clock.wall().ns),
+    }
+}
+
+/// Advances the context's manual clock through [`Clock.advance_to`].
+pub fn ClockContext.advance_to(
+    mut ctx: ClockContext, at: Instant,
+) -> Vec<u64> {
+    let maybe = std.mem.take(mut ctx.current)
+    match move maybe {
+        .Some(clock) => {
+            let moving = move clock
+            let due = moving.advance_to(at)
+            ctx.current = .Some(move moving)
+            due
+        },
+        .None => [],
+    }
+}
+
+/// Sets the context's manual clock wall time through
+/// [`Clock.set_system_time`].
+pub fn ClockContext.set_system_time(
+    mut ctx: ClockContext, at: std.time.Timestamp,
+) {
+    let maybe = std.mem.take(mut ctx.current)
+    match move maybe {
+        .Some(clock) => {
+            let updating = move clock
+            updating.set_system_time(at)
+            ctx.current = .Some(move updating)
+        },
+        .None => {}
+    }
+}
+
+/// `at` (a timestamp in nanoseconds since the Unix epoch) in milliseconds,
+/// keeping fractional milliseconds (negative before it).
+pub fn epoch_ms(ns: i64) -> f64 {
+    ns.to_f64() / 1_000_000.0
+}
+
+/// `ns` in whole milliseconds since the Unix epoch, rounded down: negative
+/// before it, as `Date.now()` has it, not the epoch's 0.
+priv fn whole_unix_ms(ns: i64) -> f64 {
+    if ns >= 0i64 {
+        (ns / 1_000_000i64).to_f64()
+    } else {
+        let whole = ns / 1_000_000i64
+        let rem = ns % 1_000_000i64
+        if rem != 0i64 {
+            (whole - 1i64).to_f64()
+        } else {
+            whole.to_f64()
+        }
+    }
+}

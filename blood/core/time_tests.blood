@@ -1,0 +1,166 @@
+/// Behavior tests translated from `crates/nsh-core/src/time.rs`.
+namespace bsh.time
+
+test "a manual clock moves only when told and runs its alarms in order" {
+    provide { std.sys.Clock.Test } {
+        let clock = Clock.manual(std.time.Timestamp { ns: 1_000_000_000i64 })
+        let start = clock.now()
+        // The system clock moves; the manual one does not.
+        std.sys.Clock.Test.advance(std.time.millis(5i64))
+        assert clock.now() == start
+
+        // Tokens: 0 = "a" (10 ms), 1 = "b" (30 ms), 2 = "c" (50 ms).
+        assert clock.at(start.add(std.time.millis(30i64)), 1u64)
+        assert clock.at(start.add(std.time.millis(10i64)), 0u64)
+        assert clock.at(start.add(std.time.millis(50i64)), 2u64)
+        assert clock.next_alarm() == .Some(start.add(std.time.millis(10i64)))
+        assert clock.alarms_pending() == 3u64
+
+        let rang = clock.advance_to(start.add(std.time.millis(30i64)))
+        assert rang.len() == 2u64
+        assert rang[0u64] == 0u64
+        assert rang[1u64] == 1u64
+        assert clock.unix_ms() == 1030.0
+
+        // Never back.
+        let back = clock.advance_to(start)
+        assert back.len() == 0u64
+        assert clock.now() == start.add(std.time.millis(30i64))
+
+        clock.set_system_time(std.time.Timestamp { ns: 5_000_000_000i64 })
+        assert clock.unix_ms() == 5000.0
+        assert clock.now() == start.add(std.time.millis(30i64))
+
+        assert clock.next_alarm() == .Some(start.add(std.time.millis(50i64)))
+        assert clock.alarms_pending() == 1u64
+        let last = clock.advance_to(start.add(std.time.millis(50i64)))
+        assert last.len() == 1u64 && last[0u64] == 2u64
+        assert clock.next_alarm() == .None
+        assert clock.alarms_pending() == 0u64
+    }
+}
+
+test "a clock that moves with frames stops and starts again as told" {
+    provide { std.sys.Clock.Fixed } {
+        let base = Clock.manual(std.time.Timestamp { ns: 0i64 })
+        let clock = base.with_frames()
+        let start = clock.now()
+        assert clock.moves_with_frames()
+        assert clock.is_manual()
+        clock.move_with_frames(false)
+        assert !clock.moves_with_frames()
+        assert clock.now() == start
+        clock.move_with_frames(true)
+        assert clock.moves_with_frames()
+        assert clock.now() == start
+
+        // The system's clock is not one to hold.
+        let system = Clock.system()
+        system.move_with_frames(false)
+        assert !system.moves_with_frames()
+        assert !system.is_manual()
+        assert system.next_alarm() == .None
+        assert system.at(Instant.from_ns(1u64), 7u64) == false
+        assert system.advance_to(Instant.from_ns(1u64)).len() == 0u64
+        assert system.alarms_pending() == 0u64
+    }
+}
+
+test "the system's wall time before 1970 is negative not the epoch" {
+    let epoch: i64 = 0i64
+    assert whole_unix_ms(epoch + 1_999_900_000i64) == 1999.0
+    assert whole_unix_ms(epoch) == 0.0
+    assert whole_unix_ms(epoch - 1_500_000_000i64) == -1500.0
+    // Rounded down, as `Date.now()` is.
+    assert whole_unix_ms(epoch - 1_400_000i64) == -2.0
+    assert whole_unix_ms(epoch - 1_000_000i64) == -1.0
+    assert whole_unix_ms(epoch - 1i64) == -1.0
+}
+
+test "a context reads its engine's clock while it is entered" {
+    provide { std.sys.Clock.Fixed } {
+        let ctx = ClockContext.new()
+        assert !manual(ctx)
+        let clock = Clock.manual(std.time.Timestamp { ns: 42_000_000i64 })
+        let expected_now = clock.now()
+        let guard = ctx.enter(clock.clone())
+        assert manual(ctx)
+        assert now(ctx) == expected_now
+        assert unix_ms(ctx) == 42.0
+        assert current(ctx).is_manual()
+        let next = now(ctx).add(std.time.millis(10i64))
+        let due = ctx.advance_to(next)
+        assert due.len() == 0u64
+        assert now(ctx) == next
+        assert unix_ms(ctx) == 52.0
+        ctx.set_system_time(std.time.Timestamp { ns: 7_000_000_000i64 })
+        assert unix_ms(ctx) == 7000.0
+        assert now(ctx) == next
+        ctx.leave(move guard)
+        assert !manual(ctx)
+        assert unix_ms(ctx) == 0.0
+    }
+}
+
+test "an empty context reads the live system clock" {
+    provide { std.sys.Clock.Live } {
+        let ctx = ClockContext.new()
+        assert !manual(ctx)
+        assert unix_ms(ctx) > 1.0e12
+        assert now(ctx).as_ns() > 0u64
+    }
+}
+
+test "instant boundaries and equal-time alarms" {
+    let base = Instant.from_ns(100u64)
+    assert base.as_ns() == 100u64
+    assert base.checked_add(std.time.nanos(0u64)) == .Some(base)
+    assert base.checked_add(std.time.nanos(50u64)) == .Some(Instant.from_ns(150u64))
+    assert Instant.from_ns(std.u64.MAX).checked_add(std.time.nanos(1u64)) == .None
+    assert Instant.from_ns(0u64).checked_sub(std.time.nanos(1u64)) == .None
+    assert Instant.from_ns(5u64).checked_sub(std.time.nanos(5u64)) == .Some(Instant.from_ns(0u64))
+    assert base.checked_sub(std.time.nanos(101u64)) == .None
+    assert base.duration_since(Instant.from_ns(60u64)) == std.time.nanos(40u64)
+    assert base.duration_since(Instant.from_ns(200u64)) == std.time.nanos(0u64)
+    assert base.saturating_duration_since(Instant.from_ns(200u64)) == std.time.nanos(0u64)
+    assert base.sub(std.time.nanos(200u64)) == Instant.from_ns(0u64)
+    assert base.add(std.time.nanos(5u64)) == Instant.from_ns(105u64)
+    assert FRAME == std.time.nanos(16_666_667u64)
+
+    provide { std.sys.Clock.Fixed } {
+        let clock = Clock.manual(std.time.Timestamp { ns: 0i64 })
+        let same = Instant.from_ns(5_000_000u64)
+        assert clock.at(same, 1u64)
+        assert clock.at(same, 2u64)
+        assert clock.at(Instant.from_ns(1_000_000u64), 0u64)
+        let rang = clock.advance_to(Instant.from_ns(10_000_000u64))
+        assert rang.len() == 3u64
+        assert rang[0u64] == 0u64
+        assert rang[1u64] == 1u64
+        assert rang[2u64] == 2u64
+        // Stable insertion order at the same timestamp.
+        assert clock.at(same, 3u64)
+        assert clock.at(same, 4u64)
+        let later = clock.advance_to(Instant.from_ns(20_000_000u64))
+        assert later.len() == 2u64 && later[0u64] == 3u64 && later[1u64] == 4u64
+    }
+}
+
+test "alarms run through the callback and wall time works before the epoch" {
+    provide { std.sys.Clock.Fixed } {
+        let clock = Clock.manual(std.time.Timestamp { ns: -1_500_000_000i64 })
+        assert clock.unix_ms() == -1500.0
+        let start = clock.now()
+        assert clock.at(start.add(std.time.millis(10i64)), 7u64)
+        assert clock.at(start.add(std.time.millis(20i64)), 8u64)
+        let seen: Vec<u64> = []
+        clock.advance_to_run(start.add(std.time.millis(20i64))) { token =>
+            seen.push(token)
+        }
+        assert seen.len() == 2u64
+        assert seen[0u64] == 7u64 && seen[1u64] == 8u64
+        assert clock.unix_ms() == -1480.0
+        assert clock.alarms_pending() == 0u64
+        assert clock.next_alarm() == .None
+    }
+}
