@@ -1,0 +1,77 @@
+namespace bsh.counter
+
+/// Messages understood by [[Counter]].
+@derive(Copy, Eq)
+pub enum Msg { Decrease, Increase }
+
+/// Shared counter model, drawn by the platform hosts through [[ui.App]].
+@derive(Copy, Eq)
+pub struct Counter {
+    pub count: i64 = 0
+}
+
+impl ui.App<Msg> for Counter {
+    fn draw(s: Counter, mut v: ui.View<Msg>) {
+        let ink = ui.Color.from_rgb(0x111827u32, 1.0)
+        let paper = ui.Color.from_rgb(0xf3f4f6u32, 1.0)
+        let white = ui.Color.from_rgb(0xffffffu32, 1.0)
+        let decrease = ui.Color.from_rgb(0xb91c1cu32, 1.0)
+        let decrease_hover = ui.Color.from_rgb(0x991b1bu32, 1.0)
+        let decrease_pressed = ui.Color.from_rgb(0x7f1d1du32, 1.0)
+        let increase = ui.Color.from_rgb(0x166534u32, 1.0)
+        let increase_hover = ui.Color.from_rgb(0x14532du32, 1.0)
+        let increase_pressed = ui.Color.from_rgb(0x052e16u32, 1.0)
+        let button_font = ui.Font.sized(22.0, ui.FACE_BOLD)
+        let button_pad = ui.Insets.xy(14.0, 12.0)
+        let root_style = v.style(ui.Style {
+            bg: .Some(paper)
+            color: .Some(ink)
+            pad: ui.Insets.all(20.0)
+        })
+        let count_style = v.style(ui.Style {
+            color: .Some(ink)
+            font: ui.Font { tabular_digits: true, ..ui.Font.sized(48.0, ui.FACE_BOLD) }
+        })
+        let minus_style = v.style(ui.Style {
+            bg: .Some(decrease)
+            hover_bg: .Some(decrease_hover)
+            pressed_bg: .Some(decrease_pressed)
+            color: .Some(white)
+            hover_color: .Some(white)
+            pressed_color: .Some(white)
+            radius: 14.0
+            font: button_font
+            pad: button_pad
+        })
+        let plus_style = v.style(ui.Style {
+            bg: .Some(increase)
+            hover_bg: .Some(increase_hover)
+            pressed_bg: .Some(increase_pressed)
+            color: .Some(white)
+            hover_color: .Some(white)
+            pressed_color: .Some(white)
+            radius: 14.0
+            font: button_font
+            pad: button_pad
+        })
+        v.col("root", ui.Box {
+            w: .Fill
+            h: .Fill
+            gap: 12.0
+            align: .Center
+            justify: .Center
+            style: root_style
+        }) { mut v =>
+            v.text("count", "${s.count}", count_style)
+            v.button_box("minus", "−1", .Fixed(144.0), .Fixed(56.0), minus_style, .Decrease)
+            v.button_box("plus", "+1", .Fixed(144.0), .Fixed(56.0), plus_style, .Increase)
+        }
+    }
+
+    fn on(mut s: Counter, msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+        match msg {
+            .Decrease => s.count -= 1
+            .Increase => s.count += 1
+        }
+    }
+}

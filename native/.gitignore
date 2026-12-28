@@ -1,0 +1,11 @@
+.blood/
+*.o
+*.obj
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.a
+*.so
+*.wasm

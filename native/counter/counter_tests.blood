@@ -1,0 +1,148 @@
+namespace bsh.counter.tests
+
+priv fn count_id() -> ui.Id { ui.key("root").child("count") }
+priv fn minus_id() -> ui.Id { ui.key("root").child("minus") }
+priv fn plus_id() -> ui.Id { ui.key("root").child("plus") }
+
+priv fn opened(mut w: ui.Scene<bsh.counter.Msg>, app: bsh.counter.Counter, mut sh: ui.FakeShell) {
+    w.prefer(.Instant)
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+}
+
+priv fn press(mut w: ui.Scene<bsh.counter.Msg>, mut app: bsh.counter.Counter, mut sh: ui.FakeShell, id: ui.Id) {
+    let .Some(r) = w.rect_of(id) else { assert false; return }
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    w.input(mut app, ui.Input.Down { x, y })
+    w.input(mut app, ui.Input.Up { x, y })
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+}
+
+priv fn assert_inside(r: ui.Rect, x: f32, y: f32, w: f32, h: f32) {
+    assert r.x >= x && r.y >= y && r.x + r.w <= x + w && r.y + r.h <= y + h
+}
+
+test "typed App dispatch updates 0 -> 1 -> 2 -> 1 -> 0 and diffs only count" {
+    let app = bsh.counter.Counter {}
+    let w = ui.Scene.open<bsh.counter.Msg>(64, 320.0, 480.0)
+    let sh = ui.FakeShell {}
+    opened(mut w, app, mut sh)
+
+    assert app.count == 0
+    assert w.a11y.speak(count_id()) == "0, text"
+    // Access.speak renders each non-ASCII UTF-8 byte as '?', so U+2212 is three bytes.
+    assert w.a11y.speak(minus_id()) == "???1, button"
+    assert w.a11y.speak(plus_id()) == "+1, button"
+    assert w.rect_of(minus_id()) is .Some(_)
+    assert w.rect_of(plus_id()) is .Some(_)
+
+    let messages: [bsh.counter.Msg; 4] = [.Increase, .Increase, .Decrease, .Decrease]
+    let expected: [i64; 4] = [1, 2, 1, 0]
+    for i in 0..4u64 {
+        let nodes_before = sh.a11y_nodes
+        let removed_before = sh.a11y_removed
+        ui.dispatch(mut w, mut app, messages[i])
+        let _ = w.step(app, mut sh, ui.OutlineText {})
+        assert app.count == expected[i]
+        assert w.a11y.speak(count_id()) == "${expected[i]}, text"
+        assert w.a11y.speak(minus_id()) == "???1, button"
+        assert w.a11y.speak(plus_id()) == "+1, button"
+        assert w.a11y.update.size() == 1u64
+        assert sh.a11y_nodes - nodes_before == 1u64
+        assert sh.a11y_removed == removed_before
+    }
+}
+
+test "pointer presses on the stable keys drive the same message cycle" {
+    let app = bsh.counter.Counter {}
+    let w = ui.Scene.open<bsh.counter.Msg>(64, 320.0, 480.0)
+    let sh = ui.FakeShell {}
+    opened(mut w, app, mut sh)
+
+    press(mut w, mut app, mut sh, plus_id())
+    assert app.count == 1 && w.a11y.speak(count_id()) == "1, text"
+    press(mut w, mut app, mut sh, plus_id())
+    assert app.count == 2 && w.a11y.speak(count_id()) == "2, text"
+    press(mut w, mut app, mut sh, minus_id())
+    assert app.count == 1 && w.a11y.speak(count_id()) == "1, text"
+    press(mut w, mut app, mut sh, minus_id())
+    assert app.count == 0 && w.a11y.speak(count_id()) == "0, text"
+}
+
+test "two independent surfaces keep separate models and matching stable ids" {
+    let left = bsh.counter.Counter {}
+    let right = bsh.counter.Counter {}
+    let wl = ui.Scene.open_in<bsh.counter.Msg>(1u64, 64, 320.0, 480.0)
+    let wr = ui.Scene.open_in<bsh.counter.Msg>(2u64, 64, 320.0, 480.0)
+    let shl = ui.FakeShell {}
+    let shr = ui.FakeShell {}
+    opened(mut wl, left, mut shl)
+    opened(mut wr, right, mut shr)
+
+    assert wl.rect_of(plus_id()) is .Some(_)
+    assert wr.rect_of(plus_id()) is .Some(_)
+    press(mut wl, mut left, mut shl, plus_id())
+    press(mut wl, mut left, mut shl, plus_id())
+    assert left.count == 2 && right.count == 0
+    assert wl.a11y.speak(count_id()) == "2, text"
+    assert wr.a11y.speak(count_id()) == "0, text"
+
+    press(mut wr, mut right, mut shr, minus_id())
+    assert left.count == 2 && right.count == -1
+    assert wl.a11y.speak(count_id()) == "2, text"
+    assert wr.a11y.speak(count_id()) == "-1, text"
+}
+
+test "button and count ids stay stable across a resize and remain touch targets" {
+    let app = bsh.counter.Counter {}
+    let w = ui.Scene.open<bsh.counter.Msg>(64, 320.0, 480.0)
+    let sh = ui.FakeShell {}
+    opened(mut w, app, mut sh)
+    let root = ui.key("root")
+    assert w.rect_of(root) is .Some(_)
+    assert w.rect_of(plus_id()) is .Some(_)
+    assert w.rect_of(minus_id()) is .Some(_)
+
+    w.input(mut app, ui.Input.Resize { width: 480.0, height: 640.0 })
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+    let .Some(r) = w.rect_of(root) else { assert false; return }
+    assert r.w == 480.0 && r.h == 640.0
+    let .Some(minus) = w.rect_of(minus_id()) else { assert false; return }
+    let .Some(plus) = w.rect_of(plus_id()) else { assert false; return }
+    assert minus.w >= 48.0 && minus.h >= 48.0
+    assert plus.w >= 48.0 && plus.h >= 48.0
+    assert minus.w == 144.0 && minus.h == 56.0
+    assert plus.w == 144.0 && plus.h == 56.0
+    press(mut w, mut app, mut sh, plus_id())
+    assert app.count == 1 && w.a11y.speak(count_id()) == "1, text"
+}
+
+test "touch targets and content stay unclipped at a narrow phone size" {
+    let app = bsh.counter.Counter { count: -123 }
+    let vw: f32 = 240.0
+    let vh: f32 = 320.0
+    let w = ui.Scene.open<bsh.counter.Msg>(64, vw, vh)
+    let sh = ui.FakeShell {}
+    opened(mut w, app, mut sh)
+
+    assert w.a11y.speak(count_id()) == "-123, text"
+    let .Some(root) = w.rect_of(ui.key("root")) else { assert false; return }
+    let .Some(count) = w.rect_of(count_id()) else { assert false; return }
+    let .Some(minus) = w.rect_of(minus_id()) else { assert false; return }
+    let .Some(plus) = w.rect_of(plus_id()) else { assert false; return }
+    assert_inside(root, 0.0, 0.0, vw, vh)
+    assert_inside(count, 20.0, 20.0, vw - 40.0, vh - 40.0)
+    assert_inside(minus, 20.0, 20.0, vw - 40.0, vh - 40.0)
+    assert_inside(plus, 20.0, 20.0, vw - 40.0, vh - 40.0)
+    assert count.h >= 48.0
+    assert minus.w >= 48.0 && minus.h >= 48.0
+    assert plus.w >= 48.0 && plus.h >= 48.0
+    assert minus.w == 144.0 && minus.h == 56.0
+    assert plus.w == 144.0 && plus.h == 56.0
+    assert minus.x == plus.x
+    assert minus.y >= count.y + count.h + 11.5
+    assert plus.y >= minus.y + minus.h + 11.5
+
+    press(mut w, mut app, mut sh, plus_id())
+    assert app.count == -122 && w.a11y.speak(count_id()) == "-122, text"
+}
