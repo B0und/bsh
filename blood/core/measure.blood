@@ -1,0 +1,1266 @@
+/// Reusable headless text measurement matching NSH's `ApproxTextEngine`.
+///
+/// Every non-attachment character is `0.55 * font_size` wide in the largest
+/// span's clamped font size. Lines are as tall as the tallest span's
+/// `line_height` (or `1.2 * font_size`), text wraps greedily at the maximum
+/// width, and explicit `\n` starts a new paragraph. Prepared measurements
+/// can be laid out into the engine's deterministic single reported line with
+/// attachment, hit-test, caret and range geometry.
+///
+/// Offsets are UTF-16 units, as in Native Shell. The original engine measures
+/// in points, which are bare `f32` values here.
+namespace bsh.measure
+
+/// Default font size of an empty, unstyled text.
+pub const DEFAULT_FONT_SIZE: f32 = 14.0
+
+/// The natural line height above a font size.
+pub const LINE_HEIGHT_FACTOR: f32 = 1.2
+
+/// The share of the font size every non-attachment character advances.
+pub const CHARACTER_ADVANCE_FACTOR: f32 = 0.55
+
+/// U+2060 WORD JOINER: zero advance, the glue around padded spans.
+pub const PADDING_GLUE: u32 = 0x2060
+
+/// U+FFFC OBJECT REPLACEMENT CHARACTER: an attachment's placeholder.
+pub const ATTACHMENT_CHAR: u32 = 0xfffc
+
+/// A character style's metrics for the headless engine.
+@derive(Copy, Eq, Show)
+pub struct TextStyle {
+    /// Font size, clamped to at least 1 point when measured.
+    pub font_size: f32 = 14.0
+    /// Explicit line height; zero or less means the natural height.
+    pub line_height: f32 = 0.0
+    /// Unitless line-height multiple of the font size; used when
+    /// `line_height` is not positive.
+    pub line_height_multiple: f32 = 0.0
+}
+
+/// A style with an explicit font size and line height (`0` means default).
+pub fn TextStyle.new(font_size: f32, line_height: f32) -> TextStyle {
+    TextStyle {
+        font_size: font_size,
+        line_height: line_height,
+        line_height_multiple: 0.0,
+    }
+}
+
+/// A style whose line height is a multiple of its font size.
+pub fn TextStyle.multiple(font_size: f32, multiple: f32) -> TextStyle {
+    TextStyle {
+        font_size: font_size,
+        line_height: 0.0,
+        line_height_multiple: multiple,
+    }
+}
+
+/// A copy of `value` with another unitless line-height multiple.
+pub fn TextStyle.with_multiple(value: TextStyle, multiple: f32) -> TextStyle {
+    let out = value
+    out.line_height_multiple = multiple
+    out
+}
+
+/// The line height this style resolves to: its explicit `line_height`, then
+/// `line_height_multiple * font_size`, then `1.2 * font_size`.
+pub fn TextStyle.approx_line_height(value: TextStyle) -> f32 {
+    let font = std.f32.max(value.font_size, 1.0)
+    if value.line_height > 0.0 {
+        value.line_height
+    } else if value.line_height_multiple > 0.0 {
+        font * value.line_height_multiple
+    } else {
+        font * LINE_HEIGHT_FACTOR
+    }
+}
+
+/// One styled run of source text.
+pub struct TextRun {
+    /// The run's characters.
+    pub text: str
+    /// The run's style.
+    pub style: TextStyle
+}
+
+/// A run with a style from a font size and line height (`0` means default).
+pub fn TextRun.new(value: str, font_size: f32, line_height: f32) -> TextRun {
+    TextRun {
+        text: value.clone(),
+        style: TextStyle.new(font_size, line_height),
+    }
+}
+
+/// A run with an explicit style.
+pub fn TextRun.with_style(value: str, style: TextStyle) -> TextRun {
+    TextRun {
+        text: value.clone(),
+        style: style,
+    }
+}
+
+/// A run with a font size and line height.
+pub fn run(value: str, font_size: f32, line_height: f32) -> TextRun {
+    TextRun.new(value, font_size, line_height)
+}
+
+/// A run with an explicit style.
+pub fn styled_run(value: str, style: TextStyle) -> TextRun {
+    TextRun.with_style(value, style)
+}
+
+/// Layout options beyond the text and its runs.
+@derive(Copy, Eq)
+pub struct TextOptions {
+    /// Maximum lines; `0` is unlimited.
+    pub max_lines: u32 = 0
+    /// Positive first-line indent of every paragraph; otherwise zero.
+    pub indent: f32 = 0.0
+    /// Optional root paragraph strut style.
+    pub strut: Option<TextStyle> = .None
+}
+
+/// Default options: unlimited lines, no indent and no explicit strut.
+pub fn TextOptions.new() -> TextOptions {
+    TextOptions {
+        max_lines: 0,
+        indent: 0.0,
+        strut: .None,
+    }
+}
+
+/// A copy of `value` limited to `max_lines` lines (`0` unlimited).
+pub fn TextOptions.with_max_lines(value: TextOptions, max_lines: u32) -> TextOptions {
+    let out = value
+    out.max_lines = max_lines
+    out
+}
+
+/// A copy of `value` with a positive first-line indent; other values clear it.
+pub fn TextOptions.with_indent(value: TextOptions, indent: f32) -> TextOptions {
+    let out = value
+    out.indent = if indent > 0.0 && std.f32.is_finite(indent) { indent } else { 0.0 }
+    out
+}
+
+/// A copy of `value` with a paragraph strut.
+pub fn TextOptions.with_strut(value: TextOptions, strut: TextStyle) -> TextOptions {
+    let out = value
+    out.strut = .Some(strut)
+    out
+}
+
+/// How an inline attachment stands relative to the baseline.
+@derive(Copy, Eq, Show, std.Default)
+pub enum VerticalAlign {
+    /// Its bottom sits on the baseline.
+    @std.Default(default) Baseline
+    /// Its top sits at the font's ascent.
+    TextTop
+    /// Its bottom sits at the font's descent.
+    TextBottom
+    /// Its middle sits at half the x height above the baseline.
+    Middle
+    /// Resolved to a baseline shift by the core; stands on the baseline here.
+    Sub
+    /// Resolved to a baseline shift by the core; stands on the baseline here.
+    Super
+    /// Resolved to a baseline shift by the core; stands on the baseline here.
+    Length
+    /// Resolved to a baseline shift by the core; stands on the baseline here.
+    Percent
+}
+
+/// A view or image occupying one placeholder character (`U+FFFC`).
+@derive(Copy, Eq)
+pub struct TextAttachment {
+    /// UTF-16 offset of its placeholder character in the text.
+    pub index: u32 = 0
+    /// Width reserved in the line.
+    pub width: f32 = 0.0
+    /// Height of the attachment.
+    pub height: f32 = 0.0
+    /// How it stands relative to the baseline.
+    pub align: VerticalAlign = VerticalAlign.Baseline
+    /// Its own baseline below its top for baseline alignment.
+    pub baseline: Option<f32> = .None
+    /// Extra upward baseline shift in points.
+    pub shift: f32 = 0.0
+}
+
+/// An attachment on the baseline.
+pub fn TextAttachment.new(index: u32, width: f32, height: f32) -> TextAttachment {
+    TextAttachment {
+        index: index,
+        width: width,
+        height: height,
+        align: VerticalAlign.Baseline,
+        baseline: .None,
+        shift: 0.0,
+    }
+}
+
+/// A copy of `value` with another vertical alignment.
+pub fn TextAttachment.with_align(value: TextAttachment, align: VerticalAlign) -> TextAttachment {
+    let out = value
+    out.align = align
+    out
+}
+
+/// A copy of `value` with its own baseline below its top.
+pub fn TextAttachment.with_baseline(value: TextAttachment, baseline: f32) -> TextAttachment {
+    let out = value
+    out.baseline = .Some(baseline)
+    out
+}
+
+/// A copy of `value` with an upward baseline shift.
+pub fn TextAttachment.with_shift(value: TextAttachment, shift: f32) -> TextAttachment {
+    let out = value
+    out.shift = shift
+    out
+}
+
+@derive(Copy, Eq)
+priv struct PreparedAttachment {
+    /// Character index in the text (including joiners).
+    key: u32
+    /// Character index with joiners removed, as width flow counts it.
+    flow_key: u32
+    /// Width reserved in the line.
+    width: f32
+    /// Distance of its top above the baseline, after alignment.
+    ascent: f32
+}
+
+@derive(Copy, Eq)
+priv struct WidthEntry {
+    key: u32
+    width: f32
+}
+
+/// Prepared measurement state for one text, reusable at any width.
+pub struct Prepared {
+    priv chars: u32
+    priv font: f32
+    priv strut_font: f32
+    priv line: f32
+    priv max_lines: u32
+    priv indent: f32
+    priv attachments: Vec<PreparedAttachment>
+    priv astral: Vec<u32>
+    priv breaks: Vec<u32>
+    priv joiners: Vec<u32>
+}
+
+priv fn joiners_before(joiners: Vec<u32>, key: u32) -> u32 {
+    let count: u32 = 0
+    for j in joiners {
+        if j < key {
+            count += 1
+        } else {
+            break
+        }
+    }
+    count
+}
+
+/// Prepares one plain text with a font size and line height (`0` default).
+pub fn prepare(
+    value: str,
+    font_size: f32,
+    line_height: f32,
+    options: TextOptions,
+) -> Prepared {
+    let runs: Vec<TextRun> = [TextRun.new(value, font_size, line_height)]
+    let attachments: Vec<TextAttachment> = []
+    prepare_runs(runs, attachments, options)
+}
+
+/// Prepares styled runs without attachments.
+pub fn prepare_styled(runs: Vec<TextRun>, options: TextOptions) -> Prepared {
+    let attachments: Vec<TextAttachment> = []
+    prepare_runs(runs, attachments, options)
+}
+
+/// Prepares styled runs and inline attachments (in text order).
+pub fn prepare_runs(
+    runs: Vec<TextRun>,
+    attachments: Vec<TextAttachment>,
+    options: TextOptions,
+) -> Prepared {
+    let font: f32 = 0.0
+    let line: f32 = 0.0
+    let run_count = runs.len()
+    if run_count == 0 {
+        font = DEFAULT_FONT_SIZE
+        line = DEFAULT_FONT_SIZE * LINE_HEIGHT_FACTOR
+    } else {
+        let first = match options.strut {
+            .Some(s) => s,
+            .None => runs[0].style,
+        }
+        // Rust starts from the strut's (or first span's) raw line height.
+        line = first.line_height
+        for r in runs {
+            let style = r.style
+            let size = std.f32.max(style.font_size, 1.0)
+            if size > font { font = size }
+            let height = style.approx_line_height()
+            if height > line { line = height }
+        }
+    }
+
+    let strut_font: f32 = if run_count == 0 {
+        font
+    } else {
+        match options.strut {
+            .Some(s) => if s.line_height > 0.0 { s.font_size } else { font },
+            .None => font,
+        }
+    }
+
+    let indent: f32 =
+        if options.indent > 0.0 && std.f32.is_finite(options.indent) {
+            options.indent
+        } else {
+            0.0
+        }
+
+    let chars: u32 = 0
+    let current: u32 = 0
+    let has_newline = false
+    let breaks: Vec<u32> = []
+    let joiners: Vec<u32> = []
+    let astral: Vec<u32> = []
+    for r in runs {
+        for c in r.text.chars() {
+            if c == '\n' {
+                has_newline = true
+                breaks.push(current)
+                current = 0
+            } else if c == PADDING_GLUE {
+                joiners.push(chars)
+            } else {
+                current += 1
+            }
+            if c > 0xffff {
+                astral.push(chars)
+            }
+            chars += 1
+        }
+    }
+    if has_newline {
+        breaks.push(current)
+    } else {
+        breaks.clear()
+    }
+
+    let metrics_ascent = font * LINE_HEIGHT_FACTOR
+    let metrics_x_height = font * 0.5
+    let prepared_attachments: Vec<PreparedAttachment> = []
+    let pairs: u64 = 0
+    for a in attachments {
+        while pairs < astral.len() && astral[pairs].to_u64() + pairs < a.index.to_u64() {
+            pairs += 1
+        }
+        let removed = if pairs < a.index.to_u64() { pairs.to_u32() } else { a.index }
+        let key = a.index - removed
+        let flow_key = key - joiners_before(joiners, key)
+        let base = match a.align {
+            .Baseline => match a.baseline {
+                .Some(b) => std.f32.min(std.f32.max(b, 0.0), a.height),
+                .None => a.height,
+            },
+            .TextTop => metrics_ascent,
+            .TextBottom => a.height,
+            .Middle => (a.height + metrics_x_height) / 2.0,
+            .Sub | .Super | .Length | .Percent => a.height,
+        }
+        prepared_attachments.push(PreparedAttachment {
+            key: key,
+            flow_key: flow_key,
+            width: a.width,
+            ascent: base + a.shift,
+        })
+    }
+
+    Prepared {
+        chars: chars,
+        font: font,
+        strut_font: strut_font,
+        line: line,
+        max_lines: options.max_lines,
+        indent: indent,
+        attachments: prepared_attachments,
+        astral: astral,
+        breaks: breaks,
+        joiners: joiners,
+    }
+}
+
+/// Characters covered by the prepared text.
+pub fn Prepared.chars(value: Prepared) -> u32 {
+    value.chars
+}
+
+/// Largest clamped font size across the runs.
+pub fn Prepared.font_size(value: Prepared) -> f32 {
+    value.font
+}
+
+/// Tallest resolved line height across the runs and strut.
+pub fn Prepared.line_height(value: Prepared) -> f32 {
+    value.line
+}
+
+/// Maximum lines (`0` unlimited).
+pub fn Prepared.max_lines(value: Prepared) -> u32 {
+    value.max_lines
+}
+
+/// The first line's baseline from the top of the box. The headless engine
+/// places it from the natural ascent plus half-leading, independent of width.
+pub fn Prepared.first_baseline(value: Prepared, width: f32) -> f32 {
+    let _ = width
+    let natural = value.strut_font * LINE_HEIGHT_FACTOR
+    natural + (value.line - natural) * 0.5
+}
+
+/// Measures the prepared text at an optional maximum width.
+pub fn Prepared.measure(value: Prepared, max_width: Option<f32>) -> bsh.geometry.Size {
+    let result = flow(value, max_width)
+    bsh.geometry.size(result.width, result.height)
+}
+
+/// Convenience measurement of a single plain text.
+pub fn text(
+    value: str,
+    font_size: f32,
+    line_height: f32,
+    max_width: Option<f32>,
+) -> bsh.geometry.Size {
+    let prepared = prepare(value, font_size, line_height, TextOptions.new())
+    prepared.measure(max_width)
+}
+
+/// Convenience measurement of styled runs without options or attachments.
+pub fn styled(runs: Vec<TextRun>, max_width: Option<f32>) -> bsh.geometry.Size {
+    let prepared = prepare_styled(runs, TextOptions.new())
+    prepared.measure(max_width)
+}
+
+/// Convenience measurement of styled runs with attachments and options.
+pub fn measure_runs(
+    runs: Vec<TextRun>,
+    attachments: Vec<TextAttachment>,
+    options: TextOptions,
+    max_width: Option<f32>,
+) -> bsh.geometry.Size {
+    let prepared = prepare_runs(runs, attachments, options)
+    prepared.measure(max_width)
+}
+
+priv struct FlowResult {
+    width: f32
+    height: f32
+    placed: Vec<Option<bsh.geometry.Point>>
+}
+
+priv fn flow(value: Prepared, max_width: Option<f32>) -> FlowResult {
+    let limit: f32 = match max_width {
+        .Some(w) => if w > 0.0 { w } else { 1.0 / 0.0 },
+        .None => 1.0 / 0.0,
+    }
+    let baseline = value.first_baseline(0.0)
+    let widest: f32 = 0.0
+    let row: f32 = 0.0
+    let start: u32 = 0
+    let views: u64 = 0
+    let placed: Vec<Option<bsh.geometry.Point>> = []
+    let paragraph_count: u64 =
+        if value.breaks.is_empty() { 1 } else { value.breaks.len() }
+    let single_chars: u32 = {
+        let joiners = value.joiners.len().to_u32()
+        if value.chars > joiners { value.chars - joiners } else { 0 }
+    }
+
+    let paragraph: u64 = 0
+    while paragraph < paragraph_count {
+        let paragraph_chars: u32 =
+            if value.breaks.is_empty() { single_chars } else { value.breaks[paragraph] }
+        let end = start + paragraph_chars
+        let x: f32 = value.indent
+        loop {
+            let count = value.attachments.len()
+            let next: u64 = count
+            if views < count && value.attachments[views].flow_key < end {
+                next = views
+                views += 1
+            }
+            let k: u32 =
+                if next < count { value.attachments[next].flow_key } else { end }
+            let delta: u32 = if k > start { k - start } else { 0 }
+            x += delta.to_f32() * value.font * CHARACTER_ADVANCE_FACTOR
+            if x > limit {
+                let wraps = std.f32.ceil(x / limit) - 1.0
+                row += wraps
+                x -= limit * wraps
+                widest = limit
+            }
+            if next == count {
+                break
+            }
+            let attachment = value.attachments[next]
+            if x > 0.0 && x + attachment.width > limit {
+                widest = limit
+                row += 1.0
+                x = 0.0
+            }
+            let visible = value.max_lines == 0 || row < value.max_lines.to_f32()
+            if visible {
+                let gap = baseline - attachment.ascent
+                let top = value.line * row + if gap > 0.0 { gap } else { 0.0 }
+                placed.push(.Some(bsh.geometry.point(x, top)))
+            } else {
+                placed.push(.None)
+            }
+            let added =
+                if attachment.width < limit { attachment.width } else { limit }
+            x += added
+            start = if k < std.u32.MAX { k + 1 } else { k }
+        }
+        if x > widest { widest = x }
+        row += 1.0
+        start = if end < std.u32.MAX { end + 1 } else { end }
+        paragraph += 1
+    }
+
+    if value.max_lines > 0 && row > value.max_lines.to_f32() {
+        row = value.max_lines.to_f32()
+    }
+    FlowResult {
+        width: widest,
+        height: value.line * row,
+        placed: placed,
+    }
+}
+
+/// One line of laid-out text, in the content box with y down.
+@derive(Copy, Eq, Show, std.Default)
+pub struct Line {
+    /// Start offset in the text (UTF-16 units, inclusive).
+    pub start: u32 = 0
+    /// End offset (UTF-16 units, exclusive).
+    pub end: u32 = 0
+    /// Left edge.
+    pub x: f32 = 0.0
+    /// Top edge.
+    pub y: f32 = 0.0
+    /// Typographic width.
+    pub width: f32 = 0.0
+    /// Height.
+    pub height: f32 = 0.0
+    /// Above the baseline.
+    pub ascender: f32 = 0.0
+    /// Below the baseline.
+    pub descender: f32 = 0.0
+    /// Height of capitals (zero in the headless engine).
+    pub cap_height: f32 = 0.0
+    /// Height of lowercase letters.
+    pub x_height: f32 = 0.0
+}
+
+/// Which side a caret offset belongs to where it ends one line and starts the next.
+@derive(Copy, Eq, Show)
+pub enum Affinity {
+    /// With the character before the offset: the earlier line's end.
+    Upstream
+    /// With the character after the offset: the later line's start.
+    Downstream
+}
+
+/// A caret position in UTF-16 offsets.
+@derive(Copy, Eq, Show)
+pub struct TextPosition {
+    /// UTF-16 offset.
+    pub offset: u32 = 0
+    /// Side of the offset at a line boundary.
+    pub affinity: Affinity = Affinity.Downstream
+}
+
+/// A caret position at `offset` on the side `affinity` says.
+pub fn TextPosition.new(offset: u32, affinity: Affinity) -> TextPosition {
+    TextPosition {
+        offset: offset,
+        affinity: affinity,
+    }
+}
+
+/// The line index a caret position lies on, or `None` with no lines.
+pub fn TextPosition.line(value: TextPosition, lines: [Line]) -> Option<u64> {
+    let offset = value.offset
+    let count = lines.len()
+    let i: u64 = 0
+    while i < count {
+        let line = lines[i]
+        let holds = match value.affinity {
+            .Upstream => line.start < offset && offset <= line.end,
+            .Downstream => line.start <= offset && offset < line.end,
+        }
+        if holds { return .Some(i) }
+        i += 1
+    }
+    let j = count
+    while j > 0 {
+        j -= 1
+        if lines[j].start <= offset { return .Some(j) }
+    }
+    if count > 0 { .Some(0) } else { .None }
+}
+
+/// What follows a reported line.
+@derive(Copy, Eq, Show)
+pub enum LineBreak {
+    /// The next line continues the text at the same offset.
+    Soft
+    /// A mandatory separator, in UTF-16 units (two for CRLF).
+    Hard(u32)
+    /// The last reported line, without a separator.
+    End
+}
+
+/// The caret edges of a line and what ends it.
+@derive(Copy, Eq, Show)
+pub struct LineBoundary {
+    /// The first caret on the line.
+    pub start: TextPosition
+    /// The last caret before any separator.
+    pub end: TextPosition
+    /// How the line ends.
+    pub kind: LineBreak
+}
+
+/// The engine's final single-line layout.
+pub struct Layout {
+    priv attachments: Vec<Option<bsh.geometry.Point>>
+    priv attachment_widths: Vec<WidthEntry>
+    priv line: Line
+    priv advance: f32
+    priv chars: u32
+    priv astral: Vec<u32>
+}
+
+priv fn unit_end(chars: u32, astral: u32) -> u32 {
+    if chars > std.u32.MAX - astral { std.u32.MAX } else { chars + astral }
+}
+
+priv fn sort_width_entries(mut entries: Vec<WidthEntry>) {
+    let i: u64 = 1
+    while i < entries.len() {
+        let entry = entries[i]
+        let j = i
+        while j > 0 && entries[j - 1].key > entry.key {
+            entries[j] = entries[j - 1]
+            j -= 1
+        }
+        entries[j] = entry
+        i += 1
+    }
+}
+
+/// Lays the prepared text out in a box of `frame`. Only the width matters for
+/// attachment placement and the single reported line.
+pub fn Prepared.layout(value: Prepared, frame: bsh.geometry.Size) -> Layout {
+    let result = flow(value, .Some(frame.width))
+    let baseline = value.first_baseline(0.0)
+    let descender = std.f32.max(value.line - baseline, 0.0)
+    let line = Line {
+        start: 0,
+        end: unit_end(value.chars, value.astral.len().to_u32()),
+        x: 0.0,
+        y: 0.0,
+        width: frame.width,
+        height: value.line,
+        ascender: baseline,
+        descender: descender,
+        cap_height: 0.0,
+        x_height: value.font * 0.5,
+    }
+    let widths: Vec<WidthEntry> = []
+    for a in value.attachments {
+        widths.push(WidthEntry { key: a.key, width: a.width })
+    }
+    for joiner in value.joiners {
+        widths.push(WidthEntry { key: joiner, width: 0.0 })
+    }
+    sort_width_entries(mut widths)
+    Layout {
+        attachments: result.placed,
+        attachment_widths: widths,
+        line: line,
+        advance: value.font * CHARACTER_ADVANCE_FACTOR,
+        chars: value.chars,
+        astral: value.astral.clone(),
+    }
+}
+
+/// The layout's lines: the headless engine reports the whole text as one line.
+pub fn Layout.lines(value: Layout) -> Vec<Line> {
+    let out: Vec<Line> = [value.line]
+    out
+}
+
+/// Where the final layout placed each attachment, in text order.
+pub fn Layout.attachments(value: Layout) -> Vec<Option<bsh.geometry.Point>> {
+    value.attachments.clone()
+}
+
+priv fn Layout.unit_of(value: Layout, k: u32) -> u32 {
+    let before: u32 = 0
+    for i in value.astral {
+        if i < k {
+            before += 1
+        } else {
+            break
+        }
+    }
+    if k > std.u32.MAX - before { std.u32.MAX } else { k + before }
+}
+
+priv fn Layout.char_at(value: Layout, o: u32) -> u32 {
+    let k = o
+    let j: u32 = 0
+    for i in value.astral {
+        let start = if i > std.u32.MAX - j { std.u32.MAX } else { i + j }
+        if start >= o { break }
+        if start + 1 == o {
+            k = i
+        } else if k > 0 {
+            k -= 1
+        }
+        j += 1
+    }
+    if k < value.chars { k } else { value.chars }
+}
+
+priv fn Layout.x_of(value: Layout, o: u32) -> f32 {
+    let k = value.char_at(o)
+    let x = value.advance * k.to_f32()
+    for entry in value.attachment_widths {
+        if entry.key >= k { break }
+        x += entry.width - value.advance
+    }
+    x
+}
+
+priv fn Layout.hit_x(value: Layout, x: f32) -> u32 {
+    if x <= 0.0 {
+        return 0
+    }
+    if value.attachment_widths.is_empty() {
+        if value.advance > 0.0 {
+            let step = std.f32.round(x / value.advance)
+            return std.f32.min(std.f32.max(step, 0.0), value.chars.to_f32()).to_u32()
+        }
+        return 0
+    }
+    let seg_start: u32 = 0
+    let cur_x: f32 = 0.0
+    for entry in value.attachment_widths {
+        let at = std.num.min(entry.key, value.chars)
+        if at > seg_start {
+            let n = at - seg_start
+            let run_end = cur_x + value.advance * n.to_f32()
+            if x < run_end {
+                let step: u32 = if value.advance > 0.0 {
+                    let raw = std.f32.round((x - cur_x) / value.advance)
+                    std.f32.min(std.f32.max(raw, 0.0), n.to_f32()).to_u32()
+                } else {
+                    0
+                }
+                return if seg_start > std.u32.MAX - step { std.u32.MAX } else { seg_start + step }
+            }
+            cur_x = run_end
+        }
+        let att_end = cur_x + entry.width
+        if x < att_end {
+            if x < cur_x + entry.width * 0.5 {
+                return at
+            }
+            return if at < value.chars { at + 1 } else { value.chars }
+        }
+        cur_x = att_end
+        seg_start = if at < value.chars { at + 1 } else { value.chars }
+    }
+    if seg_start < value.chars {
+        let n = value.chars - seg_start
+        let step: u32 = if value.advance > 0.0 {
+            let raw = std.f32.round((x - cur_x) / value.advance)
+            std.f32.min(std.f32.max(raw, 0.0), n.to_f32()).to_u32()
+        } else {
+            0
+        }
+        return if seg_start > std.u32.MAX - step { std.u32.MAX } else { seg_start + step }
+    }
+    value.chars
+}
+
+/// The caret position nearest `point` (the headless engine uses only x).
+pub fn Layout.hit_test(value: Layout, point: bsh.geometry.Point) -> TextPosition {
+    let k = value.hit_x(point.x)
+    TextPosition.new(value.unit_of(k), Affinity.Downstream)
+}
+
+/// The caret box at `position`, line high and zero wide.
+pub fn Layout.caret_rect(
+    value: Layout,
+    position: TextPosition,
+) -> Option<bsh.geometry.Bounds> {
+    let x = value.x_of(position.offset)
+    let bounds = bsh.geometry.bounds(
+        bsh.geometry.point(x, value.line.y),
+        bsh.geometry.size(0.0, value.line.height),
+    )
+    .Some(bounds)
+}
+
+/// Boxes covering the UTF-16 range, line high (empty when `start >= end`).
+pub fn Layout.range_rects(
+    value: Layout,
+    start: u32,
+    end: u32,
+) -> Vec<bsh.geometry.Bounds> {
+    let out: Vec<bsh.geometry.Bounds> = []
+    if start >= end || start >= value.line.end {
+        return out
+    }
+    let x1 = value.x_of(start)
+    let x2 = value.x_of(end)
+    out.push(bsh.geometry.bounds(
+        bsh.geometry.point(x1, value.line.y),
+        bsh.geometry.size(x2 - x1, value.line.height),
+    ))
+    out
+}
+
+priv fn is_mandatory(c: u32) -> bool {
+    c == '\n' || c == '\r' || c == 0x0b || c == 0x0c || c == 0x85
+        || c == 0x2028 || c == 0x2029
+}
+
+/// UTF-16 units of a mandatory separator ending at `end` in `text`.
+priv fn ending_units(text: str, end: u32) -> u32 {
+    if end == 0 {
+        return 0
+    }
+    let units: u32 = 0
+    let prev: u32 = 0
+    let last: u32 = 0
+    let reached = false
+    for c: u32 in text.chars() {
+        let width: u32 = if c > 0xffff { 2 } else { 1 }
+        if width > end - units {
+            break
+        }
+        prev = last
+        last = c
+        units += width
+        if units == end {
+            reached = true
+            break
+        }
+    }
+    if !reached {
+        return 0
+    }
+    if last == '\n' && prev == '\r' {
+        return 2
+    }
+    if is_mandatory(last) { 1 } else { 0 }
+}
+
+/// The caret edges of `lines[index]` and what ends it, reading source text
+/// for mandatory separators at the line's end.
+pub fn line_boundary(lines: [Line], index: u64, text: str) -> Option<LineBoundary> {
+    if index >= lines.len() {
+        return .None
+    }
+    let line = lines[index]
+    let next: Option<Line> =
+        if index + 1 < lines.len() { .Some(lines[index + 1]) } else { .None }
+    let included = ending_units(text, line.end)
+    let after: u32 = match next {
+        .Some(n) => n.start,
+        .None => line.end,
+    }
+    let fallback = if line.end > line.start { line.end } else { line.start }
+    let end = fallback
+    let kind = LineBreak.End
+    if line.end >= included {
+        let candidate = line.end - included
+        if candidate >= line.start && after >= line.end {
+            let diff = after - candidate
+            if diff == 0 {
+                end = candidate
+                kind = match next {
+                    .Some(_) => LineBreak.Soft,
+                    .None => LineBreak.End,
+                }
+            } else if diff == 1 || diff == 2 {
+                end = candidate
+                kind = LineBreak.Hard(diff)
+            }
+        }
+    }
+    let affinity = if end == line.start { Affinity.Downstream } else { Affinity.Upstream }
+    .Some(LineBoundary {
+        start: TextPosition.new(line.start, Affinity.Downstream),
+        end: TextPosition.new(end, affinity),
+        kind: kind,
+    })
+}
+
+priv fn sort_u32(mut values: Vec<u32>) {
+    let i: u64 = 1
+    while i < values.len() {
+        let value = values[i]
+        let j = i
+        while j > 0 && values[j - 1] > value {
+            values[j] = values[j - 1]
+            j -= 1
+        }
+        values[j] = value
+        i += 1
+    }
+}
+
+/// The geometry of a laid-out text with synthetic padding placeholders
+/// removed from its offsets.
+pub struct Geometry {
+    priv text: str
+    priv layout: Layout
+    priv spacers: Vec<u32>
+}
+
+/// Wraps a layout with the source text and its synthetic spacer offsets
+/// (laid-out UTF-16 offsets of span-padding placeholders).
+pub fn Geometry.new(text: str, layout: Layout, spacers: Vec<u32>) -> Geometry {
+    let sorted = spacers.clone()
+    sort_u32(mut sorted)
+    let unique: Vec<u32> = []
+    for s in sorted {
+        if unique.is_empty() || unique[unique.len() - 1] != s {
+            unique.push(s)
+        }
+    }
+    Geometry {
+        text: text.clone(),
+        layout: layout.clone(),
+        spacers: unique,
+    }
+}
+
+priv fn Geometry.to_source(value: Geometry, offset: u32) -> u32 {
+    let before: u32 = 0
+    for s in value.spacers {
+        if s < offset { before += 1 } else { break }
+    }
+    if offset > before { offset - before } else { 0 }
+}
+
+priv fn Geometry.to_laid(value: Geometry, offset: u32, upstream: bool) -> u32 {
+    let out = offset
+    for s in value.spacers {
+        if s < out || (s == out && !upstream) {
+            if out < std.u32.MAX { out += 1 } else { break }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+/// Its lines in source offsets (synthetic spacers removed).
+pub fn Geometry.lines(value: Geometry) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for original in value.layout.lines() {
+        let line = original
+        line.start = value.to_source(line.start)
+        line.end = value.to_source(line.end)
+        out.push(line)
+    }
+    out
+}
+
+/// The caret edges of line `index` and what ends it, in source offsets.
+pub fn Geometry.line_boundary(value: Geometry, index: u64) -> Option<LineBoundary> {
+    let lines = value.lines()
+    line_boundary(lines, index, value.text)
+}
+
+/// The caret position nearest `point`, in source offsets.
+pub fn Geometry.hit_test(value: Geometry, point: bsh.geometry.Point) -> TextPosition {
+    let hit = value.layout.hit_test(point)
+    TextPosition.new(value.to_source(hit.offset), hit.affinity)
+}
+
+/// The caret box at `position`, in source offsets.
+pub fn Geometry.caret_rect(
+    value: Geometry,
+    position: TextPosition,
+) -> Option<bsh.geometry.Bounds> {
+    let upstream = position.affinity == Affinity.Upstream
+    let laid = value.to_laid(position.offset, upstream)
+    value.layout.caret_rect(TextPosition.new(laid, position.affinity))
+}
+
+/// Boxes covering a source UTF-16 range, line high.
+pub fn Geometry.range_rects(
+    value: Geometry,
+    start: u32,
+    end: u32,
+) -> Vec<bsh.geometry.Bounds> {
+    let out: Vec<bsh.geometry.Bounds> = []
+    if start < end {
+        let from = value.to_laid(start, false)
+        let to = value.to_laid(end, true)
+        return value.layout.range_rects(from, to)
+    }
+    out
+}
+
+priv fn close(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 0.0001
+}
+
+priv fn test_line(start: u32, end: u32, y: f32) -> Line {
+    Line {
+        start: start,
+        end: end,
+        x: 0.0,
+        y: y,
+        width: (end - start).to_f32() * 10.0,
+        height: 20.0,
+        ascender: 16.0,
+        descender: 4.0,
+        cap_height: 0.0,
+        x_height: 0.0,
+    }
+}
+
+test "plain text measures with approximate advance and default line height" {
+    let measured = text("ab", 10.0, 0.0, .None)
+    assert close(measured.width, 11.0)
+    assert close(measured.height, 12.0)
+
+    let empty = text("", 10.0, 0.0, .None)
+    assert empty.width == 0.0
+    assert close(empty.height, 12.0)
+
+    let clamped = text("a", 0.0, 0.0, .None)
+    assert close(clamped.width, 0.55)
+    assert close(clamped.height, 1.2)
+}
+
+test "explicit line height, multiples, and strut match the engine" {
+    let measured = text("ab", 10.0, 24.0, .None)
+    assert close(measured.width, 11.0)
+    assert close(measured.height, 24.0)
+    let prepared = prepare("ab", 10.0, 24.0, TextOptions.new())
+    assert close(prepared.first_baseline(0.0), 18.0)
+
+    let style = TextStyle.multiple(10.0, 2.0)
+    let runs: Vec<TextRun> = [TextRun.with_style("ab", style)]
+    let multiple = styled(runs, .None)
+    assert close(multiple.height, 20.0)
+
+    let strut = TextStyle.new(20.0, 40.0)
+    let options = TextOptions.new().with_strut(strut)
+    let prepared = prepare("a", 10.0, 0.0, options)
+    assert close(prepared.line_height(), 40.0)
+    assert close(prepared.first_baseline(0.0), 32.0)
+    assert close(prepared.measure(.None).height, 40.0)
+}
+
+test "wrapping, newlines, and line limits match the headless flow" {
+    let wrapped = text("abcdefghij", 10.0, 0.0, .Some(22.0))
+    assert close(wrapped.width, 22.0)
+    assert close(wrapped.height, 36.0)
+
+    let two = text("a\nb", 10.0, 0.0, .None)
+    assert close(two.width, 5.5)
+    assert close(two.height, 24.0)
+
+    let trailing = text("a\n", 10.0, 0.0, .None)
+    assert close(trailing.width, 5.5)
+    assert close(trailing.height, 24.0)
+
+    let narrow = text("ab", 10.0, 12.0, .Some(5.0))
+    assert close(narrow.width, 5.0)
+    assert close(narrow.height, 36.0)
+
+    let limited = prepare("a\nb", 10.0, 12.0, TextOptions.new().with_max_lines(1))
+    assert close(limited.measure(.None).height, 12.0)
+
+    let indented = prepare("ab", 10.0, 12.0, TextOptions.new().with_indent(4.0))
+    let size = indented.measure(.None)
+    assert close(size.width, 15.0)
+    assert close(size.height, 12.0)
+}
+
+test "styled runs use the largest font and tallest line" {
+    let runs: Vec<TextRun> = [
+        TextRun.new("a", 10.0, 16.0),
+        TextRun.new("b", 12.0, 30.0),
+    ]
+    let measured = styled(runs, .None)
+    assert close(measured.width, 2.0 * 12.0 * 0.55)
+    assert close(measured.height, 30.0)
+}
+
+test "layout reports one line with UTF-16 boundaries, hits, carets and ranges" {
+    let prepared = prepare("a😀b", 10.0, 0.0, TextOptions.new())
+    let layout = prepared.layout(bsh.geometry.size(100.0, 12.0))
+    let lines = layout.lines()
+    assert lines.len() == 1
+    assert lines[0].start == 0 && lines[0].end == 4
+    assert close(lines[0].width, 100.0)
+    assert close(lines[0].height, 12.0)
+    assert close(lines[0].ascender, 12.0)
+    assert close(lines[0].descender, 0.0)
+    assert close(lines[0].x_height, 5.0)
+
+    assert layout.hit_test(bsh.geometry.point(-3.0, 6.0)).offset == 0
+    assert layout.hit_test(bsh.geometry.point(5.0, 6.0)).offset == 1
+    assert layout.hit_test(bsh.geometry.point(11.5, 6.0)).offset == 3
+    assert layout.hit_test(bsh.geometry.point(99.0, 6.0)).offset == 4
+
+    match layout.caret_rect(TextPosition.new(2, Affinity.Downstream)) {
+        .Some(rect) => assert close(rect.origin.x, 5.5),
+        .None => assert false,
+    }
+    match layout.caret_rect(TextPosition.new(3, Affinity.Downstream)) {
+        .Some(rect) => assert close(rect.origin.x, 11.0),
+        .None => assert false,
+    }
+    match layout.caret_rect(TextPosition.new(9, Affinity.Downstream)) {
+        .Some(rect) => assert close(rect.origin.x, 16.5),
+        .None => assert false,
+    }
+
+    let rects = layout.range_rects(1, 3)
+    assert rects.len() == 1
+    assert close(rects[0].origin.x, 5.5)
+    assert close(rects[0].size.width, 5.5)
+    assert close(rects[0].size.height, 12.0)
+    assert layout.range_rects(3, 3).is_empty()
+}
+
+test "attachments keep their widths, wrap, align and report positions" {
+    let value = std.text.from_utf8_slice([97, 239, 191, 188, 98]) ?? ""
+    let runs: Vec<TextRun> = [TextRun.new(value, 10.0, 0.0)]
+    let attachments: Vec<TextAttachment> = [TextAttachment.new(1, 8.0, 6.0)]
+    let prepared = prepare_runs(runs, attachments, TextOptions.new())
+    let measured = prepared.measure(.None)
+    assert close(measured.width, 19.0)
+    assert close(measured.height, 12.0)
+
+    let layout = prepared.layout(bsh.geometry.size(100.0, 12.0))
+    let placed = layout.attachments()
+    assert placed.len() == 1
+    match placed[0] {
+        .Some(point) => {
+            assert close(point.x, 5.5)
+            assert close(point.y, 6.0)
+        }
+        .None => assert false,
+    }
+
+    let wrapped = prepared.measure(.Some(10.0))
+    assert close(wrapped.width, 10.0)
+    assert close(wrapped.height, 36.0)
+    let wrapped_layout = prepared.layout(bsh.geometry.size(10.0, 36.0))
+    let wrapped_placed = wrapped_layout.attachments()
+    match wrapped_placed[0] {
+        .Some(point) => {
+            assert close(point.x, 0.0)
+            assert close(point.y, 18.0)
+        }
+        .None => assert false,
+    }
+
+    let top_runs: Vec<TextRun> = [TextRun.new(value, 10.0, 0.0)]
+    let top_attachments: Vec<TextAttachment> = [
+        TextAttachment.new(1, 8.0, 6.0).with_align(VerticalAlign.TextTop),
+    ]
+    let top = prepare_runs(top_runs, top_attachments, TextOptions.new())
+    let top_layout = top.layout(bsh.geometry.size(100.0, 12.0))
+    let top_placed = top_layout.attachments()
+    match top_placed[0] {
+        .Some(point) => assert close(point.y, 0.0),
+        .None => assert false,
+    }
+}
+
+test "line boundaries classify soft, hard and end breaks" {
+    let lines = [test_line(0, 2, 0.0), test_line(2, 4, 20.0)]
+    let hard = line_boundary(lines, 0, "a\nbc")
+    match hard {
+        .Some(boundary) => {
+            assert boundary.start.offset == 0
+            assert boundary.end.offset == 1
+            assert boundary.kind == LineBreak.Hard(1)
+        }
+        .None => assert false,
+    }
+    match line_boundary(lines, 1, "a\nbc") {
+        .Some(boundary) => {
+            assert boundary.start.offset == 2
+            assert boundary.end.offset == 4
+            assert boundary.kind == LineBreak.End
+        }
+        .None => assert false,
+    }
+
+    let soft_lines = [test_line(0, 2, 0.0), test_line(2, 4, 20.0)]
+    match line_boundary(soft_lines, 0, "abcd") {
+        .Some(boundary) => {
+            assert boundary.end.offset == 2
+            assert boundary.kind == LineBreak.Soft
+        }
+        .None => assert false,
+    }
+    assert line_boundary(soft_lines, 2, "abcd").is_none()
+
+    let positions = [test_line(0, 2, 0.0), test_line(2, 4, 20.0)]
+    let upstream = TextPosition.new(2, Affinity.Upstream)
+    let downstream = TextPosition.new(2, Affinity.Downstream)
+    assert upstream.line(positions) == .Some(0)
+    assert downstream.line(positions) == .Some(1)
+}
+
+test "geometry maps source offsets around synthetic padding spacers" {
+    let laid = std.text.from_utf8_slice([
+        97, 239, 191, 188, 98, 99, 239, 191, 188, 100,
+    ]) ?? ""
+    let prepared = prepare(laid, 10.0, 12.0, TextOptions.new())
+    let layout = prepared.layout(bsh.geometry.size(100.0, 12.0))
+    let spacers: Vec<u32> = [1, 4]
+    let geometry = Geometry.new("abcd", layout, spacers)
+    let lines = geometry.lines()
+    assert lines.len() == 1
+    assert lines[0].start == 0
+    assert lines[0].end == 4
+
+    let caret = geometry.caret_rect(TextPosition.new(1, Affinity.Downstream))
+    match caret {
+        .Some(rect) => assert close(rect.origin.x, 11.0),
+        .None => assert false,
+    }
+    let rects = geometry.range_rects(1, 3)
+    assert rects.len() == 1
+    assert close(rects[0].origin.x, 11.0)
+    assert close(rects[0].size.width, 11.0)
+}
