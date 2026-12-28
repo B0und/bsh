@@ -1,0 +1,1104 @@
+/// Core transform lists and 4x4 transform math, ported from `nsh_core::transform`.
+///
+/// Transform lists use React Native / CSS meaning: a list `[A, B]` applies `B` first,
+/// then `A`, which in row-vector form is `B * A`. Matrices use Core Animation's layout:
+/// row vectors, with `m[12]`, `m[13]` and `m[14]` holding the translation.
+///
+namespace bsh.transform
+
+/// Most entries a `transform` list can have: room for every step
+/// Tailwind's utilities compose (`translate`, `rotate`, `scale`, then
+/// `rotateX() rotateY() rotateZ() skewX() skewY()`) and the perspective of
+/// `perspective-*`.
+pub const MAX_TRANSFORMS: u64 = 16
+
+/// One kind of transform entry.
+@derive(Copy, Eq, Show)
+pub enum TransformKind {
+    /// `translateX`, points.
+    TranslateX
+    /// `translateY`, points.
+    TranslateY
+    /// `scale`.
+    Scale
+    /// `scaleX`.
+    ScaleX
+    /// `scaleY`.
+    ScaleY
+    /// `rotate` / `rotateZ`, degrees clockwise.
+    Rotate
+    /// `rotateX`, degrees.
+    RotateX
+    /// `rotateY`, degrees.
+    RotateY
+    /// `skewX`, degrees.
+    SkewX
+    /// `skewY`, degrees.
+    SkewY
+    /// `perspective`, the distance of the viewer in points.
+    Perspective
+    /// A translation by a fraction of the view's width (`translate-x-1/2`);
+    /// the core turns it into `TranslateX` with the view's size before it
+    /// reaches a platform.
+    TranslateXFraction
+    /// A translation by a fraction of the view's height.
+    TranslateYFraction
+}
+
+/// Parses a transform key.
+pub fn TransformKind.parse(key: str) -> Option<TransformKind> {
+    match key {
+        "translateX" => .Some(.TranslateX)
+        "translateY" => .Some(.TranslateY)
+        "scale" => .Some(.Scale)
+        "scaleX" => .Some(.ScaleX)
+        "scaleY" => .Some(.ScaleY)
+        "rotate" | "rotateZ" => .Some(.Rotate)
+        "rotateX" => .Some(.RotateX)
+        "rotateY" => .Some(.RotateY)
+        "skewX" => .Some(.SkewX)
+        "skewY" => .Some(.SkewY)
+        "perspective" => .Some(.Perspective)
+        _ => .None
+    }
+}
+
+/// True for kinds whose value is an angle (`"45deg"` strings).
+pub fn TransformKind.is_angle(kind: TransformKind) -> bool {
+    match kind {
+        .Rotate | .RotateX | .RotateY | .SkewX | .SkewY => true
+        .TranslateX | .TranslateY | .Scale | .ScaleX | .ScaleY | .Perspective
+        | .TranslateXFraction | .TranslateYFraction => false
+    }
+}
+
+/// The value that changes nothing.
+pub fn TransformKind.identity(kind: TransformKind) -> f32 {
+    match kind {
+        .Scale | .ScaleX | .ScaleY => 1.0
+        .TranslateX | .TranslateY | .Rotate | .RotateX | .RotateY | .SkewX | .SkewY
+        | .Perspective | .TranslateXFraction | .TranslateYFraction => 0.0
+    }
+}
+
+/// One entry of a `transform` list.
+@derive(Copy, Eq, Show)
+pub struct TransformOp {
+    /// What the entry does.
+    pub kind: TransformKind
+    /// Its amount (points, degrees or a factor).
+    pub value: f32
+}
+
+/// A `transform` list. Fixed capacity, so transforms stay `Copy`.
+@derive(Copy, Eq)
+pub struct Transform {
+    priv items: [TransformOp; 16]
+    priv len: u64
+    /// Bit `i`: entry `i` is one the style's own list lacks, which a running
+    /// transition moves to or from its identity (`Transform.push_lent`).
+    /// Animated values are bound to positions in the style's own list, which
+    /// skip it.
+    priv lent: u64
+}
+
+/// The empty transform list.
+pub const Transform.IDENTITY: Transform = Transform {
+    items: [TransformOp { kind: TransformKind.TranslateX, value: 0.0 }; 16]
+    len: 0
+    lent: 0
+}
+
+/// The entries, in order.
+pub fn Transform.ops(t: Transform) -> [TransformOp] {
+    t.items[..t.len]
+}
+
+/// Appends an entry; returns its index, or `None` when the list is full.
+pub fn Transform.push(mut t: Transform, kind: TransformKind, value: f32) -> Option<u8> {
+    let i = t.len
+    if i == MAX_TRANSFORMS { return .None }
+    t.items[i] = TransformOp { kind, value }
+    t.len += 1
+    .Some(i.to_u8())
+}
+
+/// Appends an entry the style's own list lacks: no animated value drives
+/// it, and those of the entries after it keep their positions.
+pub fn Transform.push_lent(mut t: Transform, kind: TransformKind, value: f32) -> Option<u8> {
+    let i = match t.push(kind, value) {
+        .Some(i) => i
+        .None => return .None
+    }
+    t.lent |= 1u64 << i.to_u64()
+    .Some(i)
+}
+
+/// The position of entry `i` in the style's own list, which animated
+/// values go by; `None` for one a running transition added.
+priv fn Transform.own_position(t: Transform, i: u64) -> Option<u64> {
+    // Every list but one in such a transition.
+    if t.lent == 0 { return .Some(i) }
+    let before = t.lent & ((1u64 << i) - 1u64)
+    if (t.lent & (1u64 << i)) == 0 {
+        .Some(i - before.popcount())
+    } else {
+        .None
+    }
+}
+
+/// The entries in order with their amounts now: `animated`'s where it drives one.
+pub fn Transform.animated_ops(
+    t: Transform,
+    animated: [Option<f32>; 16],
+) -> Vec<TransformOp> {
+    let ops = t.ops()
+    let out: Vec<TransformOp> = []
+    let i: u64 = 0
+    while i < ops.len() {
+        let op = ops[i]
+        let value = match t.own_position(i) {
+            .Some(own) => match animated[own] {
+                .Some(v) => v
+                .None => op.value
+            }
+            .None => op.value
+        }
+        out.push(TransformOp { kind: op.kind, value })
+        i += 1
+    }
+    out
+}
+
+/// Whether some entry is a fraction of the view's size.
+pub fn Transform.has_fractions(t: Transform) -> bool {
+    let ops = t.ops()
+    let i: u64 = 0
+    while i < ops.len() {
+        if ops[i].kind is .TranslateXFraction | .TranslateYFraction { return true }
+        i += 1
+    }
+    false
+}
+
+/// The list with size fractions turned into points for a view of `size`.
+pub fn Transform.resolve_fractions(t: Transform, size: bsh.geometry.Size) -> Transform {
+    let out = t
+    let i: u64 = 0
+    while i < out.len {
+        let op = out.items[i]
+        if op.kind is .TranslateXFraction {
+            out.items[i] = TransformOp {
+                kind: .TranslateX
+                value: op.value * size.width
+            }
+        } else if op.kind is .TranslateYFraction {
+            out.items[i] = TransformOp {
+                kind: .TranslateY
+                value: op.value * size.height
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// True if the list is empty or every entry is an identity.
+pub fn Transform.is_identity(t: Transform) -> bool {
+    let ops = t.ops()
+    let i: u64 = 0
+    while i < ops.len() {
+        let op = ops[i]
+        if op.value != op.kind.identity() { return false }
+        i += 1
+    }
+    true
+}
+
+/// Composes the list. `value(i)` may override the amount of entry `i` of
+/// the style's own list (an animated value).
+pub fn Transform.matrix(t: Transform, value: (u64) -> Option<f32>) -> Matrix {
+    let m = Matrix.IDENTITY
+    let ops = t.ops()
+    let i: u64 = 0
+    while i < ops.len() {
+        let op = ops[i]
+        let v = match t.own_position(i) {
+            .Some(own) => match value(own) {
+                .Some(x) => x
+                .None => op.value
+            }
+            .None => op.value
+        }
+        // [A, B] applies B first: in row-vector form, B * A.
+        let step = Matrix.of(op.kind, v.to_f64())
+        m = step.mul(m)
+        i += 1
+    }
+    m
+}
+
+/// A 4x4 matrix in `CATransform3D` layout (`m[0..4]` is the first row).
+@derive(Copy, Eq)
+pub struct Matrix {
+    /// Row-major entries, as `CATransform3D`.
+    pub m: [f64; 16]
+}
+
+/// The identity matrix.
+pub const Matrix.IDENTITY: Matrix = Matrix {
+    m: [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0
+    ]
+}
+
+/// The matrix of one transform entry.
+pub fn Matrix.of(kind: TransformKind, v: f64) -> Matrix {
+    let m = Matrix.IDENTITY
+    let rad = v * (std.f64.PI / 180.0)
+    let (sin, cos) = std.f64.sin_cos(rad)
+    match kind {
+        .TranslateX => { m.m[12] = v }
+        .TranslateY => { m.m[13] = v }
+        .Scale => {
+            m.m[0] = v
+            m.m[5] = v
+        }
+        .ScaleX => { m.m[0] = v }
+        .ScaleY => { m.m[5] = v }
+        .Rotate => {
+            m.m[0] = cos
+            m.m[1] = sin
+            m.m[4] = -sin
+            m.m[5] = cos
+        }
+        .RotateX => {
+            m.m[5] = cos
+            m.m[6] = sin
+            m.m[9] = -sin
+            m.m[10] = cos
+        }
+        .RotateY => {
+            m.m[0] = cos
+            m.m[2] = -sin
+            m.m[8] = sin
+            m.m[10] = cos
+        }
+        .SkewX => { m.m[4] = std.f64.tan(rad) }
+        .SkewY => { m.m[1] = std.f64.tan(rad) }
+        .Perspective => {
+            if v != 0.0 { m.m[11] = -1.0 / v }
+        }
+        // Resolved by the core (`Transform.resolve_fractions`).
+        .TranslateXFraction | .TranslateYFraction => {}
+    }
+    m
+}
+
+/// `self * other`: apply `self`, then `other` (row vectors).
+pub fn Matrix.mul(a: Matrix, b: Matrix) -> Matrix {
+    let out: [f64; 16] = [0.0; 16]
+    let r: u64 = 0
+    while r < 4 {
+        let c: u64 = 0
+        while c < 4 {
+            let sum: f64 = 0.0
+            let k: u64 = 0
+            while k < 4 {
+                sum += a.m[r * 4u64 + k] * b.m[k * 4u64 + c]
+                k += 1
+            }
+            out[r * 4u64 + c] = sum
+            c += 1
+        }
+        r += 1
+    }
+    Matrix { m: out }
+}
+
+/// True if the matrix is a 2D affine transform (no depth, no perspective).
+pub fn Matrix.is_2d(matrix: Matrix) -> bool {
+    let m = matrix.m
+    near_zero(m[2])
+        && near_zero(m[3])
+        && near_zero(m[6])
+        && near_zero(m[7])
+        && near_zero(m[8])
+        && near_zero(m[9])
+        && near_zero(m[10] - 1.0)
+        && near_zero(m[11])
+        && near_zero(m[14])
+        && near_zero(m[15] - 1.0)
+}
+
+/// Splits the matrix into the separate properties of an Android view.
+/// Skew has no view property and is left out. `None` for degenerate
+/// matrices (a zero scale).
+pub fn Matrix.decompose(matrix: Matrix) -> Option<Decomposed> {
+    if matrix.is_2d() {
+        return .Some(matrix.decompose_2d())
+    }
+    matrix.decompose_3d()
+}
+
+priv fn Matrix.decompose_2d(matrix: Matrix) -> Decomposed {
+    let m = matrix.m
+    let (a, b, c, d) = (m[0], m[1], m[4], m[5])
+    let scale_x = std.f64.sqrt(a * a + b * b)
+    let det = a * d - b * c
+    // A mirrored matrix keeps its rotation; the flip goes to scale y.
+    let scale_y = if scale_x > 0.0 {
+        det / scale_x
+    } else {
+        std.f64.sqrt(c * c + d * d)
+    }
+    Decomposed {
+        translate: [points(m[12]), points(m[13]), points(0.0)]
+        scale: [scale_x, scale_y, 1.0]
+        rotate: [angle(0.0), angle(0.0), angle(std.f64.atan2(b, a))]
+        perspective: .None
+    }
+}
+
+/// The CSS Transforms "decomposing a 3D matrix" algorithm, with the
+/// rotation as Euler angles (X then Y then Z).
+priv fn Matrix.decompose_3d(matrix: Matrix) -> Option<Decomposed> {
+    let m = matrix.m
+    if m[15] == 0.0 { return .None }
+    let w = m[15]
+    let i: u64 = 0
+    while i < 16 {
+        m[i] /= w
+        i += 1
+    }
+    let term: f64 = 0.0
+    if m[3] != 0.0 || m[7] != 0.0 || m[11] != 0.0 {
+        // Solve rhs = p * P for the perspective row p, where P is the
+        // matrix without its perspective column; only the z term matters
+        // for a camera distance.
+        let p = m
+        p[3] = 0.0
+        p[7] = 0.0
+        p[11] = 0.0
+        p[15] = 1.0
+        let inverse = match invert(p) {
+            .Some(inv) => inv
+            .None => return .None
+        }
+        let rhs: [f64; 4] = [m[3], m[7], m[11], m[15]]
+        term = inverse[8] * rhs[0]
+            + inverse[9] * rhs[1]
+            + inverse[10] * rhs[2]
+            + inverse[11] * rhs[3]
+    }
+    // The term is `-1 / distance`.
+    let perspective: Option<bsh.geometry.Points> = if term != 0.0 { .Some(points(-1.0 / term)) } else { .None }
+    let translate: [bsh.geometry.Points; 3] = [points(m[12]), points(m[13]), points(m[14])]
+    let rows: [[f64; 3]; 3] = [
+        [m[0], m[1], m[2]],
+        [m[4], m[5], m[6]],
+        [m[8], m[9], m[10]]
+    ]
+    let scale: [f64; 3] = [0.0; 3]
+    scale[0] = vec3_len(rows[0])
+    if scale[0] == 0.0 { return .None }
+    let j: u64 = 0
+    while j < 3 {
+        rows[0][j] /= scale[0]
+        j += 1
+    }
+    let xy = vec3_dot(rows[0], rows[1])
+    j = 0
+    while j < 3 {
+        rows[1][j] -= rows[0][j] * xy
+        j += 1
+    }
+    scale[1] = vec3_len(rows[1])
+    if scale[1] == 0.0 { return .None }
+    j = 0
+    while j < 3 {
+        rows[1][j] /= scale[1]
+        j += 1
+    }
+    let xz = vec3_dot(rows[0], rows[2])
+    j = 0
+    while j < 3 {
+        rows[2][j] -= rows[0][j] * xz
+        j += 1
+    }
+    let yz = vec3_dot(rows[1], rows[2])
+    j = 0
+    while j < 3 {
+        rows[2][j] -= rows[1][j] * yz
+        j += 1
+    }
+    scale[2] = vec3_len(rows[2])
+    if scale[2] == 0.0 { return .None }
+    j = 0
+    while j < 3 {
+        rows[2][j] /= scale[2]
+        j += 1
+    }
+    let cross: [f64; 3] = [
+        rows[1][1] * rows[2][2] - rows[1][2] * rows[2][1],
+        rows[1][2] * rows[2][0] - rows[1][0] * rows[2][2],
+        rows[1][0] * rows[2][1] - rows[1][1] * rows[2][0]
+    ]
+    if vec3_dot(rows[0], cross) < 0.0 {
+        let mi: u64 = 0
+        while mi < 3 {
+            scale[mi] = -scale[mi]
+            let mj: u64 = 0
+            while mj < 3 {
+                rows[mi][mj] = -rows[mi][mj]
+                mj += 1
+            }
+            mi += 1
+        }
+    }
+    // Euler angles of the rotation rows (R = Rx * Ry * Rz in row-vector
+    // order: X applied first).
+    let ry = std.f64.asin(std.f64.clamp(-rows[0][2], -1.0, 1.0))
+    let rx: f64 = 0.0
+    let rz: f64 = 0.0
+    if std.f64.abs(std.f64.cos(ry)) > 1e-6 {
+        rx = std.f64.atan2(rows[1][2], rows[2][2])
+        rz = std.f64.atan2(rows[0][1], rows[0][0])
+    } else {
+        rx = 0.0
+        rz = std.f64.atan2(-rows[1][0], rows[1][1])
+    }
+    .Some(Decomposed {
+        translate
+        scale
+        rotate: [angle(rx), angle(ry), angle(rz)]
+        perspective
+    })
+}
+
+/// A length the matrices computed in `f64`.
+priv fn points(v: f64) -> bsh.geometry.Points { bsh.geometry.px(v.to_f32()) }
+
+/// An angle the matrices computed in `f64`.
+priv fn angle(v: f64) -> bsh.geometry.Radians { bsh.geometry.radians(v.to_f32()) }
+
+priv fn near_zero(v: f64) -> bool {
+    std.f64.abs(v) < 1e-9
+}
+
+priv fn vec3_len(v: [f64; 3]) -> f64 {
+    std.f64.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+}
+
+priv fn vec3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// The inverse of a 4x4 row-major matrix (Gauss-Jordan); `None` if singular.
+priv fn invert(m: [f64; 16]) -> Option<[f64; 16]> {
+    let a = m
+    let inv: [f64; 16] = [0.0; 16]
+    let i: u64 = 0
+    while i < 4 {
+        inv[i * 4u64 + i] = 1.0
+        i += 1
+    }
+    let col: u64 = 0
+    while col < 4 {
+        let pivot = col
+        let best = std.f64.abs(a[col * 4u64 + col]).to_bits()
+        let pivot_r = col + 1u64
+        while pivot_r < 4 {
+            let bits = std.f64.abs(a[pivot_r * 4u64 + col]).to_bits()
+            if bits >= best {
+                best = bits
+                pivot = pivot_r
+            }
+            pivot_r += 1
+        }
+        if std.f64.abs(a[pivot * 4u64 + col]) < 1e-12 { return .None }
+        let swap_k: u64 = 0
+        while swap_k < 4 {
+            let tmp = a[col * 4u64 + swap_k]
+            a[col * 4u64 + swap_k] = a[pivot * 4u64 + swap_k]
+            a[pivot * 4u64 + swap_k] = tmp
+            let tmp_inv = inv[col * 4u64 + swap_k]
+            inv[col * 4u64 + swap_k] = inv[pivot * 4u64 + swap_k]
+            inv[pivot * 4u64 + swap_k] = tmp_inv
+            swap_k += 1
+        }
+        let d = a[col * 4u64 + col]
+        let norm_k: u64 = 0
+        while norm_k < 4 {
+            a[col * 4u64 + norm_k] /= d
+            inv[col * 4u64 + norm_k] /= d
+            norm_k += 1
+        }
+        let r: u64 = 0
+        while r < 4 {
+            if r != col {
+                let f = a[r * 4u64 + col]
+                let elim_k: u64 = 0
+                while elim_k < 4 {
+                    a[r * 4u64 + elim_k] -= f * a[col * 4u64 + elim_k]
+                    inv[r * 4u64 + elim_k] -= f * inv[col * 4u64 + elim_k]
+                    elim_k += 1
+                }
+            }
+            r += 1
+        }
+        col += 1
+    }
+    .Some(inv)
+}
+
+/// A matrix split into view properties.
+@derive(Copy, Eq)
+pub struct Decomposed {
+    /// Translation along x, y and z, in points.
+    pub translate: [bsh.geometry.Points; 3]
+    /// Scale factors.
+    pub scale: [f64; 3]
+    /// Rotation around x, y and z, in radians (z clockwise on screen).
+    pub rotate: [bsh.geometry.Radians; 3]
+    /// The viewer's distance (`perspective`), `None` without perspective.
+    pub perspective: Option<bsh.geometry.Points>
+}
+
+/// CSS's `transform` (`"translateX(10px) rotate(45deg) scale(1.5)"`,
+/// `"none"`) as entries, in order: `translate()` / `translateX()` /
+/// `translateY()` (lengths, or percentages of the view's size), `scale()`
+/// / `scaleX()` / `scaleY()`, `rotate()` / `rotateZ()` / `rotateX()` /
+/// `rotateY()`, `skew()` / `skewX()` / `skewY()` (angles) and
+/// `perspective()`. `None` for anything else.
+pub fn parse_css(s: str) -> Option<Vec<TransformOp>> {
+    let out: Vec<TransformOp> = []
+    let rest = s.trim()
+    if rest == "none" { return .Some(out) }
+    while rest.len() > 0 {
+        let open = rest.find("(") catch { std.NotFound { .. } => return .None }
+        let close_rel = rest[open..].find(")") catch { std.NotFound { .. } => return .None }
+        let close = open + close_rel
+        let arg_text = rest[open + 1u64..close].clone()
+        let args: Vec<str> = []
+        for part in arg_text.split(",") { args.push(part.trim()) }
+        let name = rest[0..open].trim()
+        if !parse_function(name, args, mut out) { return .None }
+        rest = rest[close + 1u64..].clone().trim_start()
+    }
+    .Some(out)
+}
+
+/// One function of `parse_css`, pushed onto `out`.
+priv fn parse_function(name: str, args: [str], mut out: Vec<TransformOp>) -> bool {
+    let count = args.len()
+    if name == "translate" {
+        if count != 1 && count != 2 { return false }
+        let x = match translation(false, args[0]) {
+            .Some(v) => v
+            .None => return false
+        }
+        out.push(x)
+        if count == 2 {
+            let y = match translation(true, args[1]) {
+                .Some(v) => v
+                .None => return false
+            }
+            out.push(y)
+        }
+        return true
+    }
+    if name == "translateX" || name == "translateY" {
+        if count != 1 { return false }
+        let op = match translation(name == "translateY", args[0]) {
+            .Some(v) => v
+            .None => return false
+        }
+        out.push(op)
+        return true
+    }
+    if name == "scale" {
+        if count == 1 {
+            let value = match css_amount(args[0]) {
+                .Some(v) => v
+                .None => return false
+            }
+            out.push(TransformOp { kind: .Scale, value })
+            return true
+        }
+        if count == 2 {
+            let x = match css_amount(args[0]) {
+                .Some(v) => v
+                .None => return false
+            }
+            let y = match css_amount(args[1]) {
+                .Some(v) => v
+                .None => return false
+            }
+            out.push(TransformOp { kind: .ScaleX, value: x })
+            out.push(TransformOp { kind: .ScaleY, value: y })
+            return true
+        }
+        return false
+    }
+    if name == "scaleX" || name == "scaleY" || name == "rotate" || name == "rotateZ"
+        || name == "rotateX" || name == "rotateY" || name == "skewX" || name == "skewY"
+        || name == "perspective" {
+        if count != 1 { return false }
+        let kind: TransformKind = if name == "rotateZ" {
+            TransformKind.Rotate
+        } else {
+            match TransformKind.parse(name) {
+                .Some(k) => k
+                .None => return false
+            }
+        }
+        let value: f32 = if kind is .Perspective {
+            match css_length(args[0]) {
+                .Some(v) => v
+                .None => return false
+            }
+        } else if kind.is_angle() {
+            match css_angle(args[0]) {
+                .Some(v) => v
+                .None => return false
+            }
+        } else {
+            match css_amount(args[0]) {
+                .Some(v) => v
+                .None => return false
+            }
+        }
+        out.push(TransformOp { kind, value })
+        return true
+    }
+    if name == "skew" {
+        if count != 1 && count != 2 { return false }
+        let x = match css_angle(args[0]) {
+            .Some(v) => v
+            .None => return false
+        }
+        out.push(TransformOp { kind: .SkewX, value: x })
+        if count == 2 {
+            let y = match css_angle(args[1]) {
+                .Some(v) => v
+                .None => return false
+            }
+            out.push(TransformOp { kind: .SkewY, value: y })
+        }
+        return true
+    }
+    false
+}
+
+/// A translation along x (or y when `vertical`) as CSS writes one: a
+/// length (`"10px"`, `"2rem"`, `"0"`), or a percentage of the view's size.
+pub fn translation(vertical: bool, raw: str) -> Option<TransformOp> {
+    let s = raw.trim()
+    if s.ends_with("%") {
+        let n = match css_number(s[0..s.len() - 1u64]) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let kind: TransformKind = if vertical { .TranslateYFraction } else { .TranslateXFraction }
+        .Some(TransformOp { kind, value: n / 100.0 })
+    } else {
+        let n = match css_length(s) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let kind: TransformKind = if vertical { .TranslateY } else { .TranslateX }
+        .Some(TransformOp { kind, value: n })
+    }
+}
+
+/// CSS's `translate` property (`"10px"`, `"10px 50%"`, `"none"`): x, then
+/// y when given.
+pub fn parse_translate(raw: str) -> Option<Vec<TransformOp>> {
+    let s = raw.trim()
+    if s == "none" {
+        let empty: Vec<TransformOp> = []
+        return .Some(empty)
+    }
+    let parts = std.text.split_whitespace(s)
+    if parts.len() == 1 {
+        let x = match translation(false, parts[0]) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let out: Vec<TransformOp> = []
+        out.push(x)
+        return .Some(out)
+    }
+    if parts.len() == 2 {
+        let x = match translation(false, parts[0]) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let y = match translation(true, parts[1]) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let out: Vec<TransformOp> = []
+        out.push(x)
+        out.push(y)
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn one_op(op: TransformOp) -> Vec<TransformOp> {
+    let out: Vec<TransformOp> = []
+    out.push(op)
+    out
+}
+
+/// CSS's `rotate` property (`"45deg"`, `"x 90deg"`, `"none"`): a turn
+/// about the z axis, or the x, y or z axis it names.
+pub fn parse_rotate(raw: str) -> Option<Vec<TransformOp>> {
+    let s = raw.trim()
+    if s == "none" {
+        let empty: Vec<TransformOp> = []
+        return .Some(empty)
+    }
+    let parts = std.text.split_whitespace(s)
+    if parts.len() == 1 {
+        let value = match css_angle(parts[0]) {
+            .Some(v) => v
+            .None => return .None
+        }
+        return .Some(one_op(TransformOp { kind: .Rotate, value }))
+    }
+    if parts.len() == 2 {
+        let kind: TransformKind = if parts[0] == "x" {
+            TransformKind.RotateX
+        } else if parts[0] == "y" {
+            TransformKind.RotateY
+        } else if parts[0] == "z" {
+            TransformKind.Rotate
+        } else {
+            return .None
+        }
+        let value = match css_angle(parts[1]) {
+            .Some(v) => v
+            .None => return .None
+        }
+        return .Some(one_op(TransformOp { kind, value }))
+    }
+    .None
+}
+
+/// CSS's `scale` property (`"1.5"`, `"150%"`, `"1 2"`, `"none"`): one
+/// factor for both axes, or x and y.
+pub fn parse_scale(raw: str) -> Option<Vec<TransformOp>> {
+    let s = raw.trim()
+    if s == "none" {
+        let empty: Vec<TransformOp> = []
+        return .Some(empty)
+    }
+    let parts = std.text.split_whitespace(s)
+    if parts.len() == 1 {
+        let value = match css_amount(parts[0]) {
+            .Some(v) => v
+            .None => return .None
+        }
+        return .Some(one_op(TransformOp { kind: .Scale, value }))
+    }
+    if parts.len() == 2 {
+        let x = match css_amount(parts[0]) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let y = match css_amount(parts[1]) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let out: Vec<TransformOp> = []
+        out.push(TransformOp { kind: .ScaleX, value: x })
+        out.push(TransformOp { kind: .ScaleY, value: y })
+        return .Some(out)
+    }
+    .None
+}
+
+priv const REM: f32 = 16.0
+
+/// A finite `f32` parsed from `s`'s trimmed text.
+priv fn css_number(s: str) -> Option<f32> {
+    let v = try { std.num.parse_f32(s.trim())? } catch { std.Malformed { .. } => return .None }
+    if std.f32.is_finite(v) { .Some(v) } else { .None }
+}
+
+priv fn has_unit(s: str, unit: str) -> bool {
+    let ul = unit.len()
+    if s.len() < ul || !s.is_char_boundary(s.len() - ul) { return false }
+    std.text.eq_ignore_ascii_case(s[s.len() - ul..], unit)
+}
+
+/// A length in points: `4`, `4px`, `0.5rem`, `1pt` (CSS's point, 4/3 of a pixel).
+priv fn css_length(raw: str) -> Option<f32> {
+    let s = raw.trim()
+    if has_unit(s, "px") {
+        return css_number(s[0..s.len() - 2u64])
+    }
+    if has_unit(s, "pt") {
+        let n = match css_number(s[0..s.len() - 2u64]) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let v = n * 4.0 / 3.0
+        if std.f32.is_finite(v) { return .Some(v) } else { return .None }
+    }
+    if has_unit(s, "rem") {
+        let n = match css_number(s[0..s.len() - 3u64]) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let v = n * REM
+        if std.f32.is_finite(v) { return .Some(v) } else { return .None }
+    }
+    css_number(s)
+}
+
+/// An angle in degrees: `45deg`, `0.5turn`, `1rad`, `100grad`, `0`.
+priv fn css_angle(raw: str) -> Option<f32> {
+    let s = raw.trim()
+    if has_unit(s, "deg") {
+        return css_number(s[0..s.len() - 3u64])
+    }
+    if has_unit(s, "grad") {
+        let n = match css_number(s[0..s.len() - 4u64]) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let v = n * 0.9
+        if std.f32.is_finite(v) { return .Some(v) } else { return .None }
+    }
+    if has_unit(s, "rad") {
+        let n = match css_number(s[0..s.len() - 3u64]) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let v = n * (180.0 / std.f32.PI)
+        if std.f32.is_finite(v) { return .Some(v) } else { return .None }
+    }
+    if has_unit(s, "turn") {
+        let n = match css_number(s[0..s.len() - 4u64]) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let v = n * 360.0
+        if std.f32.is_finite(v) { return .Some(v) } else { return .None }
+    }
+    match css_number(s) {
+        .Some(v) if v == 0.0 => .Some(v)
+        .Some(_) => .None
+        .None => .None
+    }
+}
+
+/// A number or a percentage, as a factor: `1.2`, `120%`.
+priv fn css_amount(raw: str) -> Option<f32> {
+    let s = raw.trim()
+    if s.ends_with("%") {
+        let n = match css_number(s[0..s.len() - 1u64]) {
+            .Some(v) => v
+            .None => return .None
+        }
+        .Some(n / 100.0)
+    } else {
+        css_number(s)
+    }
+}
+
+priv fn close(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) < 1e-6
+}
+
+/// Equal up to `f32`'s precision.
+priv fn near(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 1e-3
+}
+
+priv fn radians_to_degrees(v: f32) -> f32 {
+    v * (180.0 / std.f32.PI)
+}
+
+priv fn ops_eq(got: Option<Vec<TransformOp>>, want: [(TransformKind, f32)]) -> bool {
+    let parsed = match got {
+        .Some(v) => v
+        .None => return false
+    }
+    if parsed.len() != want.len() { return false }
+    let i: u64 = 0
+    while i < want.len() {
+        let pair = want[i]
+        if parsed[i].kind != pair.0 || parsed[i].value != pair.1 { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn list(ops: [(TransformKind, f32)]) -> Transform {
+    let t = Transform.IDENTITY
+    for (kind, value) in ops {
+        let pushed = t.push(kind, value)
+        assert pushed.is_some()
+    }
+    t
+}
+
+/// Applies a matrix to a point (row vector).
+priv fn apply(m: Matrix, x: f64, y: f64) -> (f64, f64) {
+    let a = m.m
+    let w = x * a[3] + y * a[7] + a[15]
+    (
+        (x * a[0] + y * a[4] + a[12]) / w,
+        (x * a[1] + y * a[5] + a[13]) / w
+    )
+}
+
+test "css transforms parse as a browser reads them" {
+    assert ops_eq(
+        parse_css("translateX(10px) rotate(45deg) scale(1.5)"),
+        [
+            (TransformKind.TranslateX, 10.0),
+            (TransformKind.Rotate, 45.0),
+            (TransformKind.Scale, 1.5)
+        ]
+    )
+    assert ops_eq(
+        parse_css("translate(50%, 2rem) skew(10deg) perspective(800px) rotateY(0.25turn)"),
+        [
+            (TransformKind.TranslateXFraction, 0.5),
+            (TransformKind.TranslateY, 32.0),
+            (TransformKind.SkewX, 10.0),
+            (TransformKind.Perspective, 800.0),
+            (TransformKind.RotateY, 90.0)
+        ]
+    )
+    assert ops_eq(
+        parse_css("scale(1, 2)"),
+        [(TransformKind.ScaleX, 1.0), (TransformKind.ScaleY, 2.0)]
+    )
+    let none_ops: [(TransformKind, f32)] = []
+    assert ops_eq(parse_css("none"), none_ops)
+    // What NSH does not do is rejected, never read another way.
+    assert parse_css("matrix(1, 0, 0, 1, 0, 0)").is_none()
+    assert parse_css("rotate(45)").is_none()
+    assert parse_css("translateX(10px").is_none()
+    assert ops_eq(
+        parse_translate("10px 50%"),
+        [(TransformKind.TranslateX, 10.0), (TransformKind.TranslateYFraction, 0.5)]
+    )
+    assert ops_eq(parse_rotate("x 90deg"), [(TransformKind.RotateX, 90.0)])
+    assert ops_eq(parse_rotate("45deg"), [(TransformKind.Rotate, 45.0)])
+    assert ops_eq(parse_scale("150%"), [(TransformKind.Scale, 1.5)])
+    assert ops_eq(
+        parse_scale("1 2"),
+        [(TransformKind.ScaleX, 1.0), (TransformKind.ScaleY, 2.0)]
+    )
+}
+
+test "lists apply right to left like CSS" {
+    // translateX(50) rotate(90deg): rotate first, then move right.
+    let m1 = list([
+        (TransformKind.TranslateX, 50.0),
+        (TransformKind.Rotate, 90.0)
+    ]).matrix({ _ => .None })
+    let (x1, y1) = apply(m1, 10.0, 0.0)
+    // (10, 0) rotated 90 degrees clockwise (y down) is (0, 10), then moved by 50.
+    assert close(x1, 50.0) && close(y1, 10.0)
+    // The other order moves first, then rotates around the origin.
+    let m2 = list([
+        (TransformKind.Rotate, 90.0),
+        (TransformKind.TranslateX, 50.0)
+    ]).matrix({ _ => .None })
+    let (x2, y2) = apply(m2, 10.0, 0.0)
+    assert close(x2, 0.0) && close(y2, 60.0)
+}
+
+test "overrides replace entries" {
+    let t = list([(TransformKind.TranslateY, 5.0)])
+    let m = t.matrix({ i => if i == 0 { .Some(20.0) } else { .None } })
+    assert close(m.m[13], 20.0)
+}
+
+test "decomposes 2d and 3d" {
+    let t1 = list([
+        (TransformKind.TranslateX, 12.0),
+        (TransformKind.Rotate, 135.0),
+        (TransformKind.Scale, 2.0)
+    ])
+    let .Some(d1) = t1.matrix({ _ => .None }).decompose() else {
+        assert false
+        return
+    }
+    assert near(d1.translate[0].value, 12.0)
+    assert close(d1.scale[0], 2.0) && close(d1.scale[1], 2.0)
+    assert near(radians_to_degrees(d1.rotate[2].value), 135.0)
+
+    let t2 = list([
+        (TransformKind.Perspective, 800.0),
+        (TransformKind.RotateY, 30.0)
+    ])
+    let .Some(d2) = t2.matrix({ _ => .None }).decompose() else {
+        assert false
+        return
+    }
+    assert near(radians_to_degrees(d2.rotate[1].value), 30.0)
+    let distance = match d2.perspective {
+        .Some(v) => v
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert near(distance.value, 800.0)
+
+    let t3 = list([(TransformKind.RotateX, -40.0)])
+    let .Some(d3) = t3.matrix({ _ => .None }).decompose() else {
+        assert false
+        return
+    }
+    assert near(radians_to_degrees(d3.rotate[0].value), -40.0)
+    let zero = list([(TransformKind.Scale, 0.0)])
+    assert zero.matrix({ _ => .None }).decompose().is_some()
+}
+
+test "identity detection" {
+    assert Transform.IDENTITY.is_identity()
+    assert list([(TransformKind.Scale, 1.0)]).is_identity()
+    assert !list([(TransformKind.SkewX, 10.0)]).is_identity()
+}
+
+test "fractions resolve against the view size and lent entries keep style positions" {
+    let t = Transform.IDENTITY
+    assert t.push(TransformKind.Scale, 2.0) == .Some(0u8)
+    assert t.push_lent(TransformKind.TranslateX, 10.0) == .Some(1u8)
+    assert t.own_position(0) == .Some(0)
+    assert t.own_position(1) == .None
+
+    let anim: [Option<f32>; 16] = [.None; 16]
+    anim[0] = .Some(3.0)
+    let ops = t.animated_ops(anim)
+    assert ops.len() == 2
+    assert ops[0].value == 3.0 && ops[1].value == 10.0
+
+    let m = t.matrix({ i => if i == 0 { .Some(3.0) } else { .None } })
+    assert close(m.m[0], 3.0)
+
+    let fraction = list([
+        (TransformKind.TranslateXFraction, 0.5),
+        (TransformKind.TranslateYFraction, 0.5)
+    ])
+    assert fraction.has_fractions()
+    let resolved = fraction.resolve_fractions(bsh.geometry.size(200.0, 100.0))
+    assert !resolved.has_fractions()
+    let rops = resolved.ops()
+    assert rops[0].kind == .TranslateX && near(rops[0].value, 100.0)
+    assert rops[1].kind == .TranslateY && near(rops[1].value, 50.0)
+}

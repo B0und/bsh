@@ -1,0 +1,1278 @@
+/// Typed units and lengths ported from `nsh_core::geometry::units` and
+/// `nsh_core::geometry::length`.
+///
+/// A length is never a bare `f32`: [`Points`] is the density-independent
+/// unit Native Shell lays out in (iOS / macOS points, Android dp, CSS `px`
+/// on the web, DIPs on Windows), [`Rems`] resolves against a root font size,
+/// and [`Percentage`] is a fraction of a whole (`0.5` is 50%). Angles are
+/// [`Radians`], and device pixels exist only at platform boundaries as
+/// [`DevicePixels`] (rounded) or [`ScaledPixels`] (unrounded).
+///
+/// Blood has no operator overloading, so the Rust operators map to methods:
+/// `add`, `sub`, `neg`, `mul`, `div` (by `f32`), `ratio` (unit / unit) and
+/// the mutating `add_assign`, `sub_assign`, `mul_assign`, `div_assign`.
+namespace bsh.geometry
+
+/// A value that can be zero.
+pub trait IsZero {
+    /// Whether the value is zero.
+    fn is_zero(v: Self) -> bool;
+}
+
+/// A value that can be halved (the center of a bounds).
+pub trait Half {
+    /// Half the value.
+    fn half(v: Self) -> Self;
+}
+
+impl Half for f32 {
+    fn half(v: Self) -> Self {
+        v / 2.0
+    }
+}
+
+impl Half for i32 {
+    fn half(v: Self) -> Self {
+        v / 2
+    }
+}
+
+/// A length in points, the unit Native Shell lays out in (GPUI's `Pixels`):
+/// the platform's density-independent unit (iOS / macOS points, Android dp,
+/// CSS `px` on the web, DIPs on Windows). Style strings' `px` and bare
+/// numbers are points. Device pixels are [`DevicePixels`] / [`ScaledPixels`],
+/// met only where a platform draws or reports them.
+@repr(transparent)
+@derive(Copy, Eq, Hash, std.Default)
+pub struct Points {
+    /// The length in points.
+    pub value: f32
+}
+
+/// The origin, zero points.
+pub const Points.ZERO: Points = Points { value: 0.0 }
+
+pub fn Points.new(value: f32) -> Points {
+    Points { value }
+}
+
+pub fn Points.from_f32(value: f32) -> Points {
+    Points { value }
+}
+
+/// The value as a bare `f32`, for a platform API or an encoder.
+pub fn Points.as_f32(value: Points) -> f32 {
+    value.value
+}
+
+pub fn Points.add(value: Points, other: Points) -> Points {
+    Points { value: value.value + other.value }
+}
+
+pub fn Points.sub(value: Points, other: Points) -> Points {
+    Points { value: value.value - other.value }
+}
+
+pub fn Points.neg(value: Points) -> Points {
+    Points { value: -value.value }
+}
+
+pub fn Points.mul(value: Points, factor: f32) -> Points {
+    Points { value: value.value * factor }
+}
+
+pub fn Points.div(value: Points, factor: f32) -> Points {
+    Points { value: value.value / factor }
+}
+
+/// The ratio of two point lengths.
+pub fn Points.ratio(value: Points, other: Points) -> f32 {
+    value.value / other.value
+}
+
+pub fn Points.add_assign(mut value: Points, other: Points) {
+    value.value += other.value
+}
+
+pub fn Points.sub_assign(mut value: Points, other: Points) {
+    value.value -= other.value
+}
+
+pub fn Points.mul_assign(mut value: Points, factor: f32) {
+    value.value *= factor
+}
+
+pub fn Points.div_assign(mut value: Points, factor: f32) {
+    value.value /= factor
+}
+
+/// The absolute value.
+pub fn Points.abs(value: Points) -> Points {
+    Points { value: std.f32.abs(value.value) }
+}
+
+/// The smaller of two values.
+pub fn Points.min(value: Points, other: Points) -> Points {
+    Points { value: std.f32.min(value.value, other.value) }
+}
+
+/// The larger of two values.
+pub fn Points.max(value: Points, other: Points) -> Points {
+    Points { value: std.f32.max(value.value, other.value) }
+}
+
+/// The value within `min..=max`.
+pub fn Points.clamp(value: Points, min: Points, max: Points) -> Points {
+    Points { value: std.f32.clamp(value.value, min.value, max.value) }
+}
+
+/// Rounded down.
+pub fn Points.floor(value: Points) -> Points {
+    Points { value: std.f32.floor(value.value) }
+}
+
+/// Rounded to the nearest whole value.
+pub fn Points.round(value: Points) -> Points {
+    Points { value: std.f32.round(value.value) }
+}
+
+/// Rounded up.
+pub fn Points.ceil(value: Points) -> Points {
+    Points { value: std.f32.ceil(value.value) }
+}
+
+/// Whether the value is neither infinite nor NaN.
+pub fn Points.is_finite(value: Points) -> bool {
+    std.f32.is_finite(value.value)
+}
+
+/// Whether the value is NaN.
+pub fn Points.is_nan(value: Points) -> bool {
+    std.f32.is_nan(value.value)
+}
+
+/// In device pixels at `scale_factor` device pixels per point,
+/// rounded to the nearest pixel.
+pub fn Points.to_device_pixels(value: Points, scale_factor: f32) -> DevicePixels {
+    DevicePixels { value: std.f32.round(value.value * scale_factor).to_i32() }
+}
+
+/// Scaled by `scale_factor` device pixels per point, unrounded (a
+/// fractional device position).
+pub fn Points.scale(value: Points, scale_factor: f32) -> ScaledPixels {
+    ScaledPixels { value: value.value * scale_factor }
+}
+
+/// In rems of `rem_size`.
+pub fn Points.to_rems(value: Points, rem_size: Points) -> Rems {
+    Rems { value: value.value / rem_size.value }
+}
+
+/// Whether the length is zero.
+pub fn Points.is_zero(value: Points) -> bool {
+    value.value == 0.0
+}
+
+/// Half the length.
+pub fn Points.half(value: Points) -> Points {
+    Points { value: value.value / 2.0 }
+}
+
+impl IsZero for Points {
+    fn is_zero(v: Self) -> bool {
+        v.value == 0.0
+    }
+}
+
+impl Half for Points {
+    fn half(v: Self) -> Self {
+        Points { value: v.value / 2.0 }
+    }
+}
+
+impl std.Show for Points {
+    fn show(x: Self, mut s: str) {
+        s.push_f32_shortest(x.value)
+        s.push("pt")
+    }
+}
+
+/// `points` points. The name is GPUI's and CSS's: a CSS `px` is a point.
+pub fn px(points: f32) -> Points {
+    Points { value: points }
+}
+
+/// The points of one rem in Native Shell's style strings and Tailwind's
+/// default theme (CSS's 16px).
+pub const REM_SIZE: Points = Points { value: 16.0 }
+
+/// A length in rems: multiples of a root font size (16 points in style
+/// strings, [`REM_SIZE`]).
+@repr(transparent)
+@derive(Copy, Eq, Hash, std.Default)
+pub struct Rems {
+    /// The length in rems.
+    pub value: f32
+}
+
+/// Zero rems.
+pub const Rems.ZERO: Rems = Rems { value: 0.0 }
+
+pub fn Rems.new(value: f32) -> Rems {
+    Rems { value }
+}
+
+pub fn Rems.from_f32(value: f32) -> Rems {
+    Rems { value }
+}
+
+/// The value as a bare `f32`, for a platform API or an encoder.
+pub fn Rems.as_f32(value: Rems) -> f32 {
+    value.value
+}
+
+pub fn Rems.add(value: Rems, other: Rems) -> Rems {
+    Rems { value: value.value + other.value }
+}
+
+pub fn Rems.sub(value: Rems, other: Rems) -> Rems {
+    Rems { value: value.value - other.value }
+}
+
+pub fn Rems.neg(value: Rems) -> Rems {
+    Rems { value: -value.value }
+}
+
+pub fn Rems.mul(value: Rems, factor: f32) -> Rems {
+    Rems { value: value.value * factor }
+}
+
+pub fn Rems.div(value: Rems, factor: f32) -> Rems {
+    Rems { value: value.value / factor }
+}
+
+/// The ratio of two rem lengths.
+pub fn Rems.ratio(value: Rems, other: Rems) -> f32 {
+    value.value / other.value
+}
+
+pub fn Rems.add_assign(mut value: Rems, other: Rems) {
+    value.value += other.value
+}
+
+pub fn Rems.sub_assign(mut value: Rems, other: Rems) {
+    value.value -= other.value
+}
+
+pub fn Rems.mul_assign(mut value: Rems, factor: f32) {
+    value.value *= factor
+}
+
+pub fn Rems.div_assign(mut value: Rems, factor: f32) {
+    value.value /= factor
+}
+
+/// The absolute value.
+pub fn Rems.abs(value: Rems) -> Rems {
+    Rems { value: std.f32.abs(value.value) }
+}
+
+/// The smaller of two values.
+pub fn Rems.min(value: Rems, other: Rems) -> Rems {
+    Rems { value: std.f32.min(value.value, other.value) }
+}
+
+/// The larger of two values.
+pub fn Rems.max(value: Rems, other: Rems) -> Rems {
+    Rems { value: std.f32.max(value.value, other.value) }
+}
+
+/// The value within `min..=max`.
+pub fn Rems.clamp(value: Rems, min: Rems, max: Rems) -> Rems {
+    Rems { value: std.f32.clamp(value.value, min.value, max.value) }
+}
+
+/// Rounded down.
+pub fn Rems.floor(value: Rems) -> Rems {
+    Rems { value: std.f32.floor(value.value) }
+}
+
+/// Rounded to the nearest whole value.
+pub fn Rems.round(value: Rems) -> Rems {
+    Rems { value: std.f32.round(value.value) }
+}
+
+/// Rounded up.
+pub fn Rems.ceil(value: Rems) -> Rems {
+    Rems { value: std.f32.ceil(value.value) }
+}
+
+/// Whether the value is neither infinite nor NaN.
+pub fn Rems.is_finite(value: Rems) -> bool {
+    std.f32.is_finite(value.value)
+}
+
+/// Whether the value is NaN.
+pub fn Rems.is_nan(value: Rems) -> bool {
+    std.f32.is_nan(value.value)
+}
+
+/// In points, with a rem of `rem_size`.
+pub fn Rems.to_points(value: Rems, rem_size: Points) -> Points {
+    Points { value: value.value * rem_size.value }
+}
+
+/// Whether the length is zero.
+pub fn Rems.is_zero(value: Rems) -> bool {
+    value.value == 0.0
+}
+
+/// Half the length.
+pub fn Rems.half(value: Rems) -> Rems {
+    Rems { value: value.value / 2.0 }
+}
+
+impl IsZero for Rems {
+    fn is_zero(v: Self) -> bool {
+        v.value == 0.0
+    }
+}
+
+impl Half for Rems {
+    fn half(v: Self) -> Self {
+        Rems { value: v.value / 2.0 }
+    }
+}
+
+impl std.Show for Rems {
+    fn show(x: Self, mut s: str) {
+        s.push_f32_shortest(x.value)
+        s.push("rem")
+    }
+}
+
+/// `rems` rems.
+pub fn rems(rems: f32) -> Rems {
+    Rems { value: rems }
+}
+
+/// A fraction of a whole: `0.5` is 50%, `1.0` all of it. Native Shell keeps
+/// CSS percentages as fractions everywhere (styles, gradients, transform
+/// origins). Values outside `0..=1` are taken (a gradient stop at 150%, a
+/// `-50%` translation).
+@repr(transparent)
+@derive(Copy, Eq, Hash, std.Default)
+pub struct Percentage {
+    /// The fraction of a whole.
+    pub value: f32
+}
+
+/// Zero percent.
+pub const Percentage.ZERO: Percentage = Percentage { value: 0.0 }
+
+pub fn Percentage.new(value: f32) -> Percentage {
+    Percentage { value }
+}
+
+pub fn Percentage.from_f32(value: f32) -> Percentage {
+    Percentage { value }
+}
+
+/// The value as a bare `f32`, for a platform API or an encoder.
+pub fn Percentage.as_f32(value: Percentage) -> f32 {
+    value.value
+}
+
+pub fn Percentage.add(value: Percentage, other: Percentage) -> Percentage {
+    Percentage { value: value.value + other.value }
+}
+
+pub fn Percentage.sub(value: Percentage, other: Percentage) -> Percentage {
+    Percentage { value: value.value - other.value }
+}
+
+pub fn Percentage.neg(value: Percentage) -> Percentage {
+    Percentage { value: -value.value }
+}
+
+pub fn Percentage.mul(value: Percentage, factor: f32) -> Percentage {
+    Percentage { value: value.value * factor }
+}
+
+pub fn Percentage.div(value: Percentage, factor: f32) -> Percentage {
+    Percentage { value: value.value / factor }
+}
+
+/// The ratio of two fractions.
+pub fn Percentage.ratio(value: Percentage, other: Percentage) -> f32 {
+    value.value / other.value
+}
+
+pub fn Percentage.add_assign(mut value: Percentage, other: Percentage) {
+    value.value += other.value
+}
+
+pub fn Percentage.sub_assign(mut value: Percentage, other: Percentage) {
+    value.value -= other.value
+}
+
+pub fn Percentage.mul_assign(mut value: Percentage, factor: f32) {
+    value.value *= factor
+}
+
+pub fn Percentage.div_assign(mut value: Percentage, factor: f32) {
+    value.value /= factor
+}
+
+/// The absolute value.
+pub fn Percentage.abs(value: Percentage) -> Percentage {
+    Percentage { value: std.f32.abs(value.value) }
+}
+
+/// The smaller of two values.
+pub fn Percentage.min(value: Percentage, other: Percentage) -> Percentage {
+    Percentage { value: std.f32.min(value.value, other.value) }
+}
+
+/// The larger of two values.
+pub fn Percentage.max(value: Percentage, other: Percentage) -> Percentage {
+    Percentage { value: std.f32.max(value.value, other.value) }
+}
+
+/// The value within `min..=max`.
+pub fn Percentage.clamp(value: Percentage, min: Percentage, max: Percentage) -> Percentage {
+    Percentage { value: std.f32.clamp(value.value, min.value, max.value) }
+}
+
+/// Rounded down.
+pub fn Percentage.floor(value: Percentage) -> Percentage {
+    Percentage { value: std.f32.floor(value.value) }
+}
+
+/// Rounded to the nearest whole value.
+pub fn Percentage.round(value: Percentage) -> Percentage {
+    Percentage { value: std.f32.round(value.value) }
+}
+
+/// Rounded up.
+pub fn Percentage.ceil(value: Percentage) -> Percentage {
+    Percentage { value: std.f32.ceil(value.value) }
+}
+
+/// Whether the value is neither infinite nor NaN.
+pub fn Percentage.is_finite(value: Percentage) -> bool {
+    std.f32.is_finite(value.value)
+}
+
+/// Whether the value is NaN.
+pub fn Percentage.is_nan(value: Percentage) -> bool {
+    std.f32.is_nan(value.value)
+}
+
+/// This fraction of `whole`.
+pub fn Percentage.of(value: Percentage, whole: Points) -> Points {
+    Points { value: value.value * whole.value }
+}
+
+/// Whether the fraction is zero.
+pub fn Percentage.is_zero(value: Percentage) -> bool {
+    value.value == 0.0
+}
+
+/// Half the fraction.
+pub fn Percentage.half(value: Percentage) -> Percentage {
+    Percentage { value: value.value / 2.0 }
+}
+
+impl IsZero for Percentage {
+    fn is_zero(v: Self) -> bool {
+        v.value == 0.0
+    }
+}
+
+impl Half for Percentage {
+    fn half(v: Self) -> Self {
+        Percentage { value: v.value / 2.0 }
+    }
+}
+
+impl std.Show for Percentage {
+    fn show(x: Self, mut s: str) {
+        s.push_f32_shortest(x.value * 100.0)
+        s.push("%")
+    }
+}
+
+/// `value` as a fraction of a whole (`percentage(0.5)` is 50%).
+pub fn percentage(value: f32) -> Percentage {
+    Percentage { value }
+}
+
+/// An angle in radians. Which way it turns and where 0 points is the
+/// API's that takes it (CSS: 0 points up, clockwise). [`deg`], [`turn`]
+/// and [`grad`] make one from CSS's other angle units.
+@repr(transparent)
+@derive(Copy, Eq, Hash, std.Default)
+pub struct Radians {
+    /// The angle in radians.
+    pub value: f32
+}
+
+/// Zero radians.
+pub const Radians.ZERO: Radians = Radians { value: 0.0 }
+
+pub fn Radians.new(value: f32) -> Radians {
+    Radians { value }
+}
+
+pub fn Radians.from_f32(value: f32) -> Radians {
+    Radians { value }
+}
+
+/// A fraction of a full turn (`Radians.from_percentage(percentage(0.25))`
+/// is a quarter turn), as in GPUI.
+pub fn Radians.from_percentage(value: Percentage) -> Radians {
+    Radians { value: value.value * std.f32.TAU }
+}
+
+/// The value as a bare `f32`, for a platform API or an encoder.
+pub fn Radians.as_f32(value: Radians) -> f32 {
+    value.value
+}
+
+pub fn Radians.add(value: Radians, other: Radians) -> Radians {
+    Radians { value: value.value + other.value }
+}
+
+pub fn Radians.sub(value: Radians, other: Radians) -> Radians {
+    Radians { value: value.value - other.value }
+}
+
+pub fn Radians.neg(value: Radians) -> Radians {
+    Radians { value: -value.value }
+}
+
+pub fn Radians.mul(value: Radians, factor: f32) -> Radians {
+    Radians { value: value.value * factor }
+}
+
+pub fn Radians.div(value: Radians, factor: f32) -> Radians {
+    Radians { value: value.value / factor }
+}
+
+/// The ratio of two angles.
+pub fn Radians.ratio(value: Radians, other: Radians) -> f32 {
+    value.value / other.value
+}
+
+pub fn Radians.add_assign(mut value: Radians, other: Radians) {
+    value.value += other.value
+}
+
+pub fn Radians.sub_assign(mut value: Radians, other: Radians) {
+    value.value -= other.value
+}
+
+pub fn Radians.mul_assign(mut value: Radians, factor: f32) {
+    value.value *= factor
+}
+
+pub fn Radians.div_assign(mut value: Radians, factor: f32) {
+    value.value /= factor
+}
+
+/// The absolute value.
+pub fn Radians.abs(value: Radians) -> Radians {
+    Radians { value: std.f32.abs(value.value) }
+}
+
+/// The smaller of two values.
+pub fn Radians.min(value: Radians, other: Radians) -> Radians {
+    Radians { value: std.f32.min(value.value, other.value) }
+}
+
+/// The larger of two values.
+pub fn Radians.max(value: Radians, other: Radians) -> Radians {
+    Radians { value: std.f32.max(value.value, other.value) }
+}
+
+/// The value within `min..=max`.
+pub fn Radians.clamp(value: Radians, min: Radians, max: Radians) -> Radians {
+    Radians { value: std.f32.clamp(value.value, min.value, max.value) }
+}
+
+/// Rounded down.
+pub fn Radians.floor(value: Radians) -> Radians {
+    Radians { value: std.f32.floor(value.value) }
+}
+
+/// Rounded to the nearest whole value.
+pub fn Radians.round(value: Radians) -> Radians {
+    Radians { value: std.f32.round(value.value) }
+}
+
+/// Rounded up.
+pub fn Radians.ceil(value: Radians) -> Radians {
+    Radians { value: std.f32.ceil(value.value) }
+}
+
+/// Whether the value is neither infinite nor NaN.
+pub fn Radians.is_finite(value: Radians) -> bool {
+    std.f32.is_finite(value.value)
+}
+
+/// Whether the value is NaN.
+pub fn Radians.is_nan(value: Radians) -> bool {
+    std.f32.is_nan(value.value)
+}
+
+/// In degrees.
+pub fn Radians.to_degrees(value: Radians) -> f32 {
+    value.value * (180.0 / std.f32.PI)
+}
+
+/// In whole turns.
+pub fn Radians.to_turns(value: Radians) -> f32 {
+    value.value / std.f32.TAU
+}
+
+/// The sine and cosine.
+pub fn Radians.sin_cos(value: Radians) -> (f32, f32) {
+    std.f32.sin_cos(value.value)
+}
+
+/// Whether the angle is zero.
+pub fn Radians.is_zero(value: Radians) -> bool {
+    value.value == 0.0
+}
+
+/// Half the angle.
+pub fn Radians.half(value: Radians) -> Radians {
+    Radians { value: value.value / 2.0 }
+}
+
+impl IsZero for Radians {
+    fn is_zero(v: Self) -> bool {
+        v.value == 0.0
+    }
+}
+
+impl Half for Radians {
+    fn half(v: Self) -> Self {
+        Radians { value: v.value / 2.0 }
+    }
+}
+
+impl std.Show for Radians {
+    fn show(x: Self, mut s: str) {
+        s.push_f32_shortest(x.value)
+        s.push("rad")
+    }
+}
+
+/// `value` radians.
+pub fn radians(value: f32) -> Radians {
+    Radians { value }
+}
+
+/// `degrees` degrees, in radians (CSS `deg`).
+pub fn deg(degrees: f32) -> Radians {
+    Radians { value: degrees * (std.f32.PI / 180.0) }
+}
+
+/// `turns` whole turns, in radians (CSS `turn`).
+pub fn turn(turns: f32) -> Radians {
+    Radians { value: turns * std.f32.TAU }
+}
+
+/// `gradians` gradians, in radians: 400 to a turn (CSS `grad`).
+pub fn grad(gradians: f32) -> Radians {
+    Radians { value: gradians * (std.f32.PI / 200.0) }
+}
+
+/// Physical pixels of a display: what a platform's bitmaps, swap chains
+/// and pointer events in pixels count. Native Shell's own values are
+/// [`Points`]; conversions happen at the platform boundary, with the
+/// surface's scale factor.
+@repr(transparent)
+@derive(Copy, Eq, Ord, Hash, std.Default)
+pub struct DevicePixels {
+    /// The pixel count.
+    pub value: i32
+}
+
+pub fn DevicePixels.new(value: i32) -> DevicePixels {
+    DevicePixels { value }
+}
+
+pub fn DevicePixels.from_i32(value: i32) -> DevicePixels {
+    DevicePixels { value }
+}
+
+/// The value as a bare `i32`, for a platform API or an encoder.
+pub fn DevicePixels.as_i32(value: DevicePixels) -> i32 {
+    value.value
+}
+
+pub fn DevicePixels.add(value: DevicePixels, other: DevicePixels) -> DevicePixels {
+    DevicePixels { value: value.value + other.value }
+}
+
+pub fn DevicePixels.sub(value: DevicePixels, other: DevicePixels) -> DevicePixels {
+    DevicePixels { value: value.value - other.value }
+}
+
+/// In points at `scale_factor` device pixels per point.
+pub fn DevicePixels.to_points(value: DevicePixels, scale_factor: f32) -> Points {
+    Points { value: value.value.to_f32() / scale_factor }
+}
+
+/// Whether the pixel count is zero.
+pub fn DevicePixels.is_zero(value: DevicePixels) -> bool {
+    value.value == 0
+}
+
+/// Half the pixel count (the integer half, as Rust's `i32 / 2`).
+pub fn DevicePixels.half(value: DevicePixels) -> DevicePixels {
+    DevicePixels { value: value.value / 2 }
+}
+
+impl IsZero for DevicePixels {
+    fn is_zero(v: Self) -> bool {
+        v.value == 0
+    }
+}
+
+impl Half for DevicePixels {
+    fn half(v: Self) -> Self {
+        DevicePixels { value: v.value / 2 }
+    }
+}
+
+impl std.Show for DevicePixels {
+    fn show(x: Self, mut s: str) {
+        s.push_i64(x.value.to_i64())
+        s.push("px (device)")
+    }
+}
+
+/// Points scaled to device pixels without rounding: a fractional device
+/// position, as a platform draws at ([`Points::scale`]).
+@repr(transparent)
+@derive(Copy, Eq, Hash, std.Default)
+pub struct ScaledPixels {
+    /// The fractional pixel count.
+    pub value: f32
+}
+
+/// Zero scaled pixels.
+pub const ScaledPixels.ZERO: ScaledPixels = ScaledPixels { value: 0.0 }
+
+pub fn ScaledPixels.new(value: f32) -> ScaledPixels {
+    ScaledPixels { value }
+}
+
+pub fn ScaledPixels.from_f32(value: f32) -> ScaledPixels {
+    ScaledPixels { value }
+}
+
+/// The value as a bare `f32`, for a platform API or an encoder.
+pub fn ScaledPixels.as_f32(value: ScaledPixels) -> f32 {
+    value.value
+}
+
+pub fn ScaledPixels.add(value: ScaledPixels, other: ScaledPixels) -> ScaledPixels {
+    ScaledPixels { value: value.value + other.value }
+}
+
+pub fn ScaledPixels.sub(value: ScaledPixels, other: ScaledPixels) -> ScaledPixels {
+    ScaledPixels { value: value.value - other.value }
+}
+
+pub fn ScaledPixels.neg(value: ScaledPixels) -> ScaledPixels {
+    ScaledPixels { value: -value.value }
+}
+
+pub fn ScaledPixels.mul(value: ScaledPixels, factor: f32) -> ScaledPixels {
+    ScaledPixels { value: value.value * factor }
+}
+
+pub fn ScaledPixels.div(value: ScaledPixels, factor: f32) -> ScaledPixels {
+    ScaledPixels { value: value.value / factor }
+}
+
+/// The ratio of two fractional pixel lengths.
+pub fn ScaledPixels.ratio(value: ScaledPixels, other: ScaledPixels) -> f32 {
+    value.value / other.value
+}
+
+pub fn ScaledPixels.add_assign(mut value: ScaledPixels, other: ScaledPixels) {
+    value.value += other.value
+}
+
+pub fn ScaledPixels.sub_assign(mut value: ScaledPixels, other: ScaledPixels) {
+    value.value -= other.value
+}
+
+pub fn ScaledPixels.mul_assign(mut value: ScaledPixels, factor: f32) {
+    value.value *= factor
+}
+
+pub fn ScaledPixels.div_assign(mut value: ScaledPixels, factor: f32) {
+    value.value /= factor
+}
+
+/// The absolute value.
+pub fn ScaledPixels.abs(value: ScaledPixels) -> ScaledPixels {
+    ScaledPixels { value: std.f32.abs(value.value) }
+}
+
+/// The smaller of two values.
+pub fn ScaledPixels.min(value: ScaledPixels, other: ScaledPixels) -> ScaledPixels {
+    ScaledPixels { value: std.f32.min(value.value, other.value) }
+}
+
+/// The larger of two values.
+pub fn ScaledPixels.max(value: ScaledPixels, other: ScaledPixels) -> ScaledPixels {
+    ScaledPixels { value: std.f32.max(value.value, other.value) }
+}
+
+/// The value within `min..=max`.
+pub fn ScaledPixels.clamp(value: ScaledPixels, min: ScaledPixels, max: ScaledPixels) -> ScaledPixels {
+    ScaledPixels { value: std.f32.clamp(value.value, min.value, max.value) }
+}
+
+/// Rounded down.
+pub fn ScaledPixels.floor(value: ScaledPixels) -> ScaledPixels {
+    ScaledPixels { value: std.f32.floor(value.value) }
+}
+
+/// Rounded to the nearest whole value.
+pub fn ScaledPixels.round(value: ScaledPixels) -> ScaledPixels {
+    ScaledPixels { value: std.f32.round(value.value) }
+}
+
+/// Rounded up.
+pub fn ScaledPixels.ceil(value: ScaledPixels) -> ScaledPixels {
+    ScaledPixels { value: std.f32.ceil(value.value) }
+}
+
+/// Whether the value is neither infinite nor NaN.
+pub fn ScaledPixels.is_finite(value: ScaledPixels) -> bool {
+    std.f32.is_finite(value.value)
+}
+
+/// Whether the value is NaN.
+pub fn ScaledPixels.is_nan(value: ScaledPixels) -> bool {
+    std.f32.is_nan(value.value)
+}
+
+/// Rounded to whole device pixels.
+pub fn ScaledPixels.to_device_pixels(value: ScaledPixels) -> DevicePixels {
+    DevicePixels { value: std.f32.round(value.value).to_i32() }
+}
+
+/// Whether the fractional pixel count is zero.
+pub fn ScaledPixels.is_zero(value: ScaledPixels) -> bool {
+    value.value == 0.0
+}
+
+/// Half the fractional pixel count.
+pub fn ScaledPixels.half(value: ScaledPixels) -> ScaledPixels {
+    ScaledPixels { value: value.value / 2.0 }
+}
+
+impl IsZero for ScaledPixels {
+    fn is_zero(v: Self) -> bool {
+        v.value == 0.0
+    }
+}
+
+impl Half for ScaledPixels {
+    fn half(v: Self) -> Self {
+        ScaledPixels { value: v.value / 2.0 }
+    }
+}
+
+impl std.Show for ScaledPixels {
+    fn show(x: Self, mut s: str) {
+        s.push_f32_shortest(x.value)
+        s.push("px (scaled)")
+    }
+}
+
+/// A length known without layout: points, or rems of a root font size.
+@derive(Copy, Eq, Hash, std.Default)
+pub enum AbsoluteLength {
+    /// Points.
+    @std.Default(default) Points(Points),
+    /// Rems.
+    Rems(Rems)
+}
+
+/// From points.
+pub fn AbsoluteLength.from_points(value: Points) -> AbsoluteLength {
+    AbsoluteLength.Points(value)
+}
+
+/// From rems.
+pub fn AbsoluteLength.from_rems(value: Rems) -> AbsoluteLength {
+    AbsoluteLength.Rems(value)
+}
+
+/// In points, with a rem of `rem_size`.
+pub fn AbsoluteLength.to_points(value: AbsoluteLength, rem_size: Points) -> Points {
+    match value {
+        AbsoluteLength.Points(p) => p,
+        AbsoluteLength.Rems(r) => r.to_points(rem_size),
+    }
+}
+
+/// Whether the length is zero.
+pub fn AbsoluteLength.is_zero(value: AbsoluteLength) -> bool {
+    match value {
+        AbsoluteLength.Points(p) => p.is_zero(),
+        AbsoluteLength.Rems(r) => r.is_zero(),
+    }
+}
+
+impl IsZero for AbsoluteLength {
+    fn is_zero(v: Self) -> bool {
+        match v {
+            AbsoluteLength.Points(p) => p.is_zero(),
+            AbsoluteLength.Rems(r) => r.is_zero(),
+        }
+    }
+}
+
+impl std.Show for AbsoluteLength {
+    fn show(x: Self, mut s: str) {
+        match x {
+            AbsoluteLength.Points(p) => std.Show.show(p, mut s),
+            AbsoluteLength.Rems(r) => std.Show.show(r, mut s),
+        }
+    }
+}
+
+/// A length that is not `auto`: absolute, or a fraction of a reference
+/// length (the parent's size for a box, the gradient line for a color
+/// stop).
+@derive(Copy, Eq, Hash, std.Default)
+pub enum DefiniteLength {
+    /// Points or rems.
+    @std.Default(default) Absolute(AbsoluteLength),
+    /// A fraction of the reference length (`0.5` is 50%).
+    Fraction(Percentage)
+}
+
+/// From points.
+pub fn DefiniteLength.from_points(value: Points) -> DefiniteLength {
+    DefiniteLength.Absolute(AbsoluteLength.Points(value))
+}
+
+/// From rems.
+pub fn DefiniteLength.from_rems(value: Rems) -> DefiniteLength {
+    DefiniteLength.Absolute(AbsoluteLength.Rems(value))
+}
+
+/// From an absolute length.
+pub fn DefiniteLength.from_absolute(value: AbsoluteLength) -> DefiniteLength {
+    DefiniteLength.Absolute(value)
+}
+
+/// From a fraction of a reference length.
+pub fn DefiniteLength.from_percentage(value: Percentage) -> DefiniteLength {
+    DefiniteLength.Fraction(value)
+}
+
+/// In points: a fraction of `base_size`, rems of `rem_size`.
+pub fn DefiniteLength.to_points(
+    value: DefiniteLength,
+    base_size: AbsoluteLength,
+    rem_size: Points,
+) -> Points {
+    match value {
+        DefiniteLength.Absolute(a) => a.to_points(rem_size),
+        DefiniteLength.Fraction(f) => f.of(base_size.to_points(rem_size)),
+    }
+}
+
+/// Whether the length is absolute (it does not depend on a reference).
+pub fn DefiniteLength.is_absolute(value: DefiniteLength) -> bool {
+    match value {
+        DefiniteLength.Absolute(_) => true,
+        DefiniteLength.Fraction(_) => false,
+    }
+}
+
+/// Whether the length is zero.
+pub fn DefiniteLength.is_zero(value: DefiniteLength) -> bool {
+    match value {
+        DefiniteLength.Absolute(a) => a.is_zero(),
+        DefiniteLength.Fraction(f) => f.is_zero(),
+    }
+}
+
+impl IsZero for DefiniteLength {
+    fn is_zero(v: Self) -> bool {
+        match v {
+            DefiniteLength.Absolute(a) => a.is_zero(),
+            DefiniteLength.Fraction(f) => f.is_zero(),
+        }
+    }
+}
+
+impl std.Show for DefiniteLength {
+    fn show(x: Self, mut s: str) {
+        match x {
+            DefiniteLength.Absolute(a) => std.Show.show(a, mut s),
+            DefiniteLength.Fraction(f) => std.Show.show(f, mut s),
+        }
+    }
+}
+
+/// A length a style gives a box: definite, or `auto` (sized by layout).
+@derive(Copy, Eq, Hash, std.Default)
+pub enum Length {
+    /// Points, rems or a fraction of the parent.
+    Definite(DefiniteLength),
+    /// Sized by layout.
+    @std.Default(default) Auto
+}
+
+/// From points.
+pub fn Length.from_points(value: Points) -> Length {
+    Length.Definite(DefiniteLength.from_points(value))
+}
+
+/// From rems.
+pub fn Length.from_rems(value: Rems) -> Length {
+    Length.Definite(DefiniteLength.from_rems(value))
+}
+
+/// From an absolute length.
+pub fn Length.from_absolute(value: AbsoluteLength) -> Length {
+    Length.Definite(DefiniteLength.from_absolute(value))
+}
+
+/// From a fraction of the parent.
+pub fn Length.from_percentage(value: Percentage) -> Length {
+    Length.Definite(DefiniteLength.from_percentage(value))
+}
+
+/// From a definite length.
+pub fn Length.from_definite(value: DefiniteLength) -> Length {
+    Length.Definite(value)
+}
+
+/// In points against `base_size` and `rem_size`; `None` for `auto`.
+pub fn Length.to_points(
+    value: Length,
+    base_size: AbsoluteLength,
+    rem_size: Points,
+) -> Option<Points> {
+    match value {
+        Length.Definite(d) => .Some(d.to_points(base_size, rem_size)),
+        Length.Auto => .None,
+    }
+}
+
+/// Whether the length is a definite zero (never for `auto`).
+pub fn Length.is_zero(value: Length) -> bool {
+    match value {
+        Length.Definite(d) => d.is_zero(),
+        Length.Auto => false,
+    }
+}
+
+impl IsZero for Length {
+    fn is_zero(v: Self) -> bool {
+        match v {
+            Length.Definite(d) => d.is_zero(),
+            Length.Auto => false,
+        }
+    }
+}
+
+impl std.Show for Length {
+    fn show(x: Self, mut s: str) {
+        match x {
+            Length.Definite(d) => std.Show.show(d, mut s),
+            Length.Auto => s.push("auto"),
+        }
+    }
+}
+
+/// `fraction` of the reference length, the parent's size for a box
+/// (`relative(0.5)` is 50%).
+pub fn relative(fraction: f32) -> DefiniteLength {
+    DefiniteLength.Fraction(percentage(fraction))
+}
+
+/// `auto`: sized by layout.
+pub fn auto() -> Length {
+    Length.Auto
+}
+
+test "unit constructors, arithmetic and conversions match NSH" {
+    assert px(3.0).add(px(2.0)) == px(5.0)
+    assert px(3.0).sub(px(5.0)) == px(-2.0)
+    assert px(3.0).neg() == px(-3.0)
+    assert px(3.0).mul(2.0) == px(6.0)
+    assert px(3.0).div(2.0) == px(1.5)
+    assert px(3.0).ratio(px(2.0)) == 1.5
+    assert px(3.0).as_f32() == 3.0 && px(3.0).value == 3.0
+    assert Points.new(3.0) == px(3.0) && Points.from_f32(3.0) == px(3.0)
+    assert Points.ZERO == px(0.0) && px(0.0).is_zero() && !px(1.0).is_zero()
+    assert px(3.0).half() == px(1.5) && DevicePixels.new(3).half() == DevicePixels.new(1)
+
+    assert rems(1.5).to_points(REM_SIZE) == px(24.0)
+    assert px(24.0).to_rems(REM_SIZE) == rems(1.5)
+    assert Rems.new(2.0) == rems(2.0) && Rems.from_f32(2.0) == rems(2.0)
+    assert Rems.ZERO == rems(0.0) && rems(0.0).is_zero() && !rems(1.0).is_zero()
+
+    assert percentage(0.25).of(px(80.0)) == px(20.0)
+    assert percentage(1.5).of(px(100.0)) == px(150.0)
+    assert percentage(-0.5).of(px(100.0)) == px(-50.0)
+    assert Percentage.new(0.5) == percentage(0.5)
+    assert Percentage.from_f32(0.5) == percentage(0.5)
+    assert Percentage.ZERO == percentage(0.0) && percentage(0.0).is_zero()
+
+    assert radians(1.0).add(radians(2.0)) == radians(3.0)
+    assert radians(1.0).ratio(radians(2.0)) == 0.5
+    assert Radians.new(1.0) == radians(1.0) && Radians.from_f32(1.0) == radians(1.0)
+    assert Radians.ZERO == radians(0.0) && radians(0.0).is_zero()
+    let pi_deg = deg(180.0).value - std.f32.PI
+    assert std.f32.abs(pi_deg) < 0.000_001
+    assert std.f32.abs(turn(0.25).to_degrees() - 90.0) < 0.000_1
+    assert std.f32.abs(grad(100.0).to_degrees() - 90.0) < 0.000_1
+    assert std.f32.abs(turn(0.25).to_turns() - 0.25) < 0.000_001
+    assert Radians.from_percentage(percentage(0.5)) == turn(0.5)
+    let (sin_zero, cos_zero) = radians(0.0).sin_cos()
+    assert std.f32.abs(sin_zero) < 0.000_001
+    assert std.f32.abs(cos_zero - 1.0) < 0.000_001
+
+    assert px(10.5).to_device_pixels(2.0) == DevicePixels.new(21)
+    assert DevicePixels.new(21).to_points(2.0) == px(10.5)
+    assert DevicePixels.from_i32(21) == DevicePixels.new(21)
+    assert DevicePixels.new(21).as_i32() == 21
+    assert DevicePixels.new(8).add(DevicePixels.new(3)) == DevicePixels.new(11)
+    assert DevicePixels.new(8).sub(DevicePixels.new(3)) == DevicePixels.new(5)
+    assert DevicePixels.new(0).is_zero() && !DevicePixels.new(1).is_zero()
+    assert DevicePixels.new(-1) < DevicePixels.new(0)
+    assert px(10.5).scale(2.5) == ScaledPixels.new(26.25)
+    assert ScaledPixels.from_f32(26.25) == ScaledPixels.new(26.25)
+    assert ScaledPixels.ZERO == ScaledPixels.new(0.0)
+    assert ScaledPixels.new(10.6).to_device_pixels() == DevicePixels.new(11)
+    assert ScaledPixels.new(-10.6).to_device_pixels() == DevicePixels.new(-11)
+}
+
+test "unit arithmetic, rounding and assignment match NSH f32 semantics" {
+    let p = px(3.0)
+    p.add_assign(px(2.0))
+    assert p == px(5.0)
+    p.sub_assign(px(1.0))
+    assert p == px(4.0)
+    p.mul_assign(2.0)
+    assert p == px(8.0)
+    p.div_assign(4.0)
+    assert p == px(2.0)
+
+    assert px(-3.5).abs() == px(3.5)
+    assert px(-3.5).min(px(2.0)) == px(-3.5)
+    assert px(-3.5).max(px(2.0)) == px(2.0)
+    assert px(9.0).clamp(px(0.0), px(5.0)) == px(5.0)
+    assert px(1.5).floor() == px(1.0)
+    assert px(1.5).round() == px(2.0)
+    assert px(-1.5).round() == px(-2.0)
+    assert px(1.5).ceil() == px(2.0)
+    assert px(1.0).is_finite() && !px(1.0).is_nan()
+    let nan: f32 = 0.0 / 0.0
+    let inf: f32 = 1.0 / 0.0
+    assert !px(nan).is_finite() && px(nan).is_nan()
+    assert !px(inf).is_finite() && !px(inf).is_nan()
+    assert px(0.0).is_zero() && px(-0.0).is_zero()
+    assert px(0.0) == px(-0.0)
+
+    let r = rems(4.0)
+    r.mul_assign(0.5)
+    assert r == rems(2.0)
+    assert rems(-2.0).abs() == rems(2.0)
+    assert percentage(0.25).half() == percentage(0.125)
+    assert radians(1.0).half() == radians(0.5)
+    assert ScaledPixels.new(1.0).half() == ScaledPixels.new(0.5)
+}
+
+test "lengths resolve with their context" {
+    let parent = AbsoluteLength.from_points(px(200.0))
+    assert relative(0.5).to_points(parent, REM_SIZE) == px(100.0)
+    assert DefiniteLength.from_rems(rems(2.0)).to_points(parent, REM_SIZE) == px(32.0)
+    assert Length.from_points(px(4.0)).to_points(parent, REM_SIZE) == .Some(px(4.0))
+    assert auto().to_points(parent, REM_SIZE) == .None
+    let unset: Length = std.Default.default()
+    assert unset == Length.Auto
+}
+
+test "absolute, definite and auto lengths resolve and convert like NSH" {
+    assert AbsoluteLength.from_points(px(12.0)).to_points(REM_SIZE) == px(12.0)
+    assert AbsoluteLength.from_rems(rems(2.0)).to_points(REM_SIZE) == px(32.0)
+    let default_abs: AbsoluteLength = std.Default.default()
+    assert default_abs == AbsoluteLength.Points(Points.ZERO)
+    assert AbsoluteLength.Points(Points.ZERO).is_zero()
+    assert !AbsoluteLength.Rems(rems(1.0)).is_zero()
+
+    assert DefiniteLength.from_absolute(AbsoluteLength.Points(px(8.0))).to_points(
+        AbsoluteLength.Points(px(100.0)),
+        REM_SIZE,
+    ) == px(8.0)
+    assert DefiniteLength.from_percentage(percentage(0.25)).to_points(
+        AbsoluteLength.from_points(px(80.0)),
+        REM_SIZE,
+    ) == px(20.0)
+    assert DefiniteLength.from_percentage(percentage(0.5)).to_points(
+        AbsoluteLength.from_rems(rems(2.0)),
+        REM_SIZE,
+    ) == px(16.0)
+    assert !DefiniteLength.from_percentage(percentage(0.5)).is_absolute()
+    assert DefiniteLength.from_points(px(1.0)).is_absolute()
+    assert DefiniteLength.from_rems(rems(1.0)).is_absolute()
+    let default_def: DefiniteLength = std.Default.default()
+    assert default_def == DefiniteLength.Absolute(AbsoluteLength.Points(Points.ZERO))
+    assert DefiniteLength.Absolute(AbsoluteLength.Points(Points.ZERO)).is_zero()
+    assert DefiniteLength.Fraction(percentage(0.0)).is_zero()
+    assert !DefiniteLength.Fraction(percentage(0.5)).is_zero()
+
+    assert Length.from_rems(rems(1.0)).to_points(
+        AbsoluteLength.from_points(px(100.0)),
+        REM_SIZE,
+    ) == .Some(px(16.0))
+    assert Length.from_absolute(AbsoluteLength.Points(px(8.0))).to_points(
+        AbsoluteLength.from_points(px(100.0)),
+        REM_SIZE,
+    ) == .Some(px(8.0))
+    assert Length.from_percentage(percentage(0.5)).to_points(
+        AbsoluteLength.from_points(px(100.0)),
+        REM_SIZE,
+    ) == .Some(px(50.0))
+    assert Length.from_definite(relative(0.5)).to_points(
+        AbsoluteLength.from_points(px(100.0)),
+        REM_SIZE,
+    ) == .Some(px(50.0))
+    assert Length.from_points(Points.ZERO).is_zero()
+    assert !Length.from_points(px(1.0)).is_zero()
+    assert !Length.Auto.is_zero()
+    let default_length: Length = std.Default.default()
+    assert default_length == Length.Auto
+}
+
+test "show formatting carries the unit" {
+    assert std.text.show(px(2.5)) == "2.5pt"
+    assert std.text.show(rems(2.5)) == "2.5rem"
+    assert std.text.show(Percentage.new(0.5)) == "50.0%"
+    assert std.text.show(radians(1.5)) == "1.5rad"
+    assert std.text.show(DevicePixels.new(3)) == "3px (device)"
+    assert std.text.show(ScaledPixels.new(2.5)) == "2.5px (scaled)"
+    assert std.text.show(DefiniteLength.from_points(px(2.5))) == "2.5pt"
+    assert std.text.show(DefiniteLength.from_percentage(percentage(0.5))) == "50.0%"
+    assert std.text.show(Length.Auto) == "auto"
+}

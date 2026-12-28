@@ -1,0 +1,400 @@
+/// Extra color operations ported from `nsh_core::color`: adjustments, contrast,
+/// mixing, OKLab conversion and hex parsing/printing.
+namespace bsh.color
+
+/// A string that is not a hex color.
+@derive(Eq, Show)
+pub struct ColorParseError {
+    pub value: str
+}
+
+/// This color with hue `hue` (`0..=1`).
+pub fn Hsla.hue(value: Hsla, hue: f32) -> Hsla {
+    Hsla {
+        h: std.f32.clamp(hue, 0.0, 1.0),
+        ..value
+    }
+}
+
+/// This color with saturation `saturation` (`0..=1`).
+pub fn Hsla.saturation(value: Hsla, saturation: f32) -> Hsla {
+    Hsla {
+        s: std.f32.clamp(saturation, 0.0, 1.0),
+        ..value
+    }
+}
+
+/// This color with lightness `lightness` (`0..=1`).
+pub fn Hsla.lightness(value: Hsla, lightness: f32) -> Hsla {
+    Hsla {
+        l: std.f32.clamp(lightness, 0.0, 1.0),
+        ..value
+    }
+}
+
+/// The same hue and lightness with no saturation.
+pub fn Hsla.grayscale(value: Hsla) -> Hsla {
+    Hsla { s: 0.0, ..value }
+}
+
+/// The opposite color: each RGB channel subtracted from 1, so red
+/// becomes cyan; the alpha is kept (gpui-kit's `invert`).
+pub fn Hsla.invert(value: Hsla) -> Hsla {
+    Hsla {
+        h: std.f32.rem_euclid(value.h + 0.5, 1.0),
+        s: value.s,
+        l: 1.0 - value.l,
+        a: value.a,
+    }
+}
+
+/// The lightness inverted (`1 - l`): a light color's dark counterpart.
+pub fn Hsla.invert_l(value: Hsla) -> Hsla {
+    Hsla {
+        l: 1.0 - value.l,
+        ..value
+    }
+}
+
+/// The lightness raised by `factor` of itself (`l · (1 + factor)`,
+/// `factor` in `0..=1`, at most 1).
+pub fn Hsla.lighten(value: Hsla, factor: f32) -> Hsla {
+    let f = std.f32.clamp(factor, 0.0, 1.0)
+    Hsla {
+        l: std.f32.min(value.l * (1.0 + f), 1.0),
+        ..value
+    }
+}
+
+/// The lightness lowered by `factor` of itself (`l · (1 - factor)`,
+/// `factor` in `0..=1`).
+pub fn Hsla.darken(value: Hsla, factor: f32) -> Hsla {
+    let f = std.f32.clamp(factor, 0.0, 1.0)
+    Hsla {
+        l: value.l * (1.0 - f),
+        ..value
+    }
+}
+
+/// The saturation raised by `factor` of itself (`s · (1 + factor)`, at
+/// most 1), as [`Self::lighten`] does the lightness.
+pub fn Hsla.saturate(value: Hsla, factor: f32) -> Hsla {
+    let f = std.f32.clamp(factor, 0.0, 1.0)
+    Hsla {
+        s: std.f32.min(value.s * (1.0 + f), 1.0),
+        ..value
+    }
+}
+
+/// The saturation lowered by `factor` of itself (`s · (1 - factor)`).
+pub fn Hsla.desaturate(value: Hsla, factor: f32) -> Hsla {
+    let f = std.f32.clamp(factor, 0.0, 1.0)
+    Hsla {
+        s: value.s * (1.0 - f),
+        ..value
+    }
+}
+
+/// The hue rotated by `degrees` (either way, wrapping around).
+pub fn Hsla.spin(value: Hsla, degrees: f32) -> Hsla {
+    Hsla {
+        h: std.f32.rem_euclid(value.h + degrees / 360.0, 1.0),
+        ..value
+    }
+}
+
+/// `base`'s hue and saturation with this color's lightness and alpha
+/// (gpui-kit's `apply`).
+pub fn Hsla.apply(value: Hsla, base: Hsla) -> Hsla {
+    Hsla {
+        h: base.h,
+        s: base.s,
+        ..value
+    }
+}
+
+/// This color and `other` mixed in HSL, `factor` (`0..=1`) of this one
+/// (gpui-kit's `mix`): the hue goes the short way around.
+pub fn Hsla.mix(value: Hsla, other: Hsla, factor: f32) -> Hsla {
+    let f = std.f32.clamp(factor, 0.0, 1.0)
+    let inv = 1.0 - f
+    let hue_a = value.h * 360.0
+    let hue_b = other.h * 360.0
+    let hue = std.f32.rem_euclid(hue_a + hue_diff(hue_a, hue_b) * inv, 360.0) / 360.0
+    Hsla {
+        h: hue,
+        s: value.s * f + other.s * inv,
+        l: value.l * f + other.l * inv,
+        a: value.a * f + other.a * inv,
+    }
+}
+
+/// This color and `other` mixed in Oklab with premultiplied alpha,
+/// `factor` (`0..=1`) of this one: CSS's `color-mix(in oklab, self
+/// factor%, other)`.
+pub fn Hsla.mix_oklab(value: Hsla, other: Hsla, factor: f32) -> Hsla {
+    let f = std.f32.clamp(factor, 0.0, 1.0)
+    let inv = 1.0 - f
+    let alpha = value.a * f + other.a * inv
+    if alpha == 0.0 {
+        return transparent_black()
+    }
+    let (l1, a1, b1) = rgb_to_oklab(value.to_rgb())
+    let (l2, a2, b2) = rgb_to_oklab(other.to_rgb())
+    let w1 = value.a * f / alpha
+    let w2 = other.a * inv / alpha
+    let (r, g, b) = oklab_to_rgb(
+        l1 * w1 + l2 * w2,
+        a1 * w1 + a2 * w2,
+        b1 * w1 + b2 * w2,
+    )
+    Rgba { r, g, b, a: alpha }.to_hsla()
+}
+
+/// WCAG's relative luminance (`0` black to `1` white), alpha ignored.
+pub fn Hsla.luminance(value: Hsla) -> f32 {
+    let c = value.to_rgb()
+    0.2126 * wcag_linear(c.r) + 0.7152 * wcag_linear(c.g) + 0.0722 * wcag_linear(c.b)
+}
+
+/// WCAG's contrast ratio of this color and `other`, `1` to `21`
+/// (4.5 is AA for body text).
+pub fn Hsla.contrast_ratio(value: Hsla, other: Hsla) -> f32 {
+    let a = value.luminance()
+    let b = other.luminance()
+    (std.f32.max(a, b) + 0.05) / (std.f32.min(a, b) + 0.05)
+}
+
+/// White or black, whichever reads better on this color: a
+/// foreground for a background chosen at run time.
+pub fn Hsla.readable_text(value: Hsla) -> Hsla {
+    if value.contrast_ratio(white()) >= value.contrast_ratio(black()) {
+        white()
+    } else {
+        black()
+    }
+}
+
+/// `#RRGGBB`, or `#RRGGBBAA` when not opaque (gpui-kit's `to_hex`;
+/// rounded).
+pub fn Hsla.to_hex(value: Hsla) -> str {
+    let c: u32 = value.to_rgb().to_packed()
+    let out = "#"
+    if (c & 0xffu32) == 0xffu32 {
+        std.text.push_hex_u64_upper(mut out, (c >> 8u32).to_u64(), 6)
+    } else {
+        std.text.push_hex_u64_upper(mut out, c.to_u64(), 8)
+    }
+    out
+}
+
+/// A hex color, `#` optional: `rgb`, `rgba`, `rrggbb` or `rrggbbaa`
+/// (gpui-kit's `parse_hex`; it took only the long forms).
+pub fn Hsla.parse_hex(hex: str) -> Hsla fails { ColorParseError } {
+    let trimmed = hex.trim()
+    let bytes: [u8] = trimmed
+    let start: u64 = 0
+    while start < bytes.len() && bytes[start] == '#' {
+        start += 1
+    }
+    for i in start..bytes.len() {
+        if !std.text.is_ascii_hexdigit(bytes[i]) {
+            fail ColorParseError { value: hex.clone() }
+        }
+    }
+    let count = bytes.len() - start
+    let packed: u32 = if count == 3 {
+        let r: u32 = hex_nibble(bytes[start]).to_u32() * 17u32
+        let g: u32 = hex_nibble(bytes[start + 1]).to_u32() * 17u32
+        let b: u32 = hex_nibble(bytes[start + 2]).to_u32() * 17u32
+        (r << 24u32) | (g << 16u32) | (b << 8u32) | 0xffu32
+    } else if count == 4 {
+        let r: u32 = hex_nibble(bytes[start]).to_u32() * 17u32
+        let g: u32 = hex_nibble(bytes[start + 1]).to_u32() * 17u32
+        let b: u32 = hex_nibble(bytes[start + 2]).to_u32() * 17u32
+        let a: u32 = hex_nibble(bytes[start + 3]).to_u32() * 17u32
+        (r << 24u32) | (g << 16u32) | (b << 8u32) | a
+    } else if count == 6 {
+        let r: u32 = hex_byte(bytes[start], bytes[start + 1])
+        let g: u32 = hex_byte(bytes[start + 2], bytes[start + 3])
+        let b: u32 = hex_byte(bytes[start + 4], bytes[start + 5])
+        (r << 24u32) | (g << 16u32) | (b << 8u32) | 0xffu32
+    } else if count == 8 {
+        let r: u32 = hex_byte(bytes[start], bytes[start + 1])
+        let g: u32 = hex_byte(bytes[start + 2], bytes[start + 3])
+        let b: u32 = hex_byte(bytes[start + 4], bytes[start + 5])
+        let a: u32 = hex_byte(bytes[start + 6], bytes[start + 7])
+        (r << 24u32) | (g << 16u32) | (b << 8u32) | a
+    } else {
+        fail ColorParseError { value: hex.clone() }
+    }
+    Rgba.from_packed(packed).to_hsla()
+}
+
+/// `other`'s hue minus `this` hue, wrapped to `-180..180` degrees.
+priv fn hue_diff(a: f32, b: f32) -> f32 {
+    std.f32.rem_euclid(b - a + 180.0, 360.0) - 180.0
+}
+
+/// WCAG's relative luminance of one sRGB channel.
+priv fn wcag_linear(c: f32) -> f32 {
+    if c <= 0.039_28 {
+        c / 12.92
+    } else {
+        std.f32.pow((c + 0.055) / 1.055, 2.4)
+    }
+}
+
+/// sRGB's transfer function undone: an sRGB channel as linear light.
+priv fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.040_45 {
+        c / 12.92
+    } else {
+        std.f32.pow((c + 0.055) / 1.055, 2.4)
+    }
+}
+
+/// Linear light as an sRGB channel in `0..=1` (clamped before the
+/// transfer function).
+priv fn linear_to_srgb(x: f32) -> f32 {
+    let clamped = std.f32.clamp(x, 0.0, 1.0)
+    if clamped <= 0.003_130_8 {
+        12.92 * clamped
+    } else {
+        1.055 * std.f32.pow(clamped, 1.0 / 2.4) - 0.055
+    }
+}
+
+/// sRGB to OKLab (Björn Ottosson's matrices).
+priv fn rgb_to_oklab(c: Rgba) -> (f32, f32, f32) {
+    let r = srgb_to_linear(c.r)
+    let g = srgb_to_linear(c.g)
+    let b = srgb_to_linear(c.b)
+    let l = std.f32.cbrt(0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b)
+    let m = std.f32.cbrt(0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b)
+    let s = std.f32.cbrt(0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b)
+    (
+        0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
+        1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
+        0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s,
+    )
+}
+
+/// OKLab to sRGB channels in `0..=1` (clamped before the transfer
+/// function, as CSS's `oklch()` and `oklab()` are).
+priv fn oklab_to_rgb(l: f32, a: f32, b: f32) -> (f32, f32, f32) {
+    let l_ = l + 0.396_337_78 * a + 0.215_803_76 * b
+    let m_ = l - 0.105_561_346 * a - 0.063_854_17 * b
+    let s_ = l - 0.089_484_18 * a - 1.291_485_5 * b
+    let l3 = l_ * l_ * l_
+    let m3 = m_ * m_ * m_
+    let s3 = s_ * s_ * s_
+    let r = 4.076_741_7 * l3 - 3.307_711_6 * m3 + 0.230_969_94 * s3
+    let g = - 1.268_438 * l3 + 2.609_757_4 * m3 - 0.341_319_38 * s3
+    let bl = - 0.004_196_086_3 * l3 - 0.703_418_6 * m3 + 1.707_614_7 * s3
+    (linear_to_srgb(r), linear_to_srgb(g), linear_to_srgb(bl))
+}
+
+/// The value of one hexadecimal digit.
+priv fn hex_nibble(b: u8) -> u8 {
+    if b >= '0' && b <= '9' {
+        b - '0'
+    } else if b >= 'a' && b <= 'f' {
+        b - 'a' + 10
+    } else {
+        b - 'A' + 10
+    }
+}
+
+/// Two hexadecimal digits as a byte.
+priv fn hex_byte(hi: u8, lo: u8) -> u32 {
+    ((hex_nibble(hi).to_u32() << 4u32) | hex_nibble(lo).to_u32())
+}
+
+test "lightness saturation hue match NSH" {
+    let c = hsl(210.0, 40.0, 50.0)
+    assert c.lighten(0.2).l == 0.6
+    assert c.lighten(1.0).l == 1.0
+    assert white().lighten(0.5).l == 1.0
+    assert c.darken(0.2).l == 0.4
+    assert c.darken(1.0).l == 0.0
+    assert std.f32.abs(c.saturate(0.5).s - 0.6) < 1e-6
+    assert hsl(0.0, 80.0, 50.0).saturate(1.0).s == 1.0
+    assert std.f32.abs(c.desaturate(0.5).s - 0.2) < 1e-6
+    assert c.grayscale().s == 0.0
+    assert red().grayscale().to_rgb().to_packed() == 0x8080_80ff
+    assert red().spin(120.0).to_rgb().to_packed() == 0x00ff_00ff
+    assert red().spin(- 120.0).to_rgb().to_packed() == 0x0000_ffff
+    assert red().spin(720.0).to_rgb().to_packed() == 0xff00_00ff
+    assert c.hue(0.5).h == 0.5
+    assert c.saturation(2.0).s == 1.0
+    assert c.lightness(0.1).l == 0.1
+    assert c.apply(red()) == Hsla {
+        h: 0.0,
+        s: 1.0,
+        ..c
+    }
+}
+
+test "invert matches NSH" {
+    assert white().invert().to_rgb().to_packed() == 0x0000_00ff
+    assert white().invert().to_rgb24() == 0x000000
+    assert black().invert_l().to_rgb().to_packed() == 0xffff_ffff
+    let c = hsl(90.0, 30.0, 20.0)
+    assert c.invert().invert().to_rgb().to_packed() == c.to_rgb().to_packed()
+    assert std.f32.abs(c.invert_l().l - 0.8) < 1e-6
+    assert red().invert().to_rgb().to_packed() == 0x00ff_ffff
+    assert Rgba.from_packed(0x3366_99ff).to_hsla().invert().to_rgb().to_packed() == 0xcc99_66ff
+    assert black().invert().to_rgb().to_packed() == 0xffff_ffff
+}
+
+test "mix matches NSH in HSL and Oklab" {
+    let r = red()
+    let b = blue()
+    assert r.mix(b, 1.0) == r
+    assert r.mix(b, 0.0).to_rgb().to_packed() == b.to_rgb().to_packed()
+    assert r.mix(b, 0.5).to_rgb().to_packed() == 0xff00_ffff
+    assert white().mix(black(), 0.5).to_rgb().to_packed() == 0x8080_80ff
+    assert white().mix(black().alpha(0.0), 0.5).to_rgb().to_packed() == opaque_grey(0.5, 0.5).to_rgb().to_packed()
+    assert r.mix_oklab(b, 1.0).to_rgb().to_packed() == r.to_rgb().to_packed()
+    assert r.mix_oklab(b, 0.0).to_rgb().to_packed() == b.to_rgb().to_packed()
+    assert white().mix_oklab(white(), 0.3).to_rgb().to_packed() == 0xffff_ffff
+    // CSS: color-mix(in oklab, white, black) is rgb(99 99 99).
+    assert white().mix_oklab(black(), 0.5).to_rgb().to_packed() == 0x6363_63ff
+    assert white().mix_oklab(black(), 0.5).to_rgb24() == 0x636363
+    assert red().alpha(0.0).mix_oklab(blue().alpha(0.0), 0.5).to_rgb().to_packed() == 0
+}
+
+test "contrast and readability match NSH" {
+    assert white().luminance() == 1.0
+    assert black().luminance() == 0.0
+    assert std.f32.abs(white().contrast_ratio(black()) - 21.0) < 1e-4
+    assert red().contrast_ratio(red()) == 1.0
+    assert rgb(0x171717).to_hsla().readable_text() == white()
+    assert rgb(0xfafafa).to_hsla().readable_text() == black()
+    assert yellow().readable_text() == black()
+}
+
+test "hex printing and parsing match NSH" {
+    assert rgb(0xf8fafc).to_hsla().to_hex() == "#F8FAFC"
+    assert rgba(0xf8fafc80).to_hsla().to_hex() == "#F8FAFC80"
+    for hex in ["#F8FAFC", "#3399FFCC", "#000000", "#FFFFFF00"] {
+        assert Hsla.parse_hex(hex)?.to_hex() == hex
+    }
+    assert Hsla.parse_hex("f8fafc")? == rgb(0xf8fafc).to_hsla()
+    assert Hsla.parse_hex("#fff")? == white()
+    let bad_red: bool = try {
+        let _ = Hsla.parse_hex("red")?
+        false
+    } catch {
+        ColorParseError { .. } => true,
+    }
+    assert bad_red
+    let bad_length: bool = try {
+        let _ = Hsla.parse_hex("#12345")?
+        false
+    } catch {
+        ColorParseError { .. } => true,
+    }
+    assert bad_length
+}
