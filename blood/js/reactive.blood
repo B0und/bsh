@@ -7,6 +7,8 @@ const RX_NONE: u32 = 4294967295
 const RX_DISPOSED: u32 = 4294967293
 const RX_MAX_RUNS: u64 = 1000000
 const RX_MAX_STREAK: u32 = 10000
+const RX_MAX_DEPTH: u32 = 64
+const RX_MAX_ITEMS: u32 = 1_048_576
 const RX_KEY: str = "__bsh_reactive_graph"
 
 const RX_SIGNAL: u32 = 0
@@ -36,6 +38,7 @@ const RX_OP_CONTEXT_CALL: u32 = 9
 const RX_OP_PROVIDER_RUN: u32 = 10
 const RX_OP_CHILDREN_READ: u32 = 11
 const RX_OP_CHILDREN_RUN: u32 = 12
+const RX_OP_ITEM_RUN: u32 = 13
 const RX_OP_EXPORT_SIGNAL: u32 = 20
 const RX_OP_EXPORT_COMPUTED: u32 = 21
 const RX_OP_EXPORT_LINKED: u32 = 22
@@ -137,6 +140,8 @@ priv fn rx_new_node(cx: Cx, kind: u32, gen: u32) -> u32 needs { Native } {
     Cx.set(cx, n, "own", Native.list(cx))
     Cx.set(cx, n, "cl", Native.list(cx))
     Cx.set(cx, n, "ctx", UNDEFINED)
+    Cx.set(cx, n, "acc", Native.list(cx))
+    Cx.set(cx, n, "accw", Native.list(cx))
     n
 }
 
@@ -162,6 +167,7 @@ priv fn rx_ensure_graph(cx: Cx) -> u32 needs { Native } {
     Cx.set(cx, g, "haserr", Cx.num(cx, 0))
     Cx.set(cx, g, "err", UNDEFINED)
     Cx.set(cx, g, "flushable", Cx.num(cx, 0))
+    Cx.set(cx, g, "hold", Cx.num(cx, 0))
     Cx.set(cx, STATE, RX_KEY, g)
     g
 }
@@ -180,6 +186,24 @@ priv fn rx_graph_u64(cx: Cx, g: u32, key: str) -> u64 needs { Native } {
 
 priv fn rx_graph_set_u64(cx: Cx, g: u32, key: str, n: u64) needs { Native } {
     rx_set_u64(cx, g, key, n)
+}
+
+/// Keeps a round's captured error from being rethrown inside cleanup or
+/// disposal: nested writes and nested disposals still run, and the outermost
+/// operation reports the first error once.
+priv fn rx_hold(cx: Cx, g: u32) needs { Native } {
+    rx_graph_set_num(cx, g, "hold", rx_graph_num(cx, g, "hold") + 1)
+}
+
+priv fn rx_unhold(cx: Cx, g: u32) needs { Native } {
+    let n = rx_graph_num(cx, g, "hold")
+    if n > 0 {
+        rx_graph_set_num(cx, g, "hold", n - 1)
+    }
+}
+
+priv fn rx_held(cx: Cx, g: u32) -> bool needs { Native } {
+    rx_graph_num(cx, g, "hold") != 0
 }
 
 priv fn rx_node_at(cx: Cx, g: u32, id: u32) -> u32 needs { Native } {
@@ -424,7 +448,7 @@ priv fn rx_reset_runs(cx: Cx, g: u32) needs { Native } {
 }
 
 priv fn rx_finish_result(cx: Cx, g: u32, value: u32) -> u32 needs { Native } {
-    if rx_in_round(cx, g) {
+    if rx_in_round(cx, g) || rx_held(cx, g) {
         return value
     }
     rx_reset_runs(cx, g)
@@ -562,6 +586,34 @@ priv fn rx_make_read_function(cx: Cx, id: u32, gen: u32) -> u32 needs { Native }
     Native.function(cx, RX_OP_READ, h)
 }
 
+/// Records `accessor` on node `id` so `Cx.signal_kind` can prove identity:
+/// an app can copy properties onto a callback, never the same function.
+priv fn rx_register_accessor(
+    cx: Cx, g: u32, id: u32, accessor: u32, writable: bool,
+) needs { Native } {
+    let node = rx_node_at(cx, g, id)
+    if node == 0 || Cx.kind(cx, node) != .Object {
+        return
+    }
+    let acc = Cx.get(cx, node, "acc")
+    let accw = Cx.get(cx, node, "accw")
+    if Cx.kind(cx, acc) != .Array {
+        let list = Native.list(cx)
+        Cx.set(cx, node, "acc", list)
+        Cx.push(cx, list, accessor)
+    } else {
+        Cx.push(cx, acc, accessor)
+    }
+    let flag = if writable { 1 } else { 0 }
+    if Cx.kind(cx, accw) != .Array {
+        let list = Native.list(cx)
+        Cx.set(cx, node, "accw", list)
+        Cx.push(cx, list, Cx.num(cx, flag))
+    } else {
+        Cx.push(cx, accw, Cx.num(cx, flag))
+    }
+}
+
 priv fn rx_make_signal_function(cx: Cx, id: u32, gen: u32) -> u32 needs { Native } {
     let h = rx_make_handle(cx, id, gen)
     let read = Native.function(cx, RX_OP_READ, h)
@@ -569,6 +621,8 @@ priv fn rx_make_signal_function(cx: Cx, id: u32, gen: u32) -> u32 needs { Native
     let update = Native.function(cx, RX_OP_SIGNAL_UPDATE, h)
     Cx.set(cx, read, "set", set)
     Cx.set(cx, read, "update", update)
+    let g = rx_ensure_graph(cx)
+    rx_register_accessor(cx, g, id, read, true)
     read
 }
 
@@ -893,12 +947,23 @@ priv fn rx_update_computation(cx: Cx, g: u32, id: u32) needs { Native } {
     rx_node_set_num(cx, node, "failed", 0)
     rx_node_set_num(cx, node, "orphan", 0)
     rx_node_set_num(cx, node, "parked", 0)
+    rx_hold(cx, g)
     rx_clean_node(cx, g, id)
     if !rx_live_slot(cx, g, id, gen) {
+        rx_unhold(cx, g)
         return
+    }
+    // A cleanup's error waits until this run finishes: a write the new run
+    // makes must not have that error thrown into it.
+    let kept_error = rx_get_flag(cx, g, "haserr")
+    if !kept_error {
+        rx_unhold(cx, g)
     }
     let exec = rx_graph_u64(cx, g, "exec")
     rx_run_computation(cx, g, id, exec)
+    if kept_error {
+        rx_unhold(cx, g)
+    }
 }
 
 priv fn rx_run_top_entry(cx: Cx, g: u32, node_id: u32, ignore: u32) needs { Native } {
@@ -1110,6 +1175,8 @@ priv fn rx_clean_node(cx: Cx, g: u32, id: u32) needs { Native } {
 priv fn rx_clean_owner(cx: Cx, g: u32, id: u32) needs { Native } {
     let mark = Native.mark(cx)
     defer Native.release(cx, mark)
+    rx_hold(cx, g)
+    defer rx_unhold(cx, g)
     let node = rx_node_at(cx, g, id)
     if node == 0 {
         return
@@ -1196,6 +1263,8 @@ priv fn rx_dispose_node(cx: Cx, g: u32, id: u32) needs { Native } {
     if node == 0 || !rx_node_live(cx, node) {
         return
     }
+    rx_hold(cx, g)
+    defer rx_unhold(cx, g)
     let gen = rx_node_num(cx, node, "gen")
     rx_node_set_num(cx, node, "disposed", 1)
     if rx_graph_num(cx, g, "owner") == id {
@@ -1212,6 +1281,10 @@ priv fn rx_dispose_node(cx: Cx, g: u32, id: u32) needs { Native } {
     let n = rx_node_at(cx, g, id)
     rx_node_set_num(cx, n, "state", RX_CLEAN)
     rx_node_set_num(cx, n, "orphan", 0)
+    // A disposed node keeps no value, callback, comparison, context or child
+    // list: a stale accessor reads undefined, and every child reference is
+    // released with the node. Its accessor identity stays only for
+    // signal_kind to classify a stale handle.
     if rx_node_num(cx, n, "handle") != 0 {
         Cx.set(cx, n, "func", UNDEFINED)
         Cx.set(cx, n, "eq", UNDEFINED)
@@ -1220,6 +1293,7 @@ priv fn rx_dispose_node(cx: Cx, g: u32, id: u32) needs { Native } {
         rx_node_set_num(cx, n, "oid", RX_NONE)
         rx_node_set_num(cx, n, "ogen", 0)
         rx_node_set_num(cx, n, "disposed", 1)
+        Cx.set(cx, n, "value", UNDEFINED)
     } else {
         rx_node_set_num(cx, n, "k", RX_FREE)
         Cx.set(cx, n, "value", UNDEFINED)
@@ -1230,11 +1304,13 @@ priv fn rx_dispose_node(cx: Cx, g: u32, id: u32) needs { Native } {
         rx_node_set_num(cx, n, "oid", RX_NONE)
         rx_node_set_num(cx, n, "ogen", 0)
         rx_node_set_num(cx, n, "disposed", 1)
-        rx_clear_list(cx, Cx.get(cx, n, "src"))
-        rx_clear_list(cx, Cx.get(cx, n, "obs"))
-        rx_clear_list(cx, Cx.get(cx, n, "own"))
-        rx_clear_list(cx, Cx.get(cx, n, "cl"))
+        rx_clear_list(cx, Cx.get(cx, n, "acc"))
+        rx_clear_list(cx, Cx.get(cx, n, "accw"))
     }
+    rx_clear_list(cx, Cx.get(cx, n, "src"))
+    rx_clear_list(cx, Cx.get(cx, n, "obs"))
+    rx_clear_list(cx, Cx.get(cx, n, "own"))
+    rx_clear_list(cx, Cx.get(cx, n, "cl"))
 }
 
 // --- Effects, memos, signatures -------------------------------------------
@@ -1400,38 +1476,194 @@ priv fn rx_linked_set_value(cx: Cx, g: u32, state: u32, next: u32) needs { Nativ
     }
 }
 
+@derive(Copy)
+priv struct RxBudget {
+    left: u32
+}
+
+@derive(Copy)
+priv enum RxMemoResult { Unchanged, Changed(u32), Failed }
+
+priv fn rx_raise_range(cx: Cx, message: str) -> u32 needs { Native } {
+    let global = Native.global(cx)
+    let ctor = cx.get(global, "RangeError")
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let text = Native.string(cx, message)
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let call_args: [u32] = [text]
+    let err = Native.call(cx, ctor, UNDEFINED, call_args)
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    Native.rethrow(cx, err)
+}
+
+priv fn rx_take_len(cx: Cx, array: u32, mut budget: RxBudget) -> Option<u32> needs { Native } {
+    let len = Native.length(cx, array)
+    if Native.failed(cx) != 0 {
+        return .None
+    }
+    if len > budget.left {
+        let message = "nsh: arrays of more than 1048576 items in all cannot be read (one says it has $len)"
+        let _ = rx_raise_range(cx, message)
+        return .None
+    }
+    budget.left -= len
+    .Some(len)
+}
+
+/// Whether `value` is a function child that should get an item memo.
+priv fn rx_needs_item_memo(cx: Cx, value: u32) -> bool needs { Native } {
+    Cx.kind(cx, value) == .Function && Native.node_id(cx, value) == 0
+}
+
+/// A memo of function `func`, made under the running owner, returned as its
+/// read accessor. The memo calls `func` and memoizes what it gives (a
+/// function or an array of functions) so a change in one child makes none of
+/// its siblings run again.
+priv fn rx_item_memo(cx: Cx, g: u32, func: u32) -> u32 needs { Native } {
+    let wrapper = Native.function(cx, RX_OP_ITEM_RUN, func)
+    if wrapper == EXCEPTION || Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let id = rx_create_memo_core(cx, g, wrapper, UNDEFINED, UNDEFINED, true)
+    if id == RX_NONE || Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let node = rx_node_at(cx, g, id)
+    if node == 0 || Cx.kind(cx, node) != .Object {
+        return EXCEPTION
+    }
+    let gen = rx_node_num(cx, node, "gen")
+    let read = rx_make_read_function(cx, id, gen)
+    rx_register_accessor(cx, g, id, read, false)
+    read
+}
+
+/// Replaces functions in `value` and nested arrays with item memos, bounded
+/// by depth and the shared item budget. `Unchanged` keeps the original
+/// array, `Failed` leaves it as it is for rendering to report the error.
+priv fn rx_memoize_within(
+    cx: Cx,
+    g: u32,
+    value: u32,
+    min: u32,
+    depth: u32,
+    mut budget: RxBudget,
+) -> RxMemoResult needs { Native } {
+    if Cx.kind(cx, value) != .Array {
+        return .Unchanged
+    }
+    if depth > RX_MAX_DEPTH {
+        return .Failed
+    }
+    let len = Native.length(cx, value)
+    if Native.failed(cx) != 0 {
+        let _ = Native.error(cx)
+        return .Failed
+    }
+    if len > budget.left {
+        return .Failed
+    }
+    budget.left -= len
+    let local_min = if len > 1 { 1 } else { min }
+    let out = Native.array(cx)
+    if out == EXCEPTION || Native.failed(cx) != 0 {
+        let _ = Native.error(cx)
+        return .Failed
+    }
+    let changed = false
+    let i: u32 = 0
+    while i < len {
+        let item = Native.at(cx, value, i)
+        if Native.failed(cx) != 0 || item == EXCEPTION {
+            let _ = Native.error(cx)
+            return .Failed
+        }
+        let next_item = item
+        let replaced = false
+        if Cx.kind(cx, item) == .Array {
+            match rx_memoize_within(cx, g, item, local_min, depth + 1, mut budget) {
+                .Changed(copy) => {
+                    next_item = copy
+                    replaced = true
+                }
+                .Unchanged => {}
+                .Failed => return .Failed
+            }
+        } else if len >= local_min && rx_needs_item_memo(cx, item) {
+            let memo = rx_item_memo(cx, g, item)
+            if memo == EXCEPTION || Native.failed(cx) != 0 {
+                let _ = Native.error(cx)
+                return .Failed
+            }
+            next_item = memo
+            replaced = true
+        }
+        if replaced {
+            changed = true
+        }
+        Cx.push(cx, out, next_item)
+        i += 1
+    }
+    if !changed {
+        return .Unchanged
+    }
+    .Changed(out)
+}
+
+priv fn rx_memoize_items(
+    cx: Cx, g: u32, value: u32, min: u32,
+) -> RxMemoResult needs { Native } {
+    let budget = RxBudget { left: RX_MAX_ITEMS }
+    rx_memoize_within(cx, g, value, min, 0, mut budget)
+}
+
 priv fn rx_resolve_children(
     cx: Cx,
     g: u32,
     value: u32,
     out: u32,
+    mut budget: RxBudget,
     depth: u32,
 ) -> bool needs { Native } {
     let mark = Native.mark(cx)
     defer Native.release(cx, mark)
     let _ = g
-    if depth > 256 {
+    if depth > RX_MAX_DEPTH {
         let _ = Native.raise(cx, "nsh: children nested too deeply")
         return false
     }
     let kind = Cx.kind(cx, value)
+    if Native.failed(cx) != 0 {
+        return false
+    }
     if kind == .Empty || kind == .Bool {
         return true
     }
     if kind == .Function {
         let args: [u32] = []
         let r = Native.call(cx, value, UNDEFINED, args)
-        if Native.failed(cx) != 0 {
+        if Native.failed(cx) != 0 || r == EXCEPTION {
             return false
         }
-        return rx_resolve_children(cx, g, r, out, depth + 1)
+        return rx_resolve_children(cx, g, r, out, mut budget, depth + 1)
     }
     if kind == .Array {
-        let len = Native.length(cx, value)
+        let .Some(len) = rx_take_len(cx, value, mut budget) else {
+            return false
+        }
         let i = 0
         while i < len {
             let item = Native.at(cx, value, i)
-            if !rx_resolve_children(cx, g, item, out, depth + 1) {
+            if Native.failed(cx) != 0 || item == EXCEPTION {
+                return false
+            }
+            if !rx_resolve_children(cx, g, item, out, mut budget, depth + 1) {
                 return false
             }
             i += 1
@@ -1523,6 +1755,7 @@ priv fn rx_dispatch_export_computed(cx: Cx, args: [u32]) -> u32 needs { Native }
     let node = rx_node_at(cx, g, id)
     let gen = rx_node_num(cx, node, "gen")
     let read = rx_make_read_function(cx, id, gen)
+    rx_register_accessor(cx, g, id, read, false)
     rx_finish_result(cx, g, read)
 }
 
@@ -1570,6 +1803,7 @@ priv fn rx_dispatch_export_linked(cx: Cx, args: [u32]) -> u32 needs { Native } {
     let updf = Native.function(cx, RX_OP_LINKED_UPDATE, state)
     Cx.set(cx, read, "set", setf)
     Cx.set(cx, read, "update", updf)
+    rx_register_accessor(cx, g, vid, read, true)
     rx_finish_result(cx, g, read)
 }
 
@@ -1709,28 +1943,72 @@ priv fn rx_dispatch_provider_run(cx: Cx, capture: u32) -> u32 needs { Native } {
     let onode = rx_node_at(cx, g, oid)
     let ogen = rx_node_num(cx, onode, "gen")
     let result = rx_make_read_function(cx, oid, ogen)
+    rx_register_accessor(cx, g, oid, result, false)
     rx_leave_listener(cx, g, sl_id, sl_gen, sl_lr)
     result
 }
 
-priv fn rx_dispatch_children_read(cx: Cx, capture: u32) -> u32 needs { Native } {
+priv fn rx_dispatch_children_read(cx: Cx, capture: u32, args: [u32]) -> u32 needs { Native } {
+    let g = rx_ensure_graph(cx)
     let props = capture
+    let previous = arg(args, 0)
     if props == 0 || Cx.kind(cx, props) != .Object {
         return UNDEFINED
     }
     let value = Cx.get(cx, props, "children")
-    if Native.failed(cx) != 0 {
+    if Native.failed(cx) != 0 || value == EXCEPTION {
+        // A children getter that throws keeps the memo's last value; the
+        // error is reported once by the outer operation, and reading the
+        // memo again does not run the getter and render the children twice.
+        if Native.failed(cx) != 0 {
+            let err = Native.error(cx)
+            rx_keep_error(cx, g, err)
+        }
+        return previous
+    }
+    if rx_needs_item_memo(cx, value) {
+        return rx_item_memo(cx, g, value)
+    }
+    match rx_memoize_items(cx, g, value, 1) {
+        .Changed(memos) => memos,
+        .Unchanged => value,
+        .Failed => value,
+    }
+}
+
+priv fn rx_dispatch_item_run(cx: Cx, capture: u32) -> u32 needs { Native } {
+    let g = rx_ensure_graph(cx)
+    let call_args: [u32] = []
+    let r = Native.call(cx, capture, UNDEFINED, call_args)
+    if Native.failed(cx) != 0 || r == EXCEPTION {
         return EXCEPTION
     }
-    value
+    if rx_needs_item_memo(cx, r) {
+        return rx_item_memo(cx, g, r)
+    }
+    if Cx.kind(cx, r) == .Array {
+        match rx_memoize_items(cx, g, r, 1) {
+            .Changed(memos) => return memos,
+            .Unchanged => {}
+            .Failed => {}
+        }
+    }
+    r
 }
 
 priv fn rx_dispatch_children_run(cx: Cx, capture: u32) -> u32 needs { Native } {
     let g = rx_ensure_graph(cx)
     let (id, gen) = rx_handle_parts(cx, capture)
     let children = rx_read_handle(cx, g, id, gen)
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
     let out = Native.array(cx)
-    if !rx_resolve_children(cx, g, children, out, 0) {
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let budget = RxBudget { left: RX_MAX_ITEMS }
+    if !rx_resolve_children(cx, g, children, out, mut budget, 0) {
         return EXCEPTION
     }
     out
@@ -1832,10 +2110,13 @@ pub fn Cx.reactive(cx: Cx, op: u32, capture: u32, args: [u32]) -> u32 needs { Na
         return rx_dispatch_provider_run(cx, capture)
     }
     if op == RX_OP_CHILDREN_READ {
-        return rx_dispatch_children_read(cx, capture)
+        return rx_dispatch_children_read(cx, capture, args)
     }
     if op == RX_OP_CHILDREN_RUN {
         return rx_dispatch_children_run(cx, capture)
+    }
+    if op == RX_OP_ITEM_RUN {
+        return rx_dispatch_item_run(cx, capture)
     }
     if op == RX_OP_EXPORT_SIGNAL {
         return rx_dispatch_export_signal(cx, args)
@@ -1910,19 +2191,110 @@ pub fn Cx.owner(cx: Cx) -> u32 needs { Native } {
     id
 }
 
+/// Disposes owner `owner` and everything it owns, untracked. Every child and
+/// cleanup runs even when one cleanup throws; the first captured error is
+/// rethrown once after disposal finishes (if an exception was already pending
+/// it is kept instead, and disposal still runs).
+priv fn rx_find_accessor(cx: Cx, g: u32, value: u32) -> (u32, u32, bool) needs { Native } {
+    let nodes = Cx.get(cx, g, "nodes")
+    let len = Native.length(cx, nodes)
+    let i: u32 = 1
+    while i < len {
+        let node = Native.at(cx, nodes, i)
+        if node != 0 && Cx.kind(cx, node) == .Object && rx_node_num(cx, node, "k") != RX_FREE {
+            let acc = Cx.get(cx, node, "acc")
+            if Cx.kind(cx, acc) == .Array {
+                let accw = Cx.get(cx, node, "accw")
+                let count = Native.length(cx, acc)
+                let j: u32 = 0
+                while j < count {
+                    let candidate = Native.at(cx, acc, j)
+                    if Native.equal(cx, value, candidate) != 0 {
+                        let writable = rx_list_value(cx, accw, j) != 0
+                        let gen = rx_node_num(cx, node, "gen")
+                        return (i, gen, writable)
+                    }
+                    j += 1
+                }
+            }
+        }
+        i += 1
+    }
+    (0, 0, false)
+}
+
+/// Whether `value` is a reactive accessor made by this runtime and whether
+/// it is writable (a signal or linkedSignal, not a computed/read-only view or
+/// an ordinary function, even one carrying set/update properties).
+pub fn Cx.signal_kind(cx: Cx, value: u32) -> (bool, bool) needs { Native } {
+    if Cx.kind(cx, value) != .Function {
+        return (false, false)
+    }
+    let g = rx_ensure_graph(cx)
+    let (id, _, writable) = rx_find_accessor(cx, g, value)
+    if id == 0 {
+        return (false, false)
+    }
+    (true, writable)
+}
+
+/// A read-only view of a writable accessor. It shares the node and tracks
+/// reads like the original while exposing no set/update methods; the
+/// original accessor stays writable for the runtime's own code. Non-accessor
+/// and already read-only values are returned unchanged.
+pub fn Cx.readonly(cx: Cx, accessor: u32) -> u32 needs { Native } {
+    if Cx.kind(cx, accessor) != .Function {
+        return accessor
+    }
+    let g = rx_ensure_graph(cx)
+    let (id, gen, writable) = rx_find_accessor(cx, g, accessor)
+    if id == 0 || !writable {
+        return accessor
+    }
+    let read = rx_make_read_function(cx, id, gen)
+    if read == EXCEPTION || Native.failed(cx) != 0 {
+        if Native.failed(cx) != 0 {
+            let _ = Native.error(cx)
+        }
+        return accessor
+    }
+    rx_register_accessor(cx, g, id, read, false)
+    read
+}
+
 pub fn Cx.dispose(cx: Cx, owner: u32) needs { Native } {
+    let had_pending = Native.failed(cx) != 0
+    let pending = UNDEFINED
+    if had_pending {
+        pending = Native.error(cx)
+    }
     let g = rx_ensure_graph(cx)
     if owner == 0 || owner >= RX_DISPOSED {
+        if had_pending {
+            let _ = Native.rethrow(cx, pending)
+        }
         return
     }
     let node = rx_node_at(cx, g, owner)
     if node == 0 || !rx_node_live(cx, node) {
+        if had_pending {
+            let _ = Native.rethrow(cx, pending)
+        }
         return
     }
     let (sl_id, sl_gen, sl_lr) = rx_enter_listener(cx, g, RX_NONE)
     rx_dispose_node(cx, g, owner)
     rx_leave_listener(cx, g, sl_id, sl_gen, sl_lr)
-    rx_finish_void(cx, g)
+    if had_pending {
+        // The pending error came first; discard a cleanup error kept in the
+        // graph and restore the original exception once disposal is done.
+        if rx_get_flag(cx, g, "haserr") {
+            let _ = rx_take_error(cx, g)
+        }
+        let _ = Native.rethrow(cx, pending)
+    } else {
+        rx_finish_void(cx, g)
+    }
 }
 
 pub fn Cx.run_owned(cx: Cx, owner: u32, f: u32, args: [u32]) -> u32 needs { Native } {

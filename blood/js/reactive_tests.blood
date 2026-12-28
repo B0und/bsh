@@ -235,3 +235,311 @@ test "batch_call batches JS writes and returns the callback result" {
         assert out == "effect 0,inside 7,effect 7"
     }
 }
+
+
+test "JS Provider child memos keep siblings from re-running in arrays and nested results" {
+    provide { Native } {
+        let .Some(cx) = rx_blood_reactive_fixture() else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        cx.eval(r#"
+            import { context, signal } from 'fixture';
+            const Theme = context('light');
+            const on = signal(false);
+            const made = [];
+            const Child = () => { made.push(Theme()); return 'child'; };
+            const rendered = Theme.Provider({
+              value: 'dark',
+              get children() { return [() => (on() ? 'on' : 'off'), () => Child()]; },
+            });
+            const first = rendered().join(',');
+            on.set(true);
+            const second = rendered().join(',');
+            const flat = [first, second, made.join(',')].join('|');
+
+            const made2 = [];
+            const rendered2 = Theme.Provider({
+              value: 'dark',
+              get children() {
+                return () => [
+                  () => (on() ? 'ON' : 'OFF'),
+                  () => { made2.push(Theme()); return 'child2'; },
+                ];
+              },
+            });
+            const first2 = rendered2().join(',');
+            on.set(false);
+            const second2 = rendered2().join(',');
+            const nested = [first2, second2, made2.join(',')].join('|');
+            globalThis.result = flat + '#' + nested;
+        "#)?
+        let out = cx.text(Native.get(cx, Native.global(cx), "result"))
+        assert out == "off,child|on,child|dark#ON,child2|OFF,child2|dark"
+    }
+}
+
+test "JS Provider child memos preserve context and clean up on replacement" {
+    provide { Native } {
+        let .Some(cx) = rx_blood_reactive_fixture() else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        cx.eval(r#"
+            import { context, signal, cleanup } from 'fixture';
+            const Theme = context('light');
+            const which = signal('a');
+            const log = [];
+            const makeChild = (name) => () => {
+              log.push('run:' + name + ':' + Theme());
+              cleanup(() => log.push('clean:' + name));
+              return name + ':' + Theme();
+            };
+            const rendered = Theme.Provider({
+              value: 'dark',
+              get children() {
+                return [makeChild(which())];
+              },
+            });
+            const first = rendered().join(',');
+            which.set('b');
+            const second = rendered().join(',');
+            globalThis.result = [first, second, log.join(',')].join('|');
+        "#)?
+        let out = cx.text(Native.get(cx, Native.global(cx), "result"))
+        assert out == "a:dark|b:dark|run:a:dark,clean:a,run:b:dark"
+    }
+}
+
+test "JS Provider children getter failure keeps its last value and reports once" {
+    provide { Native } {
+        let .Some(cx) = rx_blood_reactive_fixture() else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        cx.eval(r#"
+            import { context, signal } from 'fixture';
+            const Theme = context('light');
+            const fail = signal(false);
+            let getterRuns = 0;
+            const log = [];
+            const rendered = Theme.Provider({
+              value: 'dark',
+              get children() {
+                getterRuns++;
+                if (fail()) throw new Error('getter boom');
+                return 'ok';
+              },
+            });
+            const first = rendered().join(',');
+            try { fail.set(true); } catch (e) { log.push('caught:' + e.message); }
+            const beforeRead = getterRuns;
+            const after = rendered().join(',');
+            const afterRead = getterRuns;
+            fail.set(false);
+            globalThis.result = [
+              first, log.join(','), beforeRead, after, afterRead, getterRuns,
+            ].join('|');
+        "#)?
+        let out = cx.text(Native.get(cx, Native.global(cx), "result"))
+        assert out == "ok|caught:getter boom|2|ok|2|3"
+    }
+}
+
+test "JS Provider child flattening is bounded by depth and total items" {
+    provide { Native } {
+        let .Some(cx) = rx_blood_reactive_fixture() else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        cx.eval(r#"
+            import { context } from 'fixture';
+            const Theme = context('light');
+            const deep = () => {
+              let x = 'leaf';
+              for (let i = 0; i < 70; i++) x = [x];
+              return x;
+            };
+            const wide = [];
+            wide.length = 1048576;
+            const cycle = [];
+            cycle.push(cycle, cycle);
+            const attempt = (name, children) => {
+              try {
+                const rendered = Theme.Provider({ value: 'dark', children });
+                rendered();
+                return name + ':ok';
+              } catch (e) {
+                return name + ':' + e.name + ':' + e.message;
+              }
+            };
+            globalThis.result = [
+              attempt('deep', deep()),
+              attempt('wide', [wide, wide]),
+              attempt('cycle', cycle),
+            ].join('|');
+        "#)?
+        let out = cx.text(Native.get(cx, Native.global(cx), "result"))
+        assert out.contains("deep:TypeError:nsh: children nested too deeply")
+        assert out.contains("wide:RangeError:nsh: arrays of more than 1048576 items in all cannot be read (one says it has 1048576)")
+        assert out.contains("cycle:TypeError:nsh: children nested too deeply")
+    }
+}
+
+test "owner disposal completes cleanups after a failure and rethrows the first error once" {
+    provide { Native } {
+        let .Some(cx) = rx_blood_reactive_fixture() else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        cx.eval(r#"
+            import { signal, effect, cleanup } from 'fixture';
+            globalThis.a = signal(0);
+            globalThis.trigger = signal(0);
+            globalThis.log = [];
+            effect(() => { log.push('watch ' + trigger()); });
+            globalThis.make = () => {
+              effect(() => {
+                const v = a();
+                log.push('run ' + v);
+                cleanup(() => {
+                  log.push('writer ' + v);
+                  try { trigger.set(v + 10); log.push('wrote ' + v); }
+                  catch (e) { log.push('write caught ' + e.message); }
+                });
+                cleanup(() => { log.push('later ' + v); throw new Error('later boom'); });
+                cleanup(() => { log.push('first ' + v); throw new Error('first boom'); });
+              });
+              effect(() => {
+                const v = a();
+                log.push('sib ' + v);
+                cleanup(() => log.push('sib clean ' + v));
+              });
+            };
+        "#)?
+        let owner = Cx.new_owner(cx, 0)
+        let make = Native.get(cx, Native.global(cx), "make")
+        let _ = Cx.run_owned(cx, owner, make, [])
+        Cx.dispose(cx, owner)
+        assert Native.failed(cx) != 0
+        let err = Native.error(cx)
+        let msg = cx.text(err)
+        assert msg.contains("first boom")
+        assert Native.failed(cx) == 0
+        Cx.dispose(cx, owner)
+        assert Native.failed(cx) == 0
+        let _ = cx.eval("globalThis.a.set(1)")?
+        let _ = cx.eval("globalThis.trigger.set(20)")?
+        let _ = cx.eval("globalThis.result = globalThis.log.join(',')")?
+        let out = cx.text(Native.get(cx, Native.global(cx), "result"))
+        assert out == "watch 0,run 0,sib 0,sib clean 0,first 0,later 0,writer 0,watch 10,wrote 0,watch 20"
+
+        // Disposed graph nodes retain no value, callback, context or child
+        // references.
+        let g = Native.get(cx, STATE, "__bsh_reactive_graph")
+        let nodes = Cx.get(cx, g, "nodes")
+        let len = Native.length(cx, nodes)
+        let i: u32 = 1
+        while i < len {
+            let node = Native.at(cx, nodes, i)
+            if node != 0 && Cx.kind(cx, node) == .Object {
+                let k = Native.numeric(cx, Cx.get(cx, node, "k")).to_u32()
+                let disposed = Native.numeric(cx, Cx.get(cx, node, "disposed")).to_u32()
+                if k == 5 || disposed != 0 {
+                    assert Cx.kind(cx, Cx.get(cx, node, "value")) == .Empty
+                    assert Cx.kind(cx, Cx.get(cx, node, "func")) == .Empty
+                    assert Cx.kind(cx, Cx.get(cx, node, "eq")) == .Empty
+                    assert Cx.kind(cx, Cx.get(cx, node, "ctx")) == .Empty
+                    assert Native.length(cx, Cx.get(cx, node, "src")) == 0
+                    assert Native.length(cx, Cx.get(cx, node, "obs")) == 0
+                    assert Native.length(cx, Cx.get(cx, node, "own")) == 0
+                    assert Native.length(cx, Cx.get(cx, node, "cl")) == 0
+                }
+            }
+            i += 1
+        }
+    }
+}
+
+test "Cx.signal_kind identifies accessors and Cx.readonly hides writers" {
+    provide { Native } {
+        let .Some(cx) = rx_blood_reactive_fixture() else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        cx.eval(r#"
+            import { signal, computed, linkedSignal, effect } from 'fixture';
+            const s = signal(1);
+            const c = computed(() => s() * 2);
+            const l = linkedSignal(() => s() + 10);
+            const plain = () => 1;
+            const fake = Object.assign(() => 1, { set() {}, update() {} });
+            globalThis.vals = { s, c, l, plain, fake };
+            globalThis.track = (fn) => effect(fn);
+        "#)?
+        let vals = Native.get(cx, Native.global(cx), "vals")
+        let s = Native.get(cx, vals, "s")
+        let c = Native.get(cx, vals, "c")
+        let l = Native.get(cx, vals, "l")
+        let plain = Native.get(cx, vals, "plain")
+        let fake = Native.get(cx, vals, "fake")
+        let (sa, sw) = Cx.signal_kind(cx, s)
+        assert sa
+        assert sw
+        let (ca, cw) = Cx.signal_kind(cx, c)
+        assert ca
+        assert !cw
+        let (la, lw) = Cx.signal_kind(cx, l)
+        assert la
+        assert lw
+        let (pa, _pw) = Cx.signal_kind(cx, plain)
+        assert !pa
+        let (fa, _fw) = Cx.signal_kind(cx, fake)
+        assert !fa
+        let ro = Cx.readonly(cx, s)
+        Native.set(cx, Native.global(cx), "ro", ro)
+        let lro = Cx.readonly(cx, l)
+        Native.set(cx, Native.global(cx), "lro", lro)
+        let (ra, rw) = Cx.signal_kind(cx, ro)
+        assert ra
+        assert !rw
+        let (sa2, sw2) = Cx.signal_kind(cx, s)
+        assert sa2
+        assert sw2
+        let (lra, lrw) = Cx.signal_kind(cx, lro)
+        assert lra
+        assert !lrw
+        let same_c = Cx.readonly(cx, c)
+        assert Native.equal(cx, same_c, c) != 0
+        let same_plain = Cx.readonly(cx, plain)
+        assert Native.equal(cx, same_plain, plain) != 0
+        let same_fake = Cx.readonly(cx, fake)
+        assert Native.equal(cx, same_fake, fake) != 0
+        let _ = cx.eval(r#"
+            if (typeof ro.set !== 'undefined' || typeof ro.update !== 'undefined') {
+              throw new Error('readonly exposes writers');
+            }
+            if (ro() !== 1) throw new Error('readonly value ' + ro());
+            if (lro() !== 11) throw new Error('linked readonly value ' + lro());
+            if (typeof lro.set !== 'undefined' || typeof lro.update !== 'undefined') {
+              throw new Error('linked readonly exposes writers');
+            }
+            const log = [];
+            track(() => log.push('r' + ro()));
+            vals.s.set(5);
+            if (log.join(',') !== 'r1,r5') throw new Error('readonly tracking ' + log.join(','));
+            if (ro() !== 5) throw new Error('readonly updated ' + ro());
+            if (lro() !== 15) throw new Error('linked readonly updated ' + lro());
+            let threw = false;
+            try { ro.set(9); } catch (e) { threw = e instanceof TypeError; }
+            if (!threw) throw new Error('readonly set should be missing');
+            if (vals.s() !== 5) throw new Error('readonly write changed source');
+            vals.l.set(100);
+            if (lro() !== 100) throw new Error('linked original write ' + lro());
+            vals.s.set(6);
+            if (lro() !== 16) throw new Error('linked readonly after source ' + lro());
+            globalThis.result = 'ok';
+        "#)?
+        assert cx.text(Native.get(cx, Native.global(cx), "result")) == "ok"
+    }
+}
