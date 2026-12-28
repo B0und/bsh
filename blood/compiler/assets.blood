@@ -1,0 +1,1189 @@
+/// Asset imports and their generated modules: fonts, images, audio, video,
+/// `?url` files and the app-relative `asset:/` paths they name.
+///
+/// Paths are named relative to the app's directory (`nsh.json`'s), and an
+/// imported file that resolves outside it (including through a symlink) is
+/// refused. The generated modules mirror the Rust bundler's: a font is
+/// `nsh:rt`'s `font(uri, family)`, an image is its `asset:/` URL with its
+/// size in points and density scales, and audio, video and `?url` files are
+/// their `asset:/` URL.
+namespace bsh.compiler
+
+pub struct AssetError {
+    message: str
+}
+
+pub const FONT_EXTENSIONS: [str; 4] = ["ttf", "otf", "woff", "woff2"]
+pub const AUDIO_EXTENSIONS: [str; 4] = ["wav", "m4a", "aac", "mp3"]
+pub const VIDEO_EXTENSIONS: [str; 4] = ["mp4", "mov", "m4v", "webm"]
+pub const IMAGE_EXTENSIONS: [str; 7] = ["png", "jpg", "jpeg", "gif", "webp", "heic", "svg"]
+const IMAGE_SCALES: [f64; 5] = [1.0, 1.5, 2.0, 3.0, 4.0]
+
+@derive(Copy, Eq)
+pub enum AssetKind { Url, Font, Media, Image }
+
+pub struct AssetModule {
+    pub code: str
+    pub assets: Vec<str>
+}
+
+pub fn strip_query(spec: str) -> str {
+    let i: u64 = 0u64
+    while i < spec.len() {
+        if spec.byte(i) == 63u8 { return spec[0..i].clone() }
+        i += 1u64
+    }
+    spec.clone()
+}
+
+pub fn is_url_suffix(spec: str) -> bool {
+    spec.ends_with("?url")
+}
+
+pub fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        let x: u8 = ascii_lower(a.byte(i))
+        let y: u8 = ascii_lower(b.byte(i))
+        if x != y { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn has_extension(path: str, extensions: [str]) -> bool {
+    let rel: str = strip_query(path)
+    let flavor = std.path.host_flavor()
+    let ext: str = match std.path.extension_view_in(flavor, rel) {
+        .Some(view) => view.to_owned(),
+        .None => return false,
+    }
+    for wanted in extensions {
+        if ascii_eq_ignore_case(ext, wanted) { return true }
+    }
+    false
+}
+
+pub fn classify_specifier(spec: str) -> Option<AssetKind> {
+    if is_url_suffix(spec) { return .Some(AssetKind.Url) }
+    let file: str = strip_query(spec)
+    if has_extension(file, FONT_EXTENSIONS) { return .Some(AssetKind.Font) }
+    if has_extension(file, AUDIO_EXTENSIONS) || has_extension(file, VIDEO_EXTENSIONS) {
+        return .Some(AssetKind.Media)
+    }
+    if has_extension(file, IMAGE_EXTENSIONS) { return .Some(AssetKind.Image) }
+    .None
+}
+
+/// Every extension the probe pass keeps away from esbuild's loaders.
+pub fn asset_extension_names() -> Vec<str> {
+    let all: Vec<str> = []
+    for x in FONT_EXTENSIONS { all.push(x.clone()) }
+    for x in AUDIO_EXTENSIONS { all.push(x.clone()) }
+    for x in VIDEO_EXTENSIONS { all.push(x.clone()) }
+    for x in IMAGE_EXTENSIONS { all.push(x.clone()) }
+    all
+}
+
+pub fn path_is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    let os_path: std.path.OsPath = std.path.OsPath.from_str(path)
+    let kind: Option<std.sys.FileKind> = try {
+        .Some(std.sys.Fs.stat_follow_os(os_path)?.kind)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match kind {
+        .Some(kind) => kind is std.sys.FileKind.File,
+        .None => false,
+    }
+}
+
+pub fn canonical_path(path: str) -> str needs { std.sys.Fs } fails { AssetError } {
+    try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { kind, path: at } => {
+            let where: str = if at.len() > 0u64 { at } else { path }
+            fail AssetError { message: "${where}: ${kind.message()}" }
+        },
+    }
+}
+
+pub fn relative_between(base: str, path: str) -> str {
+    let flavor = std.path.host_flavor()
+    if path == base { return "" }
+    if std.path.is_under_in(flavor, path, base) {
+        return std.path.relative_in(flavor, base, path)
+    }
+    std.path.relative_in(flavor, base, path)
+}
+
+pub fn slash_path(path: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < path.len() {
+        let b: u8 = path.byte(i)
+        if b == 92u8 { out.push_byte(47u8) } else { out.push_byte(b) }
+        i += 1u64
+    }
+    out.into_str() ?? ""
+}
+
+/// Joins an importer's directory and a relative specifier without resolving
+/// symlinks, so a link inside the app that points outside is still named by
+/// its in-app path in the diagnostic.
+pub fn lexical_request(importer: str, spec: str) -> str {
+    let file: str = strip_query(spec)
+    let flavor = std.path.host_flavor()
+    if std.path.is_abs_in(flavor, file) {
+        return std.path.normalize_in(flavor, file)
+    }
+    let parent: str = match std.path.parent_view_in(flavor, importer) {
+        .Some(view) => view.to_owned(),
+        .None => "",
+    }
+    let joined: str = if parent.len() > 0u64 {
+        std.path.join_in(flavor, parent, file)
+    } else {
+        file
+    }
+    std.path.normalize_in(flavor, joined)
+}
+
+pub struct Shipped {
+    pub name: str
+    pub real: str
+}
+
+/// Ships `path` under the app directory `root` and returns its `/`-separated
+/// name and canonical path. `lexical` is the requested path as spelled in the
+/// app, used for the name and the "links to" diagnostic.
+pub fn ship_asset(lexical: str, path: str, root: str) -> Shipped needs { std.sys.Fs } fails { AssetError } {
+    let real_root: str = canonical_path(root)?
+    let real: str = canonical_path(path)?
+    let flavor = std.path.host_flavor()
+    let real_rel = relative_between(real_root, real)
+    let inside: bool = real == real_root || std.path.is_under_in(flavor, real, real_root)
+    if !inside {
+        let lexical_inside: bool = lexical == real_root || std.path.is_under_in(flavor, lexical, real_root)
+        let shown: str = if lexical_inside {
+            let rel: str = relative_between(real_root, lexical)
+            let rel_slash: str = slash_path(rel)
+            let real_slash: str = slash_path(real)
+            "`${rel_slash}` links to ${real_slash}, which"
+        } else {
+            let rel: str = relative_between(real_root, lexical)
+            let rel_slash: str = slash_path(rel)
+            "`${rel_slash}`"
+        }
+        let root_slash: str = slash_path(real_root)
+        fail AssetError {
+            message: "${shown} is outside the app's directory ${root_slash}: the files an app imports ship with it, so move it inside",
+        }
+    }
+    let use_lexical: bool = lexical == real_root
+        || std.path.is_under_in(flavor, lexical, real_root)
+    let rel: str = if use_lexical {
+        relative_between(real_root, lexical)
+    } else {
+        real_rel
+    }
+    let name: str = slash_path(rel)
+    Shipped { name: name, real: real }
+}
+
+pub fn asset_url(name: str) -> str {
+    "asset:/${name}"
+}
+
+// ---- Fonts ---------------------------------------------------------------
+
+priv fn be16(data: [u8], off: u64) -> Option<u64> {
+    if off + 2u64 > data.len() { return .None }
+    let a: u64 = data[off].to_u64()
+    let b: u64 = data[off + 1u64].to_u64()
+    .Some((a << 8u64) | b)
+}
+
+priv fn be32(data: [u8], off: u64) -> Option<u64> {
+    if off + 4u64 > data.len() { return .None }
+    let a: u64 = data[off].to_u64()
+    let b: u64 = data[off + 1u64].to_u64()
+    let c: u64 = data[off + 2u64].to_u64()
+    let d: u64 = data[off + 3u64].to_u64()
+    .Some((a << 24u64) | (b << 16u64) | (c << 8u64) | d)
+}
+
+priv fn le16(data: [u8], off: u64) -> Option<u64> {
+    if off + 2u64 > data.len() { return .None }
+    let a: u64 = data[off].to_u64()
+    let b: u64 = data[off + 1u64].to_u64()
+    .Some(a | (b << 8u64))
+}
+
+priv fn le32(data: [u8], off: u64) -> Option<u64> {
+    if off + 4u64 > data.len() { return .None }
+    let a: u64 = data[off].to_u64()
+    let b: u64 = data[off + 1u64].to_u64()
+    let c: u64 = data[off + 2u64].to_u64()
+    let d: u64 = data[off + 3u64].to_u64()
+    .Some(a | (b << 8u64) | (c << 16u64) | (d << 24u64))
+}
+
+priv fn utf16be_to_utf8(bytes: [u8], start: u64, len: u64) -> str {
+    let out: Vec<u8> = []
+    let at: u64 = start
+    let end: u64 = start + len
+    while at + 1u64 < end {
+        let cp0: u32 = ((bytes[at].to_u64() << 8u64) | bytes[at + 1u64].to_u64()).to_u32()
+        let cp: u32 = cp0
+        at += 2u64
+        if cp >= 0xd800u32 && cp <= 0xdbffu32 && at + 1u64 < end {
+            let low: u32 = ((bytes[at].to_u64() << 8u64) | bytes[at + 1u64].to_u64()).to_u32()
+            if low >= 0xdc00u32 && low <= 0xdfffu32 {
+                cp = 0x10000u32 + ((cp - 0xd800u32) << 10u32) + (low - 0xdc00u32)
+                at += 2u64
+            }
+        }
+        if cp <= 0x7fu32 {
+            out.push(cp.to_u8())
+        } else if cp <= 0x7ffu32 {
+            out.push((0xc0u32 | (cp >> 6u32)).to_u8())
+            out.push((0x80u32 | (cp & 0x3fu32)).to_u8())
+        } else if cp <= 0xffffu32 {
+            out.push((0xe0u32 | (cp >> 12u32)).to_u8())
+            out.push((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+            out.push((0x80u32 | (cp & 0x3fu32)).to_u8())
+        } else {
+            out.push((0xf0u32 | (cp >> 18u32)).to_u8())
+            out.push((0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8())
+            out.push((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+            out.push((0x80u32 | (cp & 0x3fu32)).to_u8())
+        }
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+priv fn family_from_name_table(data: [u8], offset: u64) -> Option<str> {
+    let count: u64 = be16(data, offset + 2u64) ?? 0u64
+    let string_offset: u64 = be16(data, offset + 4u64) ?? 0u64
+    let records: u64 = offset + 6u64
+    for want_id in [16u64, 1u64] {
+        let i: u64 = 0u64
+        while i < count {
+            let rec: u64 = records + i * 12u64
+            let platform: u64 = be16(data, rec) ?? 999u64
+            let encoding: u64 = be16(data, rec + 2u64) ?? 999u64
+            let name_id: u64 = be16(data, rec + 6u64) ?? 0u64
+            if name_id == want_id && (platform == 0u64 || (platform == 3u64 && (encoding == 0u64 || encoding == 1u64))) {
+                let len: u64 = be16(data, rec + 8u64) ?? 0u64
+                let off: u64 = be16(data, rec + 10u64) ?? 0u64
+                let start: u64 = offset + string_offset + off
+                if start + len <= data.len() && len >= 2u64 {
+                    return .Some(utf16be_to_utf8(data, start, len))
+                }
+            }
+            i += 1u64
+        }
+    }
+    .None
+}
+
+pub fn family_from_sfnt(data: [u8]) -> Option<str> {
+    if data.len() < 12u64 { return .None }
+    let num: u64 = be16(data, 4u64) ?? 0u64
+    let i: u64 = 0u64
+    while i < num {
+        let rec: u64 = 12u64 + i * 16u64
+        if rec + 16u64 > data.len() { return .None }
+        if data[rec] == 110u8 && data[rec + 1u64] == 97u8 && data[rec + 2u64] == 109u8 && data[rec + 3u64] == 101u8 {
+            let off: u64 = be32(data, rec + 8u64) ?? 0u64
+            if off + 6u64 > data.len() { return .None }
+            return family_from_name_table(data, off)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn parse_woff1_name(data: [u8]) -> Option<str> {
+    if data.len() < 44u64 { return .None }
+    let num: u64 = be16(data, 12u64) ?? 0u64
+    let i: u64 = 0u64
+    while i < num {
+        let rec: u64 = 44u64 + i * 20u64
+        if rec + 20u64 > data.len() { return .None }
+        if data[rec] == 110u8 && data[rec + 1u64] == 97u8 && data[rec + 2u64] == 109u8 && data[rec + 3u64] == 101u8 {
+            let off: u64 = be32(data, rec + 4u64) ?? 0u64
+            let comp: u64 = be32(data, rec + 8u64) ?? 0u64
+            let orig: u64 = be32(data, rec + 12u64) ?? 0u64
+            if off + comp > data.len() { return .None }
+            let raw: [u8] = data[off..off + comp]
+            if comp == orig {
+                return family_from_name_table(raw, 0u64)
+            }
+            if orig > 16777216u64 { return .None }
+            let opts = std.compress.deflate.Options {
+                max_out: orig + 1u64,
+                max_blocks: 1000000u64,
+                size_hint: orig,
+            }
+            let inflated: Vec<u8> = try {
+                std.compress.deflate.inflate_zlib(raw, opts)?
+            } catch {
+                std.compress.deflate.Error.Malformed => return .None,
+                std.compress.deflate.Error.Truncated => return .None,
+                std.compress.deflate.Error.OutputTooLarge => return .None,
+                std.compress.deflate.Error.ChecksumMismatch => return .None,
+                std.compress.deflate.Error.BlockLimit => return .None,
+                std.compress.deflate.Error.UnsupportedDictionary => return .None,
+            }
+            return family_from_name_table(inflated.view_of(), 0u64)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn woff2_family(data: [u8], scratch: str) -> str needs { std.sys.Fs, std.sys.Process } fails { AssetError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(scratch)
+    let dir: str = std.path.join_in(std.path.host_flavor(), scratch, "woff2-${pid}-${nonce}")
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            fail AssetError { message: "could not create font scratch directory: ${kind.message()}" }
+        },
+    }
+    defer remove_tree_quiet(dir)
+    let input: str = std.path.join_in(std.path.host_flavor(), dir, "font.woff2")
+    let owned: Vec<u8> = []
+    owned.push_bytes(data)
+    try {
+        std.sys.Fs.write(input, owned)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            fail AssetError { message: "could not write font scratch file: ${kind.message()}" }
+        },
+    }
+    let cmd: std.sys.Command = std.sys.command("woff2_decompress")
+    std.sys.arg(mut cmd, "font.woff2")
+    std.sys.in_dir(mut cmd, dir)
+    let output: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            fail AssetError {
+                message: "WOFF2 font decoding requires the woff2_decompress tool: ${kind.message()}",
+            }
+        },
+    }
+    if !(output.status is std.sys.Exit.Code { code: 0u8 }) {
+        let detail: str = std.text.trim(output.stderr)
+        let shown: str = if detail.len() > 0u64 { detail } else { "woff2_decompress failed" }
+        fail AssetError { message: "WOFF2 font could not be decoded: $shown" }
+    }
+    let decoded: str = std.path.join_in(std.path.host_flavor(), dir, "font.ttf")
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(decoded)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            fail AssetError { message: "WOFF2 font decoded no TrueType data: ${kind.message()}" }
+        },
+    }
+    match family_from_sfnt(bytes.view_of()) {
+        .Some(family) => family,
+        .None => fail AssetError { message: "the font has no family name" },
+    }
+}
+
+/// The family name the font registers under (typographic family name 16 when
+/// present, else family name 1).
+pub fn font_family(data: [u8], scratch: str) -> str needs { std.sys.Fs, std.sys.Process } fails { AssetError } {
+    if data.len() == 0u64 {
+        fail AssetError { message: "font is empty (0 bytes)" }
+    }
+    if data.len() >= 4u64 && data[0] == 119u8 && data[1] == 79u8 && data[2] == 70u8 && data[3] == 50u8 {
+        return woff2_family(data, scratch)?
+    }
+    let family: Option<str> = if data.len() >= 4u64 && data[0] == 119u8 && data[1] == 79u8 && data[2] == 70u8 && data[3] == 70u8 {
+        parse_woff1_name(data)
+    } else {
+        family_from_sfnt(data)
+    }
+    match family {
+        .Some(name) => name,
+        .None => fail AssetError { message: "the font has no family name" },
+    }
+}
+
+// ---- Images --------------------------------------------------------------
+
+pub fn fmt_number(value: f64) -> str {
+    if value == 0.0 { return "0" }
+    let neg: bool = value < 0.0
+    let a: f64 = if neg { -value } else { value }
+    let scaled: i64 = (a * 1000000.0 + 0.5).to_i64()
+    let whole: i64 = scaled / 1000000
+    let frac: i64 = scaled % 1000000
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if neg { out.push_byte(45u8) }
+    out.push_i64(whole)
+    if frac != 0i64 {
+        let digits: std.bytes.Bytes = std.bytes.Bytes.new()
+        let f: i64 = frac
+        let place: i64 = 100000i64
+        while place > 0i64 {
+            let d: i64 = f / place
+            digits.push_byte((48i64 + d).to_u8())
+            f = f % place
+            place = place / 10i64
+        }
+        let mut_trim: u64 = digits.len()
+        while mut_trim > 0u64 && digits.byte(mut_trim - 1u64) == 48u8 {
+            mut_trim -= 1u64
+        }
+        out.push_byte(46u8)
+        let k: u64 = 0u64
+        while k < mut_trim {
+            out.push_byte(digits.byte(k))
+            k += 1u64
+        }
+    }
+    out.into_str() ?? ""
+}
+
+priv fn fmt_scale(scale: f64) -> str {
+    if scale == 1.5 { return "1.5" }
+    fmt_number(scale)
+}
+
+pub fn parse_density(path: str) -> Option<f64> {
+    let flavor = std.path.host_flavor()
+    let stem: str = match std.path.file_name_view_in(flavor, strip_query(path)) {
+        .Some(name) => {
+            let n: str = name.to_owned()
+            match std.path.extension_view_in(flavor, n) {
+                .Some(ext) => n[0..n.len() - ext.len() - 1u64].clone(),
+                .None => n,
+            }
+        }
+        .None => return .None,
+    }
+    // Require an @<decimal>x suffix.
+    let mut_found: bool = false
+    let at_value: u64 = 0u64
+    let scan: u64 = 0u64
+    while scan < stem.len() {
+        if stem.byte(scan) == 64u8 {
+            mut_found = true
+            at_value = scan
+        }
+        scan += 1u64
+    }
+    if !mut_found { return .None }
+    let tail: str = stem[at_value + 1u64..stem.len()].clone()
+    if !tail.ends_with("x") { return .None }
+    let text: str = tail[0..tail.len() - 1u64].clone()
+    if text.len() == 0u64 { return .None }
+    let dot: u64 = text.find(".") ?? 999999u64
+    if dot != 999999u64 {
+        if dot == 0u64 || dot + 1u64 >= text.len() { return .None }
+        let a: u64 = 0u64
+        while a < text.len() {
+            if a == dot { a += 1u64; continue }
+            let b: u8 = text.byte(a)
+            if b < 48u8 || b > 57u8 { return .None }
+            a += 1u64
+        }
+    } else {
+        let a: u64 = 0u64
+        while a < text.len() {
+            let b: u8 = text.byte(a)
+            if b < 48u8 || b > 57u8 { return .None }
+            a += 1u64
+        }
+    }
+    let value: f64 = try {
+        std.num.parse_f64(text)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let max_f32: f64 = 340282346638528859811704183484516925440.0
+    if value <= 0.0 || value > max_f32 { return .None }
+    // `u32::MAX as f32 / value` finite.
+    if value < 1.3e-29 { return .None }
+    .Some(value)
+}
+
+pub fn density_of(path: str) -> f64 {
+    match parse_density(path) {
+        .Some(d) => d,
+        .None => 1.0,
+    }
+}
+
+pub fn has_density(path: str) -> bool {
+    match parse_density(path) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn has_svg_extension(path: str) -> bool {
+    has_extension(path, ["svg"])
+}
+
+priv fn filename_parts(path: str) -> Option<(str, str)> {
+    let flavor = std.path.host_flavor()
+    let name: str = match std.path.file_name_view_in(flavor, strip_query(path)) {
+        .Some(v) => v.to_owned(),
+        .None => return .None,
+    }
+    let ext: str = match std.path.extension_view_in(flavor, name) {
+        .Some(v) => v.to_owned(),
+        .None => return .None,
+    }
+    let stem: str = name[0..name.len() - ext.len() - 1u64].clone()
+    .Some((stem, ext))
+}
+
+pub struct Variant {
+    pub scale: f64,
+    pub path: str
+}
+
+pub fn variants_existing(path: str) -> Vec<Variant> needs { std.sys.Fs } {
+    let out: Vec<Variant> = []
+    let clean: str = strip_query(path)
+    if !has_extension(clean, IMAGE_EXTENSIONS) || has_svg_extension(clean) || has_density(clean) {
+        return out
+    }
+    let (stem, ext): (str, str) = match filename_parts(clean) {
+        .Some(parts) => parts,
+        .None => return out,
+    }
+    let flavor = std.path.host_flavor()
+    let parent: str = match std.path.parent_view_in(flavor, clean) {
+        .Some(v) => v.to_owned(),
+        .None => "",
+    }
+    let i: u64 = 0u64
+    while i < IMAGE_SCALES.len() {
+        let scale: f64 = IMAGE_SCALES[i]
+        if scale != 1.0 {
+            let sibling_name: str = "${stem}@${fmt_scale(scale)}x.${ext}"
+            let sibling: str = if parent.len() > 0u64 {
+                std.path.join_in(flavor, parent, sibling_name)
+            } else {
+                sibling_name
+            }
+            if path_is_regular_file(sibling) {
+                out.push(Variant { scale: scale, path: sibling })
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn parse_svg_number(text: str) -> Option<(f64, bool)> {
+    let trimmed: str = std.text.trim(text)
+    if trimmed.len() == 0u64 { return .None }
+    let n: u64 = trimmed.len()
+    let end: u64 = 0u64
+    let seen_dot: bool = false
+    while end < n {
+        let b: u8 = trimmed.byte(end)
+        if b >= 48u8 && b <= 57u8 {
+            end += 1u64
+        } else if b == 46u8 && !seen_dot {
+            seen_dot = true
+            end += 1u64
+        } else {
+            break
+        }
+    }
+    if end == 0u64 { return .None }
+    let num_text: str = trimmed[0..end].clone()
+    let value: f64 = try {
+        std.num.parse_f64(num_text)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let unit: str = trimmed[end..n].clone()
+    if unit.len() == 0u64 || ascii_eq_ignore_case(unit, "px") { return .Some((value, false)) }
+    if unit == "%" { return .Some((value, true)) }
+    if ascii_eq_ignore_case(unit, "pt") { return .Some((value * 4.0 / 3.0, false)) }
+    if ascii_eq_ignore_case(unit, "pc") { return .Some((value * 16.0, false)) }
+    if ascii_eq_ignore_case(unit, "mm") { return .Some((value * 96.0 / 25.4, false)) }
+    if ascii_eq_ignore_case(unit, "cm") { return .Some((value * 96.0 / 2.54, false)) }
+    if ascii_eq_ignore_case(unit, "in") { return .Some((value * 96.0, false)) }
+    .None
+}
+
+priv fn svg_attr(attrs: str, wanted: str) -> Option<str> {
+    let i: u64 = 0u64
+    let n: u64 = attrs.len()
+    while i < n {
+        while i < n {
+            let b: u8 = attrs.byte(i)
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 47u8 { i += 1u64 } else { break }
+        }
+        if i >= n { break }
+        let name_start: u64 = i
+        while i < n {
+            let b: u8 = attrs.byte(i)
+            if b == 61u8 || b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { break }
+            i += 1u64
+        }
+        let name: str = attrs[name_start..i].clone()
+        while i < n {
+            let b: u8 = attrs.byte(i)
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { i += 1u64 } else { break }
+        }
+        if i >= n || attrs.byte(i) != 61u8 { continue }
+        i += 1u64
+        while i < n {
+            let b: u8 = attrs.byte(i)
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { i += 1u64 } else { break }
+        }
+        if i >= n { break }
+        let quote: u8 = attrs.byte(i)
+        let value: str = ""
+        if quote == 34u8 || quote == 39u8 {
+            i += 1u64
+            let start: u64 = i
+            while i < n && attrs.byte(i) != quote { i += 1u64 }
+            value = attrs[start..i].clone()
+            if i < n { i += 1u64 }
+        } else {
+            let start: u64 = i
+            while i < n {
+                let b: u8 = attrs.byte(i)
+                if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { break }
+                i += 1u64
+            }
+            value = attrs[start..i].clone()
+        }
+        if name == wanted { return .Some(value) }
+    }
+    .None
+}
+
+priv fn svg_viewbox(text: str) -> Option<(f64, f64)> {
+    let vals: Vec<f64> = []
+    let i: u64 = 0u64
+    let n: u64 = text.len()
+    while i < n {
+        while i < n {
+            let b: u8 = text.byte(i)
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 44u8 { i += 1u64 } else { break }
+        }
+        if i >= n { break }
+        let start: u64 = i
+        while i < n {
+            let b: u8 = text.byte(i)
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 44u8 { break }
+            i += 1u64
+        }
+        let part: str = text[start..i].clone()
+        let v: f64 = try {
+            std.num.parse_f64(part)?
+        } catch {
+            std.Malformed { .. } => return .None,
+        }
+        vals.push(v)
+    }
+    if vals.len() < 4u64 { return .None }
+    if vals[2] <= 0.0 || vals[3] <= 0.0 { return .None }
+    .Some((vals[2], vals[3]))
+}
+
+pub fn svg_size(data: [u8]) -> Result<(f64, f64), str> {
+    let text: str = try {
+        std.text.from_utf8_slice(trim_utf8_bom(data))?
+    } catch {
+        std.Malformed { .. } => return .Err("invalid SVG: not UTF-8"),
+    }
+    // Find the root <svg ...> element and validate tag balance.
+    let n: u64 = text.len()
+    let i: u64 = 0u64
+    let tags: Vec<str> = []
+    let saw_root: bool = false
+    let root_attrs: str = ""
+    let root_self_closing: bool = false
+    while i < n {
+        let b: u8 = text.byte(i)
+        if b != 60u8 { i += 1u64; continue }
+        if i + 3u64 < n && text.byte(i + 1u64) == 33u8 && text.byte(i + 2u64) == 45u8 && text.byte(i + 3u64) == 45u8 {
+            // comment
+            i += 4u64
+            let closed: bool = false
+            while i + 2u64 < n {
+                if text.byte(i) == 45u8 && text.byte(i + 1u64) == 45u8 && text.byte(i + 2u64) == 62u8 {
+                    i += 3u64
+                    closed = true
+                    break
+                }
+                i += 1u64
+            }
+            if !closed { return .Err("invalid SVG: unclosed comment") }
+            continue
+        }
+        if i + 1u64 < n && (text.byte(i + 1u64) == 63u8 || text.byte(i + 1u64) == 33u8) {
+            // declaration / doctype
+            let quote: u8 = 0u8
+            i += 2u64
+            let closed: bool = false
+            while i < n {
+                let c: u8 = text.byte(i)
+                if quote != 0u8 {
+                    if c == quote { quote = 0u8 }
+                } else if c == 34u8 || c == 39u8 {
+                    quote = c
+                } else if c == 62u8 {
+                    i += 1u64
+                    closed = true
+                    break
+                }
+                i += 1u64
+            }
+            if !closed { return .Err("invalid SVG: unclosed declaration") }
+            continue
+        }
+        if i + 1u64 < n && text.byte(i + 1u64) == 47u8 {
+            // closing tag
+            let start: u64 = i + 2u64
+            i = start
+            while i < n {
+                let c: u8 = text.byte(i)
+                if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 62u8 { break }
+                i += 1u64
+            }
+            let name: str = text[start..i].clone()
+            while i < n && text.byte(i) != 62u8 { i += 1u64 }
+            if i >= n { return .Err("invalid SVG: unclosed tag") }
+            i += 1u64
+            if tags.len() == 0u64 { return .Err("invalid SVG: mismatched closing tag") }
+            if name != tags[tags.len() - 1u64] { return .Err("invalid SVG: mismatched closing tag") }
+            tags.truncate(tags.len() - 1u64)
+            if tags.len() == 0u64 { break }
+            continue
+        }
+        // opening tag
+        let start: u64 = i + 1u64;
+        i = start
+        while i < n {
+            let c: u8 = text.byte(i)
+            if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 62u8 || c == 47u8 { break }
+            i += 1u64
+        }
+        let name: str = text[start..i].clone()
+        let attrs_start: u64 = i
+        let quote: u8 = 0u8
+        let closed: bool = false
+        let self_closing: bool = false
+        while i < n {
+            let c: u8 = text.byte(i)
+            if quote != 0u8 {
+                if c == quote { quote = 0u8 }
+            } else if c == 34u8 || c == 39u8 {
+                quote = c
+            } else if c == 62u8 {
+                self_closing = i > attrs_start && text.byte(i - 1u64) == 47u8
+                closed = true
+                break
+            }
+            i += 1u64
+        }
+        if !closed { return .Err("invalid SVG: unclosed tag <${name}>") }
+        let attrs_end: u64 = if self_closing { i - 1u64 } else { i }
+        let attrs: str = text[attrs_start..attrs_end].clone()
+        i += 1u64
+        if tags.len() == 0u64 {
+            if !saw_root {
+                if name != "svg" { return .Err("invalid SVG: root is not <svg>") }
+                saw_root = true
+                root_attrs = attrs
+                root_self_closing = self_closing
+            }
+        }
+        if !self_closing { tags.push(name) }
+    }
+    if !saw_root { return .Err("invalid SVG: root is not <svg>") }
+    if !root_self_closing && tags.len() != 0u64 { return .Err("invalid SVG: unclosed <svg> element") }
+    let vb: Option<(f64, f64)> = match svg_attr(root_attrs, "viewBox") {
+        .Some(v) => svg_viewbox(v),
+        .None => .None,
+    }
+    let w_attr: Option<(f64, bool)> = match svg_attr(root_attrs, "width") {
+        .Some(v) => parse_svg_number(v),
+        .None => .None,
+    }
+    let h_attr: Option<(f64, bool)> = match svg_attr(root_attrs, "height") {
+        .Some(v) => parse_svg_number(v),
+        .None => .None,
+    }
+    let (vbw, vbh): (f64, f64) = match vb {
+        .Some((x, y)) => (x, y),
+        .None => (0.0, 0.0),
+    }
+    let resolve_w: Option<f64> = match w_attr {
+        .Some((v, pct)) => if pct { if vbw > 0.0 { .Some(vbw * v / 100.0) } else { .None } } else { .Some(v) },
+        .None => .None,
+    }
+    let resolve_h: Option<f64> = match h_attr {
+        .Some((v, pct)) => if pct { if vbh > 0.0 { .Some(vbh * v / 100.0) } else { .None } } else { .Some(v) },
+        .None => .None,
+    }
+    match (resolve_w, resolve_h) {
+        (.Some(w), .Some(h)) => {
+            if w <= 0.0 || h <= 0.0 { return .Err("invalid SVG: non-positive size") }
+            .Ok((w, h))
+        }
+        (.Some(w), .None) => {
+            if vbw > 0.0 && vbh > 0.0 && w > 0.0 { .Ok((w, w * vbh / vbw)) }
+            else if w > 0.0 { .Ok((w, w)) }
+            else { .Err("invalid SVG: non-positive size") }
+        }
+        (.None, .Some(h)) => {
+            if vbw > 0.0 && vbh > 0.0 && h > 0.0 { .Ok((h * vbw / vbh, h)) }
+            else if h > 0.0 { .Ok((h, h)) }
+            else { .Err("invalid SVG: non-positive size") }
+        }
+        (.None, .None) => {
+            if vbw > 0.0 && vbh > 0.0 { .Ok((vbw, vbh)) }
+            else { .Err("invalid SVG: no size or viewBox") }
+        }
+    }
+}
+
+priv fn trim_utf8_bom(data: [u8]) -> [u8] {
+    if data.len() >= 3u64 && data[0] == 0xefu8 && data[1] == 0xbbu8 && data[2] == 0xbfu8 {
+        return data[3u64..data.len()]
+    }
+    data
+}
+
+priv fn tiff16(data: [u8], le: bool, off: u64, end: u64) -> Option<u64> {
+    if off + 2u64 > end { return .None }
+    if le { .Some(data[off].to_u64() | (data[off + 1u64].to_u64() << 8u64)) }
+    else { .Some((data[off].to_u64() << 8u64) | data[off + 1u64].to_u64()) }
+}
+
+priv fn tiff32(data: [u8], le: bool, off: u64, end: u64) -> Option<u64> {
+    if off + 4u64 > end { return .None }
+    if le {
+        .Some(data[off].to_u64() | (data[off + 1u64].to_u64() << 8u64) | (data[off + 2u64].to_u64() << 16u64) | (data[off + 3u64].to_u64() << 24u64))
+    } else {
+        .Some((data[off].to_u64() << 24u64) | (data[off + 1u64].to_u64() << 16u64) | (data[off + 2u64].to_u64() << 8u64) | data[off + 3u64].to_u64())
+    }
+}
+
+priv fn tiff_orientation(data: [u8], start: u64, len: u64) -> Option<u64> {
+    let end: u64 = start + len
+    if len < 8u64 || end > data.len() { return .None }
+    let le: bool = if data[start] == 73u8 && data[start + 1u64] == 73u8 { true }
+        else if data[start] == 77u8 && data[start + 1u64] == 77u8 { false }
+        else { return .None }
+    if (tiff16(data, le, start + 2u64, end) ?? 0u64) != 42u64 { return .None }
+    let ifd: u64 = start + (tiff32(data, le, start + 4u64, end) ?? 0u64)
+    let count: u64 = tiff16(data, le, ifd, end) ?? 0u64
+    let i: u64 = 0u64
+    while i < count {
+        let entry: u64 = ifd + 2u64 + i * 12u64
+        if entry + 12u64 > end { break }
+        if (tiff16(data, le, entry, end) ?? 0u64) == 0x0112u64 {
+            let field_type: u64 = tiff16(data, le, entry + 2u64, end) ?? 0u64
+            let count_v: u64 = tiff32(data, le, entry + 4u64, end) ?? 0u64
+            if count_v == 0u64 { return .None }
+            let value: u64 = match field_type {
+                1u64 | 6u64 => {
+                    if entry + 8u64 >= end { return .None }
+                    data[entry + 8u64].to_u64()
+                }
+                3u64 | 8u64 => tiff16(data, le, entry + 8u64, end) ?? 0u64,
+                4u64 | 9u64 => tiff32(data, le, entry + 8u64, end) ?? 0u64,
+                _ => return .None,
+            }
+            if value >= 1u64 && value <= 8u64 { return .Some(value) }
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn png_size(data: [u8]) -> Result<(f64, f64), str> {
+    if data.len() < 24u64 || data[0] != 0x89u8 || data[1] != 80u8 || data[2] != 78u8 || data[3] != 71u8 {
+        return .Err("not a PNG image")
+    }
+    let w: u64 = be32(data, 16u64) ?? 0u64
+    let h: u64 = be32(data, 20u64) ?? 0u64
+    if w == 0u64 || h == 0u64 { return .Err("invalid PNG dimensions") }
+    let out_w: f64 = w.to_f64()
+    let out_h: f64 = h.to_f64()
+    let at: u64 = 8u64
+    while at + 8u64 <= data.len() {
+        let len: u64 = be32(data, at) ?? 0u64
+        if at + 12u64 + len > data.len() { break }
+        if data[at + 4u64] == 101u8 && data[at + 5u64] == 88u8 && data[at + 6u64] == 73u8 && data[at + 7u64] == 102u8 {
+            let start: u64 = at + 8u64
+            let pay: u64 = if len >= 6u64 && data[start] == 69u8 && data[start + 1u64] == 120u8 && data[start + 2u64] == 105u8 && data[start + 3u64] == 102u8 {
+                start + 6u64
+            } else { start }
+            let plen: u64 = start + len - pay
+            if tiff_orientation(data, pay, plen) is .Some(o) && o >= 5u64 && o <= 8u64 {
+                let t: f64 = out_w; out_w = out_h; out_h = t
+            }
+            break
+        }
+        if data[at + 4u64] == 73u8 && data[at + 5u64] == 69u8 && data[at + 6u64] == 78u8 && data[at + 7u64] == 68u8 { break }
+        at += 12u64 + len
+    }
+    .Ok((out_w, out_h))
+}
+
+priv fn jpeg_size(data: [u8]) -> Result<(f64, f64), str> {
+    if data.len() < 4u64 || data[0] != 0xffu8 || data[1] != 0xd8u8 {
+        return .Err("not a JPEG image")
+    }
+    let at: u64 = 2u64
+    let w: f64 = 0.0
+    let h: f64 = 0.0
+    let orientation: Option<u64> = .None
+    while at + 1u64 < data.len() {
+        if data[at] != 0xffu8 { at += 1u64; continue }
+        while at < data.len() && data[at] == 0xffu8 { at += 1u64 }
+        if at >= data.len() { break }
+        let marker: u8 = data[at]
+        at += 1u64
+        if marker == 0xd9u8 || marker == 0xdau8 { break }
+        if marker == 0x01u8 || (marker >= 0xd0u8 && marker <= 0xd8u8) { continue }
+        if at + 2u64 > data.len() { break }
+        let seg_len: u64 = be16(data, at) ?? 0u64
+        if seg_len < 2u64 { break }
+        let seg_start: u64 = at + 2u64
+        let seg_end: u64 = at + seg_len
+        if seg_end > data.len() { break }
+        if marker == 0xe1u8 && seg_len >= 8u64 && data[seg_start] == 69u8
+            && data[seg_start + 1u64] == 120u8 && data[seg_start + 2u64] == 105u8
+            && data[seg_start + 3u64] == 102u8 && data[seg_start + 4u64] == 0u8 && data[seg_start + 5u64] == 0u8 {
+            orientation = tiff_orientation(data, seg_start + 6u64, seg_end - seg_start - 6u64)
+        }
+        let is_sof: bool = (marker >= 0xc0u8 && marker <= 0xc3u8) || (marker >= 0xc5u8 && marker <= 0xc7u8)
+            || (marker >= 0xc9u8 && marker <= 0xcbu8) || (marker >= 0xcdu8 && marker <= 0xcfu8)
+        if is_sof && seg_len >= 7u64 {
+            h = (be16(data, seg_start + 1u64) ?? 0u64).to_f64()
+            w = (be16(data, seg_start + 3u64) ?? 0u64).to_f64()
+            break
+        }
+        at = seg_end
+    }
+    if w <= 0.0 || h <= 0.0 { return .Err("invalid JPEG dimensions") }
+    match orientation {
+        .Some(o) => if o >= 5u64 && o <= 8u64 { return .Ok((h, w)) },
+        .None => {},
+    }
+    .Ok((w, h))
+}
+
+pub fn bitmap_size(data: [u8]) -> Result<(f64, f64), str> {
+    if data.len() >= 8u64 && data[0] == 0x89u8 && data[1] == 80u8 && data[2] == 78u8 && data[3] == 71u8 {
+        return png_size(data)
+    }
+    if data.len() >= 2u64 && data[0] == 0xffu8 && data[1] == 0xd8u8 {
+        return jpeg_size(data)
+    }
+    if data.len() >= 10u64 && (data[0] == 71u8 || data[0] == 71u8) && data[1] == 73u8 && data[2] == 70u8 {
+        let w: u64 = le16(data, 6u64) ?? 0u64
+        let h: u64 = le16(data, 8u64) ?? 0u64
+        if w > 0u64 && h > 0u64 { return .Ok((w.to_f64(), h.to_f64())) }
+        return .Err("invalid GIF dimensions")
+    }
+    if data.len() >= 30u64 && data[0] == 82u8 && data[1] == 73u8 && data[2] == 70u8 && data[3] == 70u8
+        && data[8] == 87u8 && data[9] == 69u8 && data[10] == 66u8 && data[11] == 80u8 {
+        // VP8X
+        if data[12] == 86u8 && data[13] == 80u8 && data[14] == 56u8 && data[15] == 88u8 {
+            let w: u64 = data[24].to_u64() | (data[25].to_u64() << 8u64) | (data[26].to_u64() << 16u64)
+            let h: u64 = data[27].to_u64() | (data[28].to_u64() << 8u64) | (data[29].to_u64() << 16u64)
+            return .Ok(((w + 1u64).to_f64(), (h + 1u64).to_f64()))
+        }
+        // VP8L
+        if data[12] == 86u8 && data[13] == 80u8 && data[14] == 56u8 && data[15] == 76u8 && data.len() >= 25u64 {
+            let bits: u64 = le32(data, 21u64) ?? 0u64
+            let w: u64 = (bits & 0x3fffu64) + 1u64
+            let h: u64 = ((bits >> 14u64) & 0x3fffu64) + 1u64
+            return .Ok((w.to_f64(), h.to_f64()))
+        }
+        // VP8
+        if data[12] == 86u8 && data[13] == 80u8 && data[14] == 56u8 && data[15] == 32u8 && data.len() >= 30u64 {
+            let w: u64 = (le16(data, 26u64) ?? 0u64) & 0x3fffu64
+            let h: u64 = (le16(data, 28u64) ?? 0u64) & 0x3fffu64
+            if w > 0u64 && h > 0u64 { return .Ok((w.to_f64(), h.to_f64())) }
+        }
+        return .Err("unsupported WebP image")
+    }
+    // HEIC/HEIF: locate an `ispe` box's width/height.
+    if data.len() >= 12u64 && data[4] == 102u8 && data[5] == 116u8 && data[6] == 121u8 && data[7] == 112u8 {
+        let at: u64 = 0u64
+        let n: u64 = data.len()
+        while at + 20u64 <= n {
+            if data[at + 4u64] == 105u8 && data[at + 5u64] == 115u8 && data[at + 6u64] == 112u8 && data[at + 7u64] == 101u8 {
+                let w: u64 = be32(data, at + 12u64) ?? 0u64
+                let h: u64 = be32(data, at + 16u64) ?? 0u64
+                if w > 0u64 && h > 0u64 { return .Ok((w.to_f64(), h.to_f64())) }
+            }
+            at += 1u64
+        }
+        return .Err("invalid HEIF dimensions")
+    }
+    .Err("not a supported image")
+}
+
+pub fn image_size(path: str, data: [u8]) -> Result<(f64, f64), str> {
+    if has_svg_extension(path) {
+        return svg_size(data)
+    }
+    bitmap_size(data)
+}
+
+/// Builds the module for one asset import. `lexical` and `resolved` are the
+/// requested and canonical target paths; `root` is the app's directory and
+/// `scratch` a temporary directory used by font decoding.
+pub fn module_for(kind: AssetKind, spec: str, lexical: str, resolved: str, root: str, scratch: str) -> AssetModule needs { std.sys.Fs, std.sys.Process } fails { AssetError } {
+    let shipped: Shipped = ship_asset(lexical, resolved, root)?
+    let url: str = asset_url(shipped.name)
+    let assets: Vec<str> = [shipped.name.clone()]
+    match kind {
+        .Url => {
+            return AssetModule { code: "export default \"${url}\";", assets: assets }
+        }
+        .Media => {
+            return AssetModule { code: "export default \"${url}\";", assets: assets }
+        }
+        .Font => {
+            let data: Vec<u8> = try {
+                std.sys.Fs.read(shipped.real)?
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    fail AssetError { message: "cannot read ${shipped.name}: ${kind.message()}" }
+                },
+            }
+            let family: str = try {
+                font_family(data.view_of(), scratch)?
+            } catch {
+                AssetError { message } => {
+                    fail AssetError { message: "${shipped.name}\ncannot read font: $message" }
+                },
+            }
+            let family_js: str = js_string(family)
+            return AssetModule {
+                code: "import { font } from \"nsh:rt\";\nexport default font(\"${url}\", ${family_js});",
+                assets: assets,
+            }
+        }
+        .Image => {
+            let is_svg: bool = has_svg_extension(lexical)
+            let variant_list: Vec<Variant> = if is_svg { [] } else { variants_existing(lexical) }
+            let extra: Vec<str> = []
+            let scales: Vec<f64> = []
+            let data: Vec<u8> = try {
+                std.sys.Fs.read(shipped.real)?
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    fail AssetError { message: "cannot read ${shipped.name}: ${kind.message()}" }
+                },
+            }
+            let (pixels_w, pixels_h): (f64, f64) = match image_size(lexical, data.view_of()) {
+                .Ok(size) => size,
+                .Err(reason) => {
+                    if is_svg {
+                        fail AssetError { message: "${shipped.name}\n${reason}" }
+                    }
+                    fail AssetError { message: "${shipped.name}\ncannot read image: ${reason}" }
+                },
+            }
+            let scale: f64 = density_of(lexical)
+            let points_w: f64 = pixels_w / scale
+            let points_h: f64 = pixels_h / scale
+            let i: u64 = 0u64
+            while i < variant_list.len() {
+                let variant = variant_list[i]
+                let v_lexical: str = variant.path.clone()
+                let v_shipped: Shipped = ship_asset(v_lexical, variant.path, root)?
+                let v_data: Vec<u8> = try {
+                    std.sys.Fs.read(v_shipped.real)?
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        fail AssetError { message: "${v_shipped.name}\ncannot read image: ${kind.message()}" }
+                    },
+                }
+                let _vp: (f64, f64) = match image_size(v_lexical, v_data.view_of()) {
+                    .Ok(size) => size,
+                    .Err(reason) => {
+                        fail AssetError { message: "${v_shipped.name}\ncannot read image: ${reason}" }
+                    },
+                }
+                extra.push(v_shipped.name)
+                scales.push(variant.scale)
+                i += 1u64
+            }
+            let w_text: str = fmt_number(points_w)
+            let h_text: str = fmt_number(points_h)
+            let scales_text: str = ""
+            if scales.len() > 0u64 {
+                scales_text.push(", scales: [1")
+                let j: u64 = 0u64
+                while j < scales.len() {
+                    scales_text.push(", ${fmt_scale(scales[j])}")
+                    j += 1u64
+                }
+                scales_text.push("]")
+            }
+            let all_assets: Vec<str> = [shipped.name.clone()]
+            let e: u64 = 0u64
+            while e < extra.len() {
+                all_assets.push(extra[e].clone())
+                e += 1u64
+            }
+            return AssetModule {
+                code: "export default { url: \"${url}\", size: { width: ${w_text}, height: ${h_text} }${scales_text} };",
+                assets: all_assets,
+            }
+        }
+    }
+}
+
+pub fn js_string(text: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(34u8)
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else { out.push_byte(b) }
+        i += 1u64
+    }
+    out.push_byte(34u8)
+    out.into_str() ?? ""
+}

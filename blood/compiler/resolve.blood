@@ -1,0 +1,808 @@
+/// App configuration and module resolution for the TSX bundler:
+/// the app directory (`nsh.json`), `resolve.conditions` and
+/// `resolve.alias`, the standard module catalog, module refusal rules and
+/// the esbuild metafile/source rewrite that keeps NSH imports and asset
+/// modules intact.
+namespace bsh.compiler
+
+pub struct ResolveError {
+    message: str
+}
+
+pub const STANDARD_MODULES: [str; 11] = [
+    "buffer", "console", "crypto", "fs/promises", "net", "os", "path",
+    "process", "url", "websocket", "zlib",
+]
+
+pub const UNSUPPORTED_NODE_MODULES: [str; 5] = [
+    "events", "assert", "util", "string_decoder", "fs",
+]
+
+pub const NSH_MODULES: [str; 15] = [
+    "nsh", "nsh:rt", "nsh/desktop", "nsh/extensions", "nsh/i18n",
+    "nsh/mobile", "nsh/web", "nsh/base", "nsh/base/plot", "nsh/test",
+    "nsh/test/runner", "nsh/updater", "nsh/desktop/window", "nsh/base/navigation",
+    "nsh/hot",
+]
+
+pub struct AliasEntry {
+    pub from: str
+    // None is `false` (an empty module); Some(path) is a path or a module.
+    pub to: Option<str>
+}
+
+pub struct ResolveConfig {
+    pub conditions: Vec<str>
+    pub has_conditions: bool
+    pub browser: bool
+    pub aliases: Vec<AliasEntry>
+    pub app_dir: str
+}
+
+pub struct AppLocation {
+    pub entry: str
+    pub root: str
+}
+
+pub fn is_standard_module(spec: str) -> bool {
+    for name in STANDARD_MODULES {
+        if spec == name { return true }
+    }
+    false
+}
+
+pub fn is_nsh_module(spec: str) -> bool {
+    for name in NSH_MODULES {
+        if spec == name { return true }
+    }
+    false
+}
+
+pub fn config_is_aliased(config: ResolveConfig, spec: str) -> bool {
+    for alias in config.aliases {
+        if alias.from == spec { return true }
+    }
+    false
+}
+
+pub fn config_alias(config: ResolveConfig, spec: str) -> Option<AliasEntry> {
+    let i: u64 = 0u64
+    while i < config.aliases.len() {
+        let entry: AliasEntry = AliasEntry {
+            from: config.aliases[i].from.clone(),
+            to: config.aliases[i].to.clone(),
+        }
+        if entry.from == spec { return .Some(entry) }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn path_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let os_path: std.path.OsPath = std.path.OsPath.from_str(path)
+    let kind: Option<std.sys.FileKind> = try {
+        .Some(std.sys.Fs.stat_follow_os(os_path)?.kind)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match kind {
+        .Some(k) => k is std.sys.FileKind.Dir,
+        .None => false,
+    }
+}
+
+pub fn path_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let os_path: std.path.OsPath = std.path.OsPath.from_str(path)
+    let kind: Option<std.sys.FileKind> = try {
+        .Some(std.sys.Fs.stat_follow_os(os_path)?.kind)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match kind {
+        .Some(k) => k is std.sys.FileKind.File,
+        .None => false,
+    }
+}
+
+priv fn canonical_or(path: str) -> str needs { std.sys.Fs } {
+    if !path_exists(path) { return path.clone() }
+    try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { .. } => path.clone(),
+    }
+}
+
+priv fn has_config(dir: str) -> bool needs { std.sys.Fs } {
+    let path = std.path.join_in(std.path.host_flavor(), dir, "nsh.json")
+    path_exists(path)
+}
+
+priv fn has_entry(dir: str) -> bool needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    for entry in entries {
+        if ascii_eq_ignore_case(entry.name, "App.tsx") {
+            return true
+        }
+    }
+    false
+}
+
+pub fn read_text_optional(path: str) -> Option<str> needs { std.sys.Fs } fails { ResolveError } {
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound { return .None }
+            fail ResolveError { message: "nsh.json: cannot be read: ${kind.message()}" }
+        },
+    }
+    let text: str = try {
+        if bytes.len() >= 3u64 && bytes[0] == 0xefu8 && bytes[1] == 0xbbu8 && bytes[2] == 0xbfu8 {
+            std.text.from_utf8_slice(bytes[3u64..bytes.len()])?
+        } else {
+            std.text.from_utf8_slice(bytes.view_of())?
+        }
+    } catch {
+        std.Malformed { .. } => fail ResolveError { message: "nsh.json: cannot be read: not UTF-8" },
+    }
+    .Some(text)
+}
+
+priv fn config_entry_parent(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let config_path: str = std.path.join_in(std.path.host_flavor(), dir, "nsh.json")
+    let text: str = match try {
+        read_text_optional(config_path)?
+    } catch {
+        ResolveError { .. } => return .None,
+    } {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let value: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let entry_val: Option<view std.json.Value> = value.get_view("entry")
+    let entry: str = match entry_val {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone(),
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    if entry.len() == 0u64 { return .None }
+    if std.path.is_abs_in(std.path.host_flavor(), entry) { return .None }
+    let parts: Vec<str> = entry.split("/")
+    for part in parts {
+        if part == ".." { return .None }
+    }
+    let full: str = std.path.join_in(std.path.host_flavor(), dir, entry)
+    let flavor = std.path.host_flavor()
+    let parent: str = match std.path.parent_view_in(flavor, full) {
+        .Some(v) => v.to_owned(),
+        .None => dir.clone(),
+    }
+    .Some(parent)
+}
+
+pub fn app_dir(dir: str) -> str needs { std.sys.Fs } {
+    if has_config(dir) { return dir.clone() }
+    let flavor = std.path.host_flavor()
+    let ancestors: Vec<str> = []
+    let cur: str = dir.clone()
+    let i: u64 = 0u64
+    while i < 4096u64 {
+        let next: Option<str> = match std.path.parent_view_in(flavor, cur) {
+            .Some(p) => .Some(p.to_owned()),
+            .None => .None,
+        }
+        match next {
+            .Some(parent) => {
+                if parent == cur { break }
+                ancestors.push(parent.clone())
+                cur = parent
+                i += 1u64
+            }
+            .None => break,
+        }
+    }
+    // Nearest config ancestor naming an entry above this directory.
+    let dir_real: str = canonical_or(dir)
+    let c: u64 = 0u64
+    while c < ancestors.len() {
+        let root: str = ancestors[c].clone()
+        if has_config(root) {
+            match config_entry_parent(root) {
+                .Some(entry_dir) => {
+                    let entry_real: str = canonical_or(entry_dir)
+                    if dir_real == entry_real || std.path.is_under_in(flavor, dir_real, entry_real) {
+                        return root
+                    }
+                }
+                .None => {},
+            }
+        }
+        c += 1u64
+    }
+    if has_entry(dir) { return dir.clone() }
+    let a: u64 = 0u64
+    while a < ancestors.len() {
+        if has_config(ancestors[a]) { return ancestors[a].clone() }
+        a += 1u64
+    }
+    let b: u64 = 0u64
+    while b < ancestors.len() {
+        if has_entry(ancestors[b]) { return ancestors[b].clone() }
+        b += 1u64
+    }
+    dir.clone()
+}
+
+pub fn locate_app(entry: str) -> AppLocation needs { std.sys.Fs } fails { ResolveError } {
+    let entry_real: str = try {
+        std.sys.Fs.resolve(entry)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            fail ResolveError { message: "entry not found: ${entry}: ${kind.message()}" }
+        },
+    }
+    let flavor = std.path.host_flavor()
+    let dir: str = match std.path.parent_view_in(flavor, entry_real) {
+        .Some(v) => v.to_owned(),
+        .None => ".",
+    }
+    let root: str = app_dir(dir)
+    AppLocation { entry: entry_real, root: root }
+}
+
+pub fn read_resolve_config(root: str) -> ResolveConfig needs { std.sys.Fs } fails { ResolveError } {
+    let mut_config: ResolveConfig = ResolveConfig {
+        conditions: [],
+        has_conditions: false,
+        browser: true,
+        aliases: [],
+        app_dir: root.clone(),
+    }
+    let config_path: str = std.path.join_in(std.path.host_flavor(), root, "nsh.json")
+    let text: str = match read_text_optional(config_path)? {
+        .Some(t) => t,
+        .None => return mut_config,
+    }
+    let document: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail ResolveError { message: "nsh.json: invalid JSON" },
+    }
+    let resolve_val: Option<view std.json.Value> = document.get_view("resolve")
+    let resolve: view std.json.Value = match resolve_val {
+        .Some(v) => v,
+        .None => return mut_config,
+    }
+    if !resolve.is_object() { return mut_config }
+    match resolve {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() {
+                let key: str = keys[i].clone()
+                let value: std.json.Value = values[i].clone()
+                if key == "conditions" {
+                    match value {
+                        .List { items } => {
+                            let conds: Vec<str> = []
+                            let ok: bool = true
+                            let j: u64 = 0u64
+                            while j < items.len() {
+                                match items[j].as_str() {
+                                    .Some(s) => conds.push(s.clone()),
+                                    .None => ok = false,
+                                }
+                                j += 1u64
+                            }
+                            if ok {
+                                mut_config.has_conditions = true
+                                mut_config.conditions = conds
+                                mut_config.browser = false
+                                for c in mut_config.conditions {
+                                    if c == "browser" { mut_config.browser = true }
+                                }
+                            }
+                        }
+                        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {},
+                    }
+                } else if key == "alias" {
+                    match value {
+                        .Object { keys: aliases, values: targets } => {
+                            let j: u64 = 0u64
+                            while j < aliases.len() {
+                                let from: str = aliases[j].clone()
+                                let target: std.json.Value = targets[j].clone()
+                                match target {
+                                    .Bool { value: flag } => {
+                                        if !flag {
+                                            mut_config.aliases.push(AliasEntry { from: from, to: .None })
+                                        }
+                                    }
+                                    .Str { value: to } => {
+                                        let resolved: str = if to.starts_with("./") || to.starts_with("../") {
+                                            let joined: str = std.path.join_in(std.path.host_flavor(), root, to)
+                                            std.path.normalize_in(std.path.host_flavor(), joined)
+                                        } else {
+                                            to.clone()
+                                        }
+                                        mut_config.aliases.push(AliasEntry { from: from, to: .Some(resolved) })
+                                    }
+                                    .Null | .Number { .. } | .List { .. } | .Object { .. } => {},
+                                }
+                                j += 1u64
+                            }
+                        }
+                        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+                    }
+                }
+                i += 1u64
+            }
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+    }
+    mut_config
+}
+
+/// The stable refusal for an external specifier that is not asset-like.
+pub fn module_refusal(config: ResolveConfig, spec: str) -> Option<str> {
+    if config_is_aliased(config, spec) { return .None }
+    if spec == "solid-js" || spec.starts_with("solid-js/") {
+        return .Some("`${spec}` is not part of nsh apps: import signal, computed, effect, batch, untracked, cleanup, context and mount from \"nsh\"")
+    }
+    if spec.starts_with("@nsh/llrt-types/") {
+        return .Some("nsh has no module `${spec}`")
+    }
+    if spec.starts_with("node:") {
+        return .Some("nsh has no module `${spec}`")
+    }
+    for name in UNSUPPORTED_NODE_MODULES {
+        if spec == name {
+            return .Some("nsh has no module `${spec}`")
+        }
+    }
+    if is_standard_module(spec) { return .None }
+    if spec == "nsh" || spec.starts_with("nsh/") || spec.starts_with("nsh:") {
+        if is_nsh_module(spec) { return .None }
+        let modules = "`nsh`, `nsh/base`, `nsh/base/plot`, `nsh/desktop`, `nsh/extensions`, `nsh/i18n`, `nsh/mobile`, `nsh/updater`, `nsh/web`"
+        return .Some("nsh has no module `${spec}`: nsh's modules are ${modules}")
+    }
+    .None
+}
+
+// ---- Metafile and source rewriting ---------------------------------------
+
+pub struct MetaEdge {
+    pub path: str
+    pub kind: str
+    pub external: bool
+    pub original: str
+    pub has_original: bool
+}
+
+pub struct MetaInput {
+    pub key: str,
+    pub imports: Vec<MetaEdge>
+}
+
+pub struct MetaFile {
+    pub inputs: Vec<MetaInput>
+    pub entry: str
+}
+
+pub fn parse_metafile(text: str) -> MetaFile fails { ResolveError } {
+    let root: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail ResolveError { message: "esbuild metafile is not JSON" },
+    }
+    let mut_inputs: Vec<MetaInput> = []
+    let inputs_val: Option<view std.json.Value> = root.get_view("inputs")
+    match inputs_val {
+        .Some(view) => match view {
+            .Object { keys, values } => {
+                let i: u64 = 0u64
+                while i < keys.len() {
+                    let key: str = keys[i].clone()
+                    let imports: Vec<MetaEdge> = []
+                    match values[i] {
+                        .Object { keys: fields, values: fvalues } => {
+                            let j: u64 = 0u64
+                            while j < fields.len() {
+                                if fields[j] == "imports" {
+                                    match fvalues[j] {
+                                        .List { items } => {
+                                            let k: u64 = 0u64
+                                            while k < items.len() {
+                                                match items[k] {
+                                                    .Object { keys: ek, values: ev } => {
+                                                        let path: str = ""
+                                                        let kind: str = "import-statement"
+                                                        let external: bool = false
+                                                        let original: str = ""
+                                                        let has_original: bool = false
+                                                        let e: u64 = 0u64
+                                                        while e < ek.len() {
+                                                            if ek[e] == "path" {
+                                                                if ev[e].as_str() is .Some(s) { path = s.clone() }
+                                                            } else if ek[e] == "kind" {
+                                                                if ev[e].as_str() is .Some(s) { kind = s.clone() }
+                                                            } else if ek[e] == "external" {
+                                                                if ev[e].as_bool() is .Some(b) { external = b }
+                                                            } else if ek[e] == "original" {
+                                                                if ev[e].as_str() is .Some(s) {
+                                                                    original = s.clone()
+                                                                    has_original = true
+                                                                }
+                                                            }
+                                                            e += 1u64
+                                                        }
+                                                        imports.push(MetaEdge {
+                                                            path: path,
+                                                            kind: kind,
+                                                            external: external,
+                                                            original: original,
+                                                            has_original: has_original,
+                                                        })
+                                                    }
+                                                    .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+                                                }
+                                                k += 1u64
+                                            }
+                                        }
+                                        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {},
+                                    }
+                                }
+                                j += 1u64
+                            }
+                        }
+                        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+                    }
+                    mut_inputs.push(MetaInput { key: key, imports: imports })
+                    i += 1u64
+                }
+            }
+            .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+        },
+        .None => {},
+    }
+    let entry: str = ""
+    let outputs_val: Option<view std.json.Value> = root.get_view("outputs")
+    match outputs_val {
+        .Some(view) => match view {
+            .Object { keys, values } => {
+                if keys.len() > 0u64 {
+                    if values[0u64] is .Object { keys: ok, values: ov } {
+                        let j: u64 = 0u64
+                        while j < ok.len() {
+                            if ok[j] == "entryPoint" {
+                                if ov[j].as_str() is .Some(s) { entry = s.clone() }
+                            }
+                            j += 1u64
+                        }
+                    }
+                }
+            }
+            .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+        },
+        .None => {},
+    }
+    MetaFile { inputs: mut_inputs, entry: entry }
+}
+
+pub fn is_code_path(path: str) -> bool {
+    layers_has_extension(path, ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"])
+}
+
+priv fn layers_has_extension(path: str, extensions: [str]) -> bool {
+    let flavor = std.path.host_flavor()
+    let ext: str = match std.path.extension_view_in(flavor, path) {
+        .Some(v) => v.to_owned(),
+        .None => return false,
+    }
+    for wanted in extensions {
+        if ascii_eq_ignore_case(ext, wanted) { return true }
+    }
+    false
+}
+
+priv fn skip_line_comment(src: str, i: u64) -> u64 {
+    let p: u64 = i
+    while p < src.len() && src.byte(p) != 10u8 { p += 1u64 }
+    p
+}
+
+priv fn skip_block_comment(src: str, i: u64) -> u64 {
+    let p: u64 = i + 2u64
+    while p + 1u64 < src.len() {
+        if src.byte(p) == 42u8 && src.byte(p + 1u64) == 47u8 { return p + 2u64 }
+        p += 1u64
+    }
+    src.len()
+}
+
+priv fn skip_quoted(src: str, i: u64) -> u64 {
+    let quote: u8 = src.byte(i)
+    let p: u64 = i + 1u64
+    while p < src.len() {
+        let b: u8 = src.byte(p)
+        if b == 92u8 { p += 2u64; continue }
+        if b == quote { return p + 1u64 }
+        if (b == 10u8 || b == 13u8) && quote != 96u8 && quote != 34u8 && quote != 39u8 { return p }
+        p += 1u64
+    }
+    src.len()
+}
+
+priv fn skip_ws_comments(src: str, i: u64) -> u64 {
+    let p: u64 = i
+    while p < src.len() {
+        let b: u8 = src.byte(p)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            p += 1u64
+        } else if b == 47u8 && p + 1u64 < src.len() && src.byte(p + 1u64) == 47u8 {
+            p = skip_line_comment(src, p + 2u64)
+        } else if b == 47u8 && p + 1u64 < src.len() && src.byte(p + 1u64) == 42u8 {
+            p = skip_block_comment(src, p)
+        } else {
+            break
+        }
+    }
+    p
+}
+
+priv fn ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 36u8 || b >= 128u8
+}
+
+priv fn ident_continue(b: u8) -> bool {
+    ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn decode_spec(src: str, start: u64, end: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let p: u64 = start
+    while p < end {
+        let b: u8 = src.byte(p)
+        if b == 92u8 && p + 1u64 < end {
+            let c: u8 = src.byte(p + 1u64)
+            if c == 110u8 { out.push_byte(10u8) }
+            else if c == 114u8 { out.push_byte(13u8) }
+            else if c == 116u8 { out.push_byte(9u8) }
+            else { out.push_byte(c) }
+            p += 2u64
+        } else {
+            out.push_byte(b)
+            p += 1u64
+        }
+    }
+    out.into_str() ?? ""
+}
+
+priv fn quoted_span(src: str, quote_pos: u64) -> (u64, u64) {
+    let quote: u8 = src.byte(quote_pos)
+    let p: u64 = quote_pos + 1u64
+    while p < src.len() {
+        let b: u8 = src.byte(p)
+        if b == 92u8 { p += 2u64; continue }
+        if b == quote { return (quote_pos + 1u64, p) }
+        p += 1u64
+    }
+    (quote_pos + 1u64, src.len())
+}
+
+priv fn find_static_import_quote(src: str, p: u64) -> Option<u64> {
+    if p < src.len() {
+        let b: u8 = src.byte(p)
+        if b == 34u8 || b == 39u8 { return .Some(p) }
+    }
+    let q: u64 = p
+    let mut_brace: u64 = 0u64
+    while q < src.len() {
+        let b: u8 = src.byte(q)
+        if b == 123u8 { mut_brace += 1u64; q += 1u64; continue }
+        if b == 125u8 { if mut_brace > 0u64 { mut_brace -= 1u64 }; q += 1u64; continue }
+        if b == 47u8 && q + 1u64 < src.len() && src.byte(q + 1u64) == 47u8 {
+            q = skip_line_comment(src, q + 2u64)
+            continue
+        }
+        if b == 47u8 && q + 1u64 < src.len() && src.byte(q + 1u64) == 42u8 {
+            q = skip_block_comment(src, q)
+            continue
+        }
+        if b == 34u8 || b == 39u8 || b == 96u8 {
+            if b != 96u8 {
+                // A string before `from` is an imported binding name (rare).
+                q = skip_quoted(src, q)
+                continue
+            }
+            q = skip_quoted(src, q)
+            continue
+        }
+        if ident_start(b) {
+            let st: u64 = q
+            q += 1u64
+            while q < src.len() && ident_continue(src.byte(q)) { q += 1u64 }
+            if src[st..q] == "from" {
+                let n: u64 = skip_ws_comments(src, q)
+                if n < src.len() && (src.byte(n) == 34u8 || src.byte(n) == 39u8) {
+                    return .Some(n)
+                }
+            }
+            continue
+        }
+        if b == 59u8 && mut_brace == 0u64 { return .None }
+        if (b == 10u8 || b == 13u8) && mut_brace == 0u64 {
+            let n: u64 = skip_ws_comments(src, q)
+            if n < src.len() && (src.byte(n) == 34u8 || src.byte(n) == 39u8 || ident_start(src.byte(n)) || src.byte(n) == 123u8) {
+                q = n
+                continue
+            }
+            return .None
+        }
+        q += 1u64
+    }
+    .None
+}
+
+priv fn find_export_from_quote(src: str, p: u64) -> Option<u64> {
+    let q: u64 = p
+    let mut_brace: u64 = 0u64
+    while q < src.len() {
+        let b: u8 = src.byte(q)
+        if b == 123u8 { mut_brace += 1u64; q += 1u64; continue }
+        if b == 125u8 { if mut_brace > 0u64 { mut_brace -= 1u64 }; q += 1u64; continue }
+        if b == 47u8 && q + 1u64 < src.len() && src.byte(q + 1u64) == 47u8 {
+            q = skip_line_comment(src, q + 2u64)
+            continue
+        }
+        if b == 47u8 && q + 1u64 < src.len() && src.byte(q + 1u64) == 42u8 {
+            q = skip_block_comment(src, q)
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            q = skip_quoted(src, q)
+            continue
+        }
+        if ident_start(b) {
+            let st: u64 = q
+            q += 1u64
+            while q < src.len() && ident_continue(src.byte(q)) { q += 1u64 }
+            if src[st..q] == "from" {
+                let n: u64 = skip_ws_comments(src, q)
+                if n < src.len() && (src.byte(n) == 34u8 || src.byte(n) == 39u8) {
+                    return .Some(n)
+                }
+            }
+            continue
+        }
+        if b == 59u8 && mut_brace == 0u64 { return .None }
+        if (b == 10u8 || b == 13u8) && mut_brace == 0u64 { return .None }
+        q += 1u64
+    }
+    .None
+}
+
+priv fn escape_quoted(text: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(34u8)
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else { out.push_byte(b) }
+        i += 1u64
+    }
+    out.push_byte(34u8)
+    out.into_str() ?? ""
+}
+
+/// Rewrites the module specifiers of `src` according to `replacements`
+/// (original specifier -> replacement path), leaving non-module strings and
+/// comments untouched.
+pub fn rewrite_imports(src: str, replacements: Map<str, str>) -> str {
+    if replacements.len() == 0u64 { return src.clone() }
+    let out: str = ""
+    let n: u64 = src.len()
+    let mut_i: u64 = 0u64
+    let seg: u64 = 0u64
+    let mut_progress: bool = true
+    while mut_i < n && mut_progress {
+        let b: u8 = src.byte(mut_i)
+        if b == 47u8 && mut_i + 1u64 < n && src.byte(mut_i + 1u64) == 47u8 {
+            mut_i = skip_line_comment(src, mut_i + 2u64)
+            continue
+        }
+        if b == 47u8 && mut_i + 1u64 < n && src.byte(mut_i + 1u64) == 42u8 {
+            mut_i = skip_block_comment(src, mut_i)
+            continue
+        }
+        if b == 34u8 || b == 39u8 || b == 96u8 {
+            mut_i = skip_quoted(src, mut_i)
+            continue
+        }
+        if ident_start(b) {
+            let prev: u8 = if mut_i > 0u64 { src.byte(mut_i - 1u64) } else { 0u8 }
+            let start: u64 = mut_i
+            mut_i += 1u64
+            while mut_i < n && ident_continue(src.byte(mut_i)) { mut_i += 1u64 }
+            let word: str = src[start..mut_i].clone()
+            let mut_quote: Option<u64> = .None
+            if prev != 46u8 {
+                if word == "import" {
+                    let p: u64 = skip_ws_comments(src, mut_i)
+                    if p < n && src.byte(p) == 46u8 {
+                        continue
+                    }
+                    if p < n && src.byte(p) == 40u8 {
+                        let q: u64 = skip_ws_comments(src, p + 1u64)
+                        if q < n && (src.byte(q) == 34u8 || src.byte(q) == 39u8) {
+                            mut_quote = .Some(q)
+                        }
+                    } else {
+                        let q: Option<u64> = find_static_import_quote(src, p)
+                        mut_quote = q
+                    }
+                } else if word == "export" {
+                    mut_quote = find_export_from_quote(src, mut_i)
+                } else if word == "require" {
+                    let p: u64 = skip_ws_comments(src, mut_i)
+                    if p < n && src.byte(p) == 40u8 {
+                        let q: u64 = skip_ws_comments(src, p + 1u64)
+                        if q < n && (src.byte(q) == 34u8 || src.byte(q) == 39u8) {
+                            mut_quote = .Some(q)
+                        }
+                    }
+                }
+            }
+            match mut_quote {
+                .Some(q) => {
+                    let (inner_start, inner_end): (u64, u64) = quoted_span(src, q)
+                    let spec: str = decode_spec(src, inner_start, inner_end)
+                    match replacements.lookup(spec) {
+                        .Some(replacement) => {
+                            if q > seg { out.push(src[seg..q]) }
+                            out.push(escape_quoted(replacement))
+                            let close: u64 = if inner_end < n { inner_end + 1u64 } else { inner_end }
+                            seg = close
+                            mut_i = close
+                        }
+                        .None => {
+                            mut_i = if inner_end < n { inner_end + 1u64 } else { inner_end }
+                        },
+                    }
+                }
+                .None => {},
+            }
+            continue
+        }
+        mut_i += 1u64
+    }
+    if seg < n { out.push(src[seg..n]) }
+    out
+}
+
+pub fn specifier_aliases(config: ResolveConfig) -> Vec<AliasEntry> {
+    config.aliases.clone()
+}

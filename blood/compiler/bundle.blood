@@ -1,13 +1,22 @@
 /// Bundle a TSX or TS entry with an explicitly selected esbuild executable and
 /// lower its preserved JSX to `nsh:rt` calls.
 ///
-/// esbuild runs directly from argv, never through a shell. NSH modules stay
-/// external, and JSX is preserved for [[lower]] so the final ESM bundle keeps
-/// `nsh` and `nsh:*` imports for the runtime.
+/// esbuild runs directly from argv, never through a shell. NSH modules and
+/// the standard module catalog stay external, JSX is preserved for [[lower]],
+/// `nsh.json` resolve aliases apply, and asset imports become the generated
+/// modules of the Rust bundler (font, image descriptor or `asset:/` URL).
 namespace bsh.compiler
 
 pub struct BundleError {
     message: str
+}
+
+pub struct BundleOutput {
+    pub code: str
+    /// Imported asset paths relative to `asset_root`, `/`-separated, sorted.
+    pub assets: Vec<str>
+    /// The app directory (`nsh.json`'s), canonical when it exists.
+    pub asset_root: str
 }
 
 const ESBUILD_ARGS: [str; 6] = [
@@ -19,7 +28,11 @@ const ESBUILD_ARGS: [str; 6] = [
     "--legal-comments=none",
 ]
 
-pub fn bundle(tool: str, entry: str) -> str needs { std.sys.Process, Parser } fails { BundleError } {
+pub fn bundle(tool: str, entry: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, Parser } fails { BundleError } {
+    bundle_output(tool, entry)?.code
+}
+
+pub fn bundle_output(tool: str, entry: str) -> BundleOutput needs { std.sys.Process, std.sys.Fs, std.sys.Env, Parser } fails { BundleError } {
     if tool.len() == 0u64 {
         fail BundleError { message: "esbuild executable path is empty" }
     }
@@ -27,27 +40,375 @@ pub fn bundle(tool: str, entry: str) -> str needs { std.sys.Process, Parser } fa
         fail BundleError { message: "bundle entry path is empty" }
     }
 
-    let cmd: std.sys.Command = std.sys.command(tool)
-    std.sys.arg(mut cmd, entry_arg(entry))
+    let location: AppLocation = try {
+        locate_app(entry)?
+    } catch {
+        ResolveError { message } => fail BundleError { message: message },
+    }
+    let config: ResolveConfig = try {
+        read_resolve_config(location.root)?
+    } catch {
+        ResolveError { message } => fail BundleError { message: message },
+    }
+    let asset_root: str = try {
+        std.sys.Fs.resolve(location.root)?
+    } catch {
+        std.sys.IoError { .. } => location.root.clone(),
+    }
+
+    let temp_base: str = std.sys.temp_dir()
+    let (pid, nonce): (i32, u64) = std.sys.Fs.temp_seed(entry)
+    let temp: str = std.path.join_in(std.path.host_flavor(), temp_base, "bsh-bundle-${pid}-${nonce}")
+    try {
+        std.sys.Fs.make_dir_all(temp)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            fail BundleError { message: "cannot create bundle scratch directory: ${kind.message()}" }
+        },
+    }
+    defer remove_tree_quiet(temp)
+
+    // A `false` alias maps to an empty module.
+    let empty_module: str = std.path.join_in(std.path.host_flavor(), temp, "empty.js")
+    let has_false_alias: bool = false
+    for alias in config.aliases {
+        if alias.to is .None { has_false_alias = true }
+    }
+    if has_false_alias {
+        write_file(empty_module, "")?
+    }
+
+    let meta_path: str = std.path.join_in(std.path.host_flavor(), temp, "meta.json")
+    let probe_out: str = std.path.join_in(std.path.host_flavor(), temp, "probe.js")
+    let mut_probe: std.sys.Command = std.sys.command(tool)
+    std.sys.arg(mut mut_probe, entry_arg(entry))
+    append_common_args(mut mut_probe, config, empty_module)
+    std.sys.arg(mut mut_probe, "--metafile=${meta_path}")
+    std.sys.arg(mut mut_probe, "--outfile=${probe_out}")
+    run_esbuild(tool, entry, mut_probe)?
+
+    let meta_bytes: Vec<u8> = try {
+        std.sys.Fs.read(meta_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            fail BundleError { message: "could not read esbuild metafile: ${kind.message()}" }
+        },
+    }
+    let meta_text: str = try {
+        std.text.from_utf8_slice(meta_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => fail BundleError { message: "esbuild metafile is not UTF-8" },
+    }
+    let meta: MetaFile = try {
+        parse_metafile(meta_text)?
+    } catch {
+        ResolveError { message } => fail BundleError { message: message },
+    }
+
+    // Allocate temp copies for every code module in the graph.
+    let code_paths: Map<str, str> = Map.new()
+    let input_abs: Map<str, str> = Map.new()
+    let mut_inputs: Vec<MetaInput> = meta.inputs
+    let mut_code_index: u64 = 0u64
+    let i: u64 = 0u64
+    while i < mut_inputs.len() {
+        let input: MetaInput = MetaInput { key: mut_inputs[i].key.clone(), imports: [] }
+        let key: str = input.key
+        let real: str = try {
+            std.sys.Fs.resolve(key)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                fail BundleError { message: "${key}: ${kind.message()}" }
+            },
+        }
+        input_abs.insert(key.clone(), real.clone())
+        if is_code_path(key) {
+            let flavor = std.path.host_flavor()
+            let ext: str = match std.path.extension_view_in(flavor, key) {
+                .Some(v) => v.to_owned(),
+                .None => "js",
+            }
+            let name: str = "mod_${mut_code_index}.${ext}"
+            let temp_path: str = std.path.join_in(flavor, temp, name)
+            code_paths.insert(key, temp_path)
+            mut_code_index += 1u64
+        }
+        i += 1u64
+    }
+
+    let assets: Vec<str> = []
+    let asset_index: u64 = 0u64
+    let asset_cache: Map<str, str> = Map.new()
+    // Rewrite each code module's imports and asset modules.
+    let k: u64 = 0u64
+    while k < mut_inputs.len() {
+        let key: str = mut_inputs[k].key.clone()
+        let importer_abs: str = match input_abs.lookup(key) {
+            .Some(p) => p,
+            .None => key.clone(),
+        }
+        let replacements: Map<str, str> = Map.new()
+        let edges: Vec<MetaEdge> = mut_inputs[k].imports.clone()
+        let e: u64 = 0u64
+        while e < edges.len() {
+            let edge: MetaEdge = edges[e].clone()
+            if edge.external {
+                match classify_specifier(edge.path) {
+                    .Some(kind) => {
+                        let spec: str = edge.path.clone()
+                        let file: str = strip_query(spec)
+                        if is_url_suffix(spec) {
+                            if !is_relative_or_abs(file) {
+                                fail BundleError {
+                                    message: "`${spec}`: a `?url` import names its file by a relative path",
+                                }
+                            }
+                        } else if !is_relative_or_abs(file) {
+                            // A package asset is resolved through esbuild's
+                            // resolver; without one it is a missing file.
+                            fail BundleError { message: "`${spec}`: no such file" }
+                        }
+                        let lexical: str = lexical_request(importer_abs, spec)
+                        if !path_is_regular_file(lexical) {
+                            fail BundleError { message: "`${spec}`: no such file" }
+                        }
+                        let resolved: str = try {
+                            std.sys.Fs.resolve(lexical)?
+                        } catch {
+                            std.sys.IoError { kind, .. } => {
+                                fail BundleError { message: "`${spec}`: ${kind.message()}" }
+                            },
+                        }
+                        let cache_key: str = asset_cache_key(kind, lexical)
+                        let temp_module: str = match asset_cache.lookup(cache_key) {
+                            .Some(existing) => existing,
+                            .None => {
+                                let built: AssetModule = try {
+                                    module_for(kind, spec, lexical, resolved, asset_root, temp)?
+                                } catch {
+                                    AssetError { message } => fail BundleError { message: message },
+                                }
+                                let a: u64 = 0u64
+                                while a < built.assets.len() {
+                                    assets.push(built.assets[a].clone())
+                                    a += 1u64
+                                }
+                                let path: str = std.path.join_in(
+                                    std.path.host_flavor(), temp, "asset_${asset_index}.js",
+                                )
+                                asset_index += 1u64
+                                write_file(path, built.code)?
+                                asset_cache.insert(cache_key, path.clone())
+                                path
+                            },
+                        }
+                        let original_spec: str = if edge.has_original { edge.original.clone() } else { spec }
+                        replacements.insert(original_spec, temp_module)
+                    }
+                    .None => {
+                        match module_refusal(config, edge.path) {
+                            .Some(message) => fail BundleError { message: message },
+                            .None => {},
+                        }
+                    },
+                }
+            } else {
+                let target_key: str = edge.path.clone()
+                let replacement: str = match code_paths.lookup(target_key) {
+                    .Some(path) => path,
+                    .None => match input_abs.lookup(target_key) {
+                        .Some(path) => path,
+                        .None => {
+                            let real: str = try {
+                                std.sys.Fs.resolve(target_key)?
+                            } catch {
+                                std.sys.IoError { .. } => target_key.clone(),
+                            }
+                            real
+                        },
+                    },
+                }
+                let original_spec: str = if edge.has_original { edge.original.clone() } else { target_key }
+                replacements.insert(original_spec, replacement)
+            }
+            e += 1u64
+        }
+        match code_paths.lookup(key) {
+            .Some(temp_path) => {
+                let src_bytes: Vec<u8> = try {
+                    std.sys.Fs.read(importer_abs)?
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        fail BundleError { message: "${key}: ${kind.message()}" }
+                    },
+                }
+                let src: str = try {
+                    std.text.from_utf8_slice(src_bytes.view_of())?
+                } catch {
+                    std.Malformed { .. } => fail BundleError { message: "${key}: source is not UTF-8" },
+                }
+                let rewritten: str = rewrite_imports(src, replacements)
+                write_file(temp_path, rewritten)?
+            }
+            .None => {},
+        }
+        k += 1u64
+    }
+
+    let entry_key: str = meta.entry.clone()
+    let temp_entry: str = match code_paths.lookup(entry_key) {
+        .Some(path) => path,
+        .None => match code_paths.lookup(entry_arg(entry)) {
+            .Some(path) => path,
+            .None => {
+                // Fall back to the code input whose canonical path is the entry.
+                let found: Option<str> = .None
+                let keys = input_abs.keys()
+                let z: u64 = 0u64
+                while z < keys.len() {
+                    if input_abs.lookup(keys[z]) is .Some(p) {
+                        if p == location.entry {
+                            if code_paths.lookup(keys[z]) is .Some(cp) { found = .Some(cp) }
+                        }
+                    }
+                    z += 1u64
+                }
+                match found {
+                    .Some(path) => path,
+                    .None => fail BundleError { message: "bundle entry was not found in the module graph: ${entry}" },
+                }
+            },
+        },
+    }
+
+    let temp_marker: str = match std.path.file_name_view_in(std.path.host_flavor(), temp) {
+        .Some(v) => v.to_owned(),
+        .None => temp.clone(),
+    }
+    let cwd_canon: str = try {
+        std.sys.Fs.resolve(".")?
+    } catch {
+        std.sys.IoError { .. } => location.root.clone(),
+    }
+    let mut_final: std.sys.Command = std.sys.command(tool)
+    std.sys.arg(mut mut_final, temp_entry)
+    append_common_args(mut mut_final, config, empty_module)
+    let final_output: std.sys.Output = run_esbuild_capture(tool, entry, mut_final, code_paths, cwd_canon, temp_marker)?
+    let bundled_raw: str = final_output.stdout
+
+    let bundled: str = restore_paths(bundled_raw, code_paths, cwd_canon, temp_marker)
+    let lowered: str = try {
+        lower(bundled)?
+    } catch {
+        CompileError { message, offset } => {
+            let (line, column) = line_column(bundled, offset)
+            fail BundleError { message: "${entry}:${line}:${column}: ${message}" }
+        },
+    }
+
+    assets.sort()
+    assets.dedup()
+    BundleOutput { code: lowered, assets: assets, asset_root: asset_root }
+}
+
+priv fn asset_cache_key(kind: AssetKind, lexical: str) -> str {
+    let tag: str = match kind {
+        .Url => "url",
+        .Font => "font",
+        .Media => "media",
+        .Image => "image",
+    }
+    "${tag}:${lexical}"
+}
+
+priv fn is_relative_or_abs(spec: str) -> bool {
+    let flavor = std.path.host_flavor()
+    spec.starts_with("./") || spec.starts_with("../") || std.path.is_abs_in(flavor, spec)
+}
+
+priv fn append_common_args(mut cmd: std.sys.Command, config: ResolveConfig, empty_module: str) {
     for arg in ESBUILD_ARGS {
         std.sys.arg(mut cmd, arg)
     }
+    std.sys.arg(mut cmd, "--external:nsh:rt")
+    for name in STANDARD_MODULES {
+        std.sys.arg(mut cmd, "--external:${name}")
+    }
+    for name in UNSUPPORTED_NODE_MODULES {
+        std.sys.arg(mut cmd, "--external:${name}")
+    }
+    std.sys.arg(mut cmd, "--external:node:*")
+    std.sys.arg(mut cmd, "--external:@nsh/llrt-types/*")
+    std.sys.arg(mut cmd, "--external:solid-js")
+    std.sys.arg(mut cmd, "--external:solid-js/*")
+    std.sys.arg(mut cmd, "--external:*?url")
+    let exts: Vec<str> = asset_extension_names()
+    for ext in exts {
+        std.sys.arg(mut cmd, "--external:*.${ext}")
+        let upper: str = ext_upper(ext)
+        if upper != ext {
+            std.sys.arg(mut cmd, "--external:*.${upper}")
+        }
+    }
+    for alias in config.aliases {
+        match alias.to {
+            .Some(target) => std.sys.arg(mut cmd, "--alias:${alias.from}=${target}"),
+            .None => std.sys.arg(mut cmd, "--alias:${alias.from}=${empty_module}"),
+        }
+    }
+    if config.has_conditions {
+        let conds: str = ""
+        let c: u64 = 0u64
+        while c < config.conditions.len() {
+            if c > 0u64 { conds.push(",") }
+            conds.push(config.conditions[c])
+            c += 1u64
+        }
+        std.sys.arg(mut cmd, "--conditions=${conds}")
+    }
+    if !config.browser {
+        std.sys.arg(mut cmd, "--platform=neutral")
+        std.sys.arg(mut cmd, "--main-fields=module,main")
+        std.sys.arg(mut cmd, "--define:process.env.NODE_ENV=\"production\"")
+    }
+}
 
+priv fn ext_upper(ext: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < ext.len() {
+        let b: u8 = ext.byte(i)
+        if b >= 97u8 && b <= 122u8 { out.push_byte(b - 32u8) } else { out.push_byte(b) }
+        i += 1u64
+    }
+    out.into_str() ?? ""
+}
+
+priv fn write_file(path: str, text: str) needs { std.sys.Fs } fails { BundleError } {
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            fail BundleError { message: "cannot write ${path}: ${kind.message()}" }
+        },
+    }
+}
+
+priv fn run_esbuild(tool: str, entry: str, cmd: std.sys.Command) needs { std.sys.Process } fails { BundleError } {
     let output: std.sys.Output = try {
         std.sys.Process.run_status(cmd)?
     } catch {
         std.sys.IoError { kind, path } => {
             let reason: str = if path.len() > 0u64 {
-                "${path}: ${std.sys.IoKind.message(kind)}"
+                "${path}: ${kind.message()}"
             } else {
-                std.sys.IoKind.message(kind)
+                kind.message()
             }
             fail BundleError {
                 message: "could not run esbuild at ${tool} for ${entry}: $reason"
             }
         },
     }
-
     if !(output.status is std.sys.Exit.Code { code: 0u8 }) {
         let stderr_text: str = std.text.trim(output.stderr)
         let stdout_text: str = std.text.trim(output.stdout)
@@ -62,16 +423,93 @@ pub fn bundle(tool: str, entry: str) -> str needs { std.sys.Process, Parser } fa
             message: "esbuild failed for ${entry} (${std.text.show(output.status)}): $detail"
         }
     }
+}
 
-    let bundled: str = output.stdout
-    try {
-        lower(bundled)?
+priv fn run_esbuild_capture(tool: str, entry: str, cmd: std.sys.Command, code_paths: Map<str, str>, cwd_canon: str, temp_marker: str) -> std.sys.Output needs { std.sys.Process } fails { BundleError } {
+    let output: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
     } catch {
-        CompileError { message, offset } => {
-            let (line, column) = line_column(bundled, offset)
-            fail BundleError { message: "${entry}:${line}:${column}: ${message}" }
+        std.sys.IoError { kind, path } => {
+            let reason: str = if path.len() > 0u64 {
+                "${path}: ${kind.message()}"
+            } else {
+                kind.message()
+            }
+            fail BundleError {
+                message: "could not run esbuild at ${tool} for ${entry}: $reason"
+            }
         },
     }
+    if !(output.status is std.sys.Exit.Code { code: 0u8 }) {
+        let stderr_text: str = std.text.trim(output.stderr)
+        let stdout_text: str = std.text.trim(output.stdout)
+        let raw_detail: str = if stderr_text.len() > 0u64 {
+            stderr_text
+        } else if stdout_text.len() > 0u64 {
+            stdout_text
+        } else {
+            "esbuild produced no diagnostic output"
+        }
+        let detail: str = restore_paths(raw_detail, code_paths, cwd_canon, temp_marker)
+        fail BundleError {
+            message: "esbuild failed for ${entry} (${std.text.show(output.status)}): $detail"
+        }
+    }
+    output
+}
+
+priv fn restore_paths(text: str, code_paths: Map<str, str>, cwd_canon: str, temp_marker: str) -> str {
+    // Keep esbuild's comments and diagnostics free of the scratch directory
+    // path, using each module's original metafile key.
+    let out: str = text.clone()
+    let keys = code_paths.keys()
+    let i: u64 = 0u64
+    let flavor = std.path.host_flavor()
+    while i < keys.len() {
+        if code_paths.lookup(keys[i]) is .Some(temp) {
+            out = std.text.replace(out, temp, keys[i])
+            if cwd_canon.len() > 0u64 {
+                let rel: str = std.path.relative_in(flavor, cwd_canon, temp)
+                if rel.len() > 0u64 && rel != temp {
+                    out = std.text.replace(out, rel, keys[i])
+                }
+            }
+        }
+        i += 1u64
+    }
+    // esbuild may print the scratch path in a path relative to a cwd that is
+    // not the one this process sees (a test layer or a symlink). Replace
+    // comment lines that still name the unique scratch directory, or empty
+    // them while keeping their line count.
+    let lines: str = ""
+    let pos: u64 = 0u64
+    let n: u64 = out.len()
+    while pos < n {
+        let end: u64 = pos
+        while end < n && out.byte(end) != 10u8 { end += 1u64 }
+        let line: str = out[pos..end].clone()
+        if line.contains(temp_marker) && line.starts_with("// ") {
+            let mapped: Option<str> = .None
+            let j: u64 = 0u64
+            while j < keys.len() && mapped is .None {
+                if code_paths.lookup(keys[j]) is .Some(temp_path) {
+                    if std.path.file_name_view_in(flavor, temp_path) is .Some(fname) {
+                        if line.ends_with(fname) { mapped = .Some(keys[j].clone()) }
+                    }
+                }
+                j += 1u64
+            }
+            match mapped {
+                .Some(key) => lines.push("// ${key}"),
+                .None => lines.push("//"),
+            }
+        } else {
+            lines.push(line)
+        }
+        if end < n { lines.push_byte(10u8) }
+        pos = end + 1u64
+    }
+    lines
 }
 
 /// Keep an option- or response-file-like entry path positional without

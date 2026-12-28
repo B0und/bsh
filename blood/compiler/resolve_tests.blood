@@ -1,0 +1,96 @@
+namespace bsh.compiler
+
+test "rewrite_imports replaces modules and leaves other strings and comments" {
+    let replacements: Map<str, str> = Map.new()
+    replacements.insert("./data/a.png", "/tmp/a-module.js")
+    replacements.insert("pkg", "/tmp/pkg.js")
+    let src = "// import \"./data/a.png\";\nimport a from \"./data/a.png\";\nimport { x } from 'pkg';\nconst s = \"./data/a.png\";\n/* import \"pkg\" */\nexport { y } from \"./data/a.png\";\nconst d = import(\"./data/a.png\");\nconst r = require(\"pkg\");\n"
+    let out: str = rewrite_imports(src, replacements)
+    assert out.contains("import a from \"/tmp/a-module.js\";")
+    assert out.contains("import { x } from \"/tmp/pkg.js\";")
+    assert out.contains("export { y } from \"/tmp/a-module.js\";")
+    assert out.contains("import(\"/tmp/a-module.js\")")
+    assert out.contains("require(\"/tmp/pkg.js\")")
+    assert out.contains("const s = \"./data/a.png\";")
+    assert out.contains("// import \"./data/a.png\";")
+    assert out.contains("/* import \"pkg\" */")
+}
+
+test "module refusal follows the standard catalog and node aliases" {
+    let config: ResolveConfig = ResolveConfig {
+        conditions: [],
+        has_conditions: false,
+        browser: true,
+        aliases: [],
+        app_dir: "/app",
+    }
+    assert module_refusal(config, "process") is .None
+    assert module_refusal(config, "fs/promises") is .None
+    assert module_refusal(config, "os") is .None
+    assert module_refusal(config, "node:fs") is .Some("nsh has no module `node:fs`")
+    assert module_refusal(config, "fs") is .Some("nsh has no module `fs`")
+    assert module_refusal(config, "nsh/base") is .None
+    assert module_refusal(config, "nsh/list") is .Some("nsh has no module `nsh/list`: nsh's modules are `nsh`, `nsh/base`, `nsh/base/plot`, `nsh/desktop`, `nsh/extensions`, `nsh/i18n`, `nsh/mobile`, `nsh/updater`, `nsh/web`")
+    assert module_refusal(config, "solid-js") is .Some("`solid-js` is not part of nsh apps: import signal, computed, effect, batch, untracked, cleanup, context and mount from \"nsh\"")
+    let aliased: ResolveConfig = ResolveConfig {
+        conditions: [],
+        has_conditions: false,
+        browser: true,
+        aliases: [AliasEntry { from: "node:fs", to: .Some("./fs-shim.ts") }],
+        app_dir: "/app",
+    }
+    assert module_refusal(aliased, "node:fs") is .None
+}
+
+test "parse_density uses the strict positive finite rule" {
+    assert (parse_density("logo@2x.png") ?? -1.0) == 2.0
+    assert (parse_density("logo@1.5x.png") ?? -1.0) == 1.5
+    assert (parse_density("logo@0.5x.png") ?? -1.0) == 0.5
+    assert (parse_density("logo@4x.png") ?? -1.0) == 4.0
+    assert parse_density("logo.png") is .None
+    assert parse_density("logo@0x.png") is .None
+    assert parse_density("logo@-2x.png") is .None
+    assert parse_density("logo@infx.png") is .None
+    assert parse_density("logo@2.x.png") is .None
+}
+
+test "svg size reads width, height and viewBox" {
+    let sized: [u8] = std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"48\" height=\"20\"><rect /></svg>")
+    match svg_size(sized) {
+        .Ok((w, h)) => {
+            assert w == 48.0
+            assert h == 20.0
+        }
+        .Err(reason) => {
+            dbg(reason)
+            assert false
+        }
+    }
+    let one_side: [u8] = std.bytes.of_str("<svg height=\"16\" viewBox=\"0 0 64 32\"></svg>")
+    match svg_size(one_side) {
+        .Ok((w, h)) => {
+            assert w == 32.0
+            assert h == 16.0
+        }
+        .Err(reason) => {
+            dbg(reason)
+            assert false
+        }
+    }
+    let viewbox: [u8] = std.bytes.of_str("<svg viewBox=\"0 0 24 24\"><path d=\"M0 0\"/></svg>")
+    match svg_size(viewbox) {
+        .Ok((w, h)) => {
+            assert w == 24.0
+            assert h == 24.0
+        }
+        .Err(reason) => {
+            dbg(reason)
+            assert false
+        }
+    }
+    let broken: [u8] = std.bytes.of_str("<svg><rect")
+    match svg_size(broken) {
+        .Ok(_) => assert false,
+        .Err(reason) => assert reason.starts_with("invalid SVG: "),
+    }
+}

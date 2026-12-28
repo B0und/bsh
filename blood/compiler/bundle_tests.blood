@@ -1,152 +1,78 @@
 namespace bsh.compiler
 
-const BUNDLE_FIXTURE: str = "import { Text, View } from \"nsh\";\nimport { Window } from \"nsh/desktop\";\nconst n = 1;\nexport const a = <View style={{ padding: 8 }}><Text>Hello</Text></View>;\nexport const b = <Text>{n}</Text>;\nexport const c = <Window id=\"main\"><Text>Hello</Text></Window>;\n"
-
-const FAILURE_FIXTURE: str = "✘ [ERROR] Expected identifier but found \"}\"\n\n    fixtures/Routes.tsx:12:7:\n      12 │ }\n"
-
-priv fn expect_bundle_command(cmd: std.sys.Command, tool: str, entry: str) {
-    assert cmd.program == tool
-    assert cmd.args.len() == 7u64
-    assert cmd.args[0u64] == entry
-    assert cmd.args[1u64] == "--bundle"
-    assert cmd.args[2u64] == "--format=esm"
-    assert cmd.args[3u64] == "--external:nsh"
-    assert cmd.args[4u64] == "--external:nsh/*"
-    assert cmd.args[5u64] == "--jsx=preserve"
-    assert cmd.args[6u64] == "--legal-comments=none"
-    assert cmd.cwd == ""
-}
-
-priv layer BundleProbeProcess(
-    tool: str,
-    entry: str,
-    stdout_text: str,
-): std.sys.Process needs { std.sys.Process } {
-    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
-        expect_bundle_command(cmd, tool, entry)
-        std.sys.Output {
-            status: std.sys.Exit.Code { code: 0u8 },
-            stdout: stdout_text.clone(),
-            stderr: "",
-        }
+priv fn bt_tool() -> Option<str> needs { std.sys.Fs } {
+    let binary = if std.os.windows() { "esbuild.exe" } else { "esbuild" }
+    for prefix in ["", "blood/", "../", "../../"] {
+        let tool = "${prefix}compiler/.nsh/$binary"
+        if path_is_regular_file(tool) { return .Some(tool) }
     }
-    ..
+    .None
 }
 
-priv layer BundleFailureProcess(
-    tool: str,
-    entry: str,
-    code: u8,
-    stderr_text: str,
-): std.sys.Process needs { std.sys.Process } {
-    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
-        expect_bundle_command(cmd, tool, entry)
-        std.sys.Output {
-            status: std.sys.Exit.Code { code },
-            stdout: "",
-            stderr: stderr_text.clone(),
-        }
+priv fn bt_fixture(rel: str) -> Option<str> needs { std.sys.Fs } {
+    let candidates: [str; 4] = [
+        "tests/compat/cases/${rel}",
+        "../tests/compat/cases/${rel}",
+        "blood/tests/compat/cases/${rel}",
+        "../../tests/compat/cases/${rel}",
+    ]
+    for path in candidates {
+        if path_is_regular_file(path) { return .Some(path.clone()) }
     }
-    ..
+    .None
 }
 
-priv layer BundleIoProcess(tool: str, entry: str): std.sys.Process needs { std.sys.Process } {
-    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
-        expect_bundle_command(cmd, tool, entry)
-        fail std.sys.io(std.sys.IoKind.NotFound, tool)
+priv fn bt_counter() -> Option<(str, str)> needs { std.sys.Fs } {
+    let tool = bt_tool()
+    let t: str = match tool {
+        .Some(v) => v,
+        .None => return .None,
     }
-    ..
-}
-
-test "bundle invokes the selected esbuild directly with the locked NSH invocation" {
-    provide { std.sys.Process.Test, Parser } {
-        let out = provide {
-            BundleProbeProcess("selected/esbuild", "../examples/counter/App.tsx", BUNDLE_FIXTURE)
-        } {
-            bundle("selected/esbuild", "../examples/counter/App.tsx")?
-        }
-        assert out.starts_with("import * as __nsh_rt from \"nsh:rt\";\n")
-        assert out.contains("import { Text, View } from \"nsh\";")
-        assert out.contains("import { Window } from \"nsh/desktop\";")
-        assert out.contains("__nsh_rt.component(Window")
-        assert out.contains("__nsh_rt.template([\"view\"")
-        assert out.contains("__nsh_rt.clone(__nsh_ht0)")
-        assert !out.contains("<View")
-        assert !out.contains("<Window")
+    for prefix in ["", "blood/", "../", "../../"] {
+        let entry = "${prefix}../examples/counter/App.tsx"
+        if path_is_regular_file(entry) { return .Some((t, entry)) }
     }
+    .None
 }
 
-test "bundle keeps spaced and option-like paths as single argv words" {
-    let tool = "/tmp/esbuild tool"
-    let entry = "-dash entry.tsx"
-    provide { std.sys.Process.Test, Parser } {
-        let out = provide {
-            BundleProbeProcess(tool, "./-dash entry.tsx", BUNDLE_FIXTURE)
-        } {
-            bundle(tool, entry)?
-        }
-        assert out.contains("__nsh_rt.component(Window")
-        assert entry_arg("@args.tsx") == "./@args.tsx"
+priv fn bt_seed(root: str, rel: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path: str = std.path.join_in(std.path.host_flavor(), root, rel)
+    let parent: Option<str> = match std.path.parent_view_in(std.path.host_flavor(), path) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
     }
+    if parent is .Some(dir) { std.sys.Fs.make_dir_all(dir)? }
+    std.sys.Fs.write(path, std.bytes.of_str(body))?
 }
 
-test "bundle reports esbuild diagnostics with path line and column" {
-    let message: str = try {
-        let _ = provide { std.sys.Process.Test, Parser } {
-            provide {
-                BundleFailureProcess("esbuild", "fixtures/Routes.tsx", 1u8, FAILURE_FIXTURE)
-            } {
-                bundle("esbuild", "fixtures/Routes.tsx")?
-            }
-        }
-        ""
+priv fn bt_cleanup(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove_tree(path)?
+        true
     } catch {
-        BundleError { message } => message
+        std.sys.IoError { .. } => false,
     }
-    assert message.starts_with("esbuild failed for fixtures/Routes.tsx")
-    assert message.contains("fixtures/Routes.tsx:12:7")
-    assert message.contains("Expected identifier")
 }
 
-test "bundle maps lowering errors to the bundle path line and column" {
-    let source = "const a = 1;\nconst b = <view />;\n"
-    let message: str = try {
-        let _ = provide { std.sys.Process.Test, Parser } {
-            provide {
-                BundleProbeProcess("esbuild", "fixtures/Bad.tsx", source)
-            } {
-                bundle("esbuild", "fixtures/Bad.tsx")?
-            }
-        }
-        ""
-    } catch {
-        BundleError { message } => message
+priv fn bt_app(name: str, config: str, files: [(str, str)]) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let base: str = std.sys.temp_dir()
+    let (pid, nonce): (i32, u64) = std.sys.Fs.temp_seed(base)
+    let root: str = std.path.join_in(std.path.host_flavor(), base, "bsh-test-${name}-${pid}-${nonce}")
+    bt_cleanup(root)
+    std.sys.Fs.make_dir_all(root)?
+    if config.len() > 0u64 { bt_seed(root, "nsh.json", config)? }
+    for pair in files {
+        bt_seed(root, pair.0, pair.1)?
     }
-    assert message.contains("fixtures/Bad.tsx:2:")
-    assert message.contains("lowercase tag <view>")
-    assert message.contains("write <View>")
+    root
 }
 
-test "bundle reports an unstartable esbuild with tool and entry context" {
-    let message: str = try {
-        let _ = provide { std.sys.Process.Test, Parser } {
-            provide {
-                BundleIoProcess("missing/esbuild", "src/App.tsx")
-            } {
-                bundle("missing/esbuild", "src/App.tsx")?
-            }
-        }
-        ""
-    } catch {
-        BundleError { message } => message
-    }
-    assert message.contains("missing/esbuild")
-    assert message.contains("src/App.tsx")
-    assert message.contains("No such file or directory")
+priv fn bt_entry(root: str) -> str {
+    std.path.join_in(std.path.host_flavor(), root, "App.tsx")
 }
 
 test "bundle rejects empty tool and entry paths" {
-    provide { std.sys.Process.Test, Parser } {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Empty, Parser } {
         let tool_message: str = try {
             let _ = bundle("", "App.tsx")?
             ""
@@ -171,23 +97,15 @@ test "line_column counts lines and UTF-8 columns" {
     assert line_column("x", 99u64) == (1u64, 2u64)
 }
 
-priv fn find_counter_fixture() -> Option<(str, str)> needs { std.sys.Fs } {
-    let binary = if std.os.windows() { "esbuild.exe" } else { "esbuild" }
-    for prefix in ["", "blood/", "../", "../../"] {
-        let tool = "${prefix}compiler/.nsh/$binary"
-        if (std.sys.Fs.exists(tool) ?? false) {
-            let entry = "${prefix}../examples/counter/App.tsx"
-            if (std.sys.Fs.exists(entry) ?? false) {
-                return .Some((tool, entry))
-            }
-        }
-    }
-    .None
+test "option-like entry paths stay positional" {
+    assert entry_arg("@args.tsx") == "./@args.tsx"
+    assert entry_arg("-dash entry.tsx") == "./-dash entry.tsx"
+    assert entry_arg("src/App.tsx") == "src/App.tsx"
 }
 
 test "the unchanged counter TSX bundles and lowers with the pinned esbuild" {
     let found: Option<(str, str)> = provide { std.sys.SystemFs } {
-        find_counter_fixture()
+        bt_counter()
     }
     let (tool, entry): (str, str) = match found {
         .Some(pair) => pair,
@@ -196,16 +114,263 @@ test "the unchanged counter TSX bundles and lowers with the pinned esbuild" {
             return
         },
     }
-    let out: str = provide { std.sys.SystemProcess, Parser } {
-        bundle(tool, entry)?
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, Parser } {
+        let out: BundleOutput = bundle_output(tool, entry)?
+        assert out.code.starts_with("import * as __nsh_rt from \"nsh:rt\";\n")
+        assert out.code.contains("\"nsh\"")
+        assert out.code.contains("\"nsh/desktop\"")
+        assert out.code.contains("__nsh_rt.component(Window")
+        assert out.code.contains("__nsh_rt.each(")
+        assert !out.code.contains("<View")
+        assert !out.code.contains("<Text")
+        assert !out.code.contains("<Window")
+        assert !out.code.contains("<Each")
+        assert out.assets.len() == 0u64
     }
-    assert out.starts_with("import * as __nsh_rt from \"nsh:rt\";\n")
-    assert out.contains("\"nsh\"")
-    assert out.contains("\"nsh/desktop\"")
-    assert out.contains("__nsh_rt.component(Window")
-    assert out.contains("__nsh_rt.each(")
-    assert !out.contains("<View")
-    assert !out.contains("<Text")
-    assert !out.contains("<Window")
-    assert !out.contains("<Each")
+}
+
+test "layout fonts, image variants and media assets bundle with the NSH contract" {
+    let layout = provide { std.sys.SystemFs } { bt_fixture("layout/App.tsx") }
+    let props = provide { std.sys.SystemFs } { bt_fixture("props/App.tsx") }
+    let core = provide { std.sys.SystemFs } { bt_fixture("core/App.tsx") }
+    let modules = provide { std.sys.SystemFs } { bt_fixture("modules/App.tsx") }
+    let tool: Option<str> = provide { std.sys.SystemFs } { bt_tool() }
+    let tool_path: str = match tool {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, Parser } {
+        match layout {
+            .Some(entry) => {
+                let out: BundleOutput = bundle_output(tool_path.clone(), entry)?
+                assert out.code.contains("font(\"asset:/fonts/Pacifico-Regular.ttf\", \"Pacifico\")")
+                assert out.code.contains("asset:/fonts/Pacifico-Regular.woff")
+                assert out.code.contains("asset:/fonts/Pacifico-Regular.woff2")
+                assert out.code.contains("\"Pacifico\"")
+                assert !out.code.contains("bsh-bundle-")
+                assert out.assets.contains("fonts/Pacifico-Regular.ttf")
+                assert out.assets.contains("fonts/Pacifico-Regular.woff")
+                assert out.assets.contains("fonts/Pacifico-Regular.woff2")
+            }
+            .None => assert false,
+        }
+        match props {
+            .Some(entry) => {
+                let out: BundleOutput = bundle_output(tool_path.clone(), entry)?
+                assert out.code.contains("\"asset:/images/flag.png\"")
+                assert out.code.contains("size: { width: 4, height: 3 }")
+                assert out.code.contains("scales: [1, 2, 3]")
+                assert out.code.contains("size: { width: 48, height: 20 }")
+                assert out.code.contains("size: { width: 32, height: 16 }")
+                assert out.code.contains("size: { width: 24, height: 24 }")
+                assert out.assets.contains("images/flag.png")
+                assert out.assets.contains("images/flag@2x.png")
+                assert out.assets.contains("images/flag@3x.png")
+                assert out.assets.contains("svg/badge.svg")
+            }
+            .None => assert false,
+        }
+        match core {
+            .Some(entry) => {
+                let out: BundleOutput = bundle_output(tool_path.clone(), entry)?
+                assert out.code.contains("\"asset:/media/intro.mp4\"")
+                assert out.code.contains("\"asset:/data/model.bin\"")
+                assert !out.code.contains("in-the-file")
+                assert out.assets.contains("media/intro.mp4")
+                assert out.assets.contains("data/model.bin")
+            }
+            .None => assert false,
+        }
+        match modules {
+            .Some(entry) => {
+                let out: BundleOutput = bundle_output(tool_path.clone(), entry)?
+                assert out.code.contains("\"asset:/sounds/click.wav\"")
+                assert out.assets.contains("sounds/click.wav")
+            }
+            .None => assert false,
+        }
+    }
+}
+
+test "standard module fixtures keep their catalog imports external" {
+    let tool: Option<str> = provide { std.sys.SystemFs } { bt_tool() }
+    let tool_path: str = match tool {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, Parser } {
+        match bt_fixture("browser/App.tsx") {
+            .Some(entry) => {
+                let out: BundleOutput = bundle_output(tool_path.clone(), entry)?
+                assert out.code.contains("\"process\"")
+                assert out.code.contains("\"buffer\"")
+            }
+            .None => assert false,
+        }
+        match bt_fixture("desktop/App.tsx") {
+            .Some(entry) => {
+                let out: BundleOutput = bundle_output(tool_path.clone(), entry)?
+                assert out.code.contains("\"os\"")
+            }
+            .None => assert false,
+        }
+        match bt_fixture("macos/App.tsx") {
+            .Some(entry) => {
+                let out: BundleOutput = bundle_output(tool_path.clone(), entry)?
+                assert out.code.contains("\"fs/promises\"")
+                assert out.code.contains("\"net\"")
+                assert out.code.contains("\"os\"")
+                assert out.code.contains("\"process\"")
+                assert out.code.contains("\"websocket\"")
+            }
+            .None => assert false,
+        }
+    }
+}
+
+test "nsh json resolve aliases and false aliases bundle" {
+    let tool: Option<str> = provide { std.sys.SystemFs } { bt_tool() }
+    let tool_path: str = match tool {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, Parser } {
+        let config = "{ \"resolve\": { \"alias\": { \"@shared\": \"./shim.ts\", \"polyfill\": false, \"node:fs\": \"./fs-shim.ts\" } } }"
+        let root: str = bt_app("aliases", config, [
+            ("./App.tsx", "import { x } from \"@shared\";\nimport \"polyfill\";\nimport { readFileSync } from \"node:fs\";\nconsole.log(x, readFileSync);\n"),
+            ("./shim.ts", "export const x = 42;\n"),
+            ("./fs-shim.ts", "export const readFileSync = \"shimmed\";\n"),
+        ])?
+        defer bt_cleanup(root)
+        let out: BundleOutput = bundle_output(tool_path.clone(), bt_entry(root))?
+        assert out.code.contains("42")
+        assert out.code.contains("shimmed")
+        assert !out.code.contains("node:fs")
+    }
+}
+
+test "asset, module and path diagnostics are stable" {
+    let tool: Option<str> = provide { std.sys.SystemFs } { bt_tool() }
+    let tool_path: str = match tool {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, Parser } {
+        let root: str = bt_app("diagnostics", "", [
+            ("./App.tsx", "import data from \"./data.bin?url\";\nconsole.log(data);\n"),
+        ])?
+        defer bt_cleanup(root)
+        let entry: str = bt_entry(root)
+        let missing: str = try { let _ = bundle_output(tool_path.clone(), entry.clone())?; "" } catch { BundleError { message } => message }
+        assert missing.contains("`./data.bin?url`: no such file")
+
+        bt_seed(root, "./data.bin", "abc")?
+        bt_seed(root, "App.tsx", "import data from \"some-pkg/data.bin?url\";\nconsole.log(data);\n")?
+        let bare: str = try { let _ = bundle_output(tool_path.clone(), entry.clone())?; "" } catch { BundleError { message } => message }
+        assert bare.contains("`some-pkg/data.bin?url`: a `?url` import names its file by a relative path")
+
+        bt_seed(root, "App.tsx", "import mod from \"node:fs\";\nconsole.log(mod);\n")?
+        let node: str = try { let _ = bundle_output(tool_path.clone(), entry.clone())?; "" } catch { BundleError { message } => message }
+        assert node.contains("nsh has no module `node:fs`")
+
+        bt_seed(root, "App.tsx", "import { w } from \"nsh/list\";\nconsole.log(w);\n")?
+        let unknown_nsh: str = try { let _ = bundle_output(tool_path.clone(), entry.clone())?; "" } catch { BundleError { message } => message }
+        assert unknown_nsh.contains("nsh has no module `nsh/list`")
+
+        bt_seed(root, "App.tsx", "import x from \"solid-js\";\nconsole.log(x);\n")?
+        let solid: str = try { let _ = bundle_output(tool_path.clone(), entry.clone())?; "" } catch { BundleError { message } => message }
+        assert solid.contains("not part of nsh apps")
+
+        bt_seed(root, "App.tsx", "import x from \"fs\";\nconsole.log(x);\n")?
+        let fs_refused: str = try { let _ = bundle_output(tool_path.clone(), entry.clone())?; "" } catch { BundleError { message } => message }
+        assert fs_refused.contains("nsh has no module `fs`")
+    }
+}
+
+test "outside symlinks and unreadable variants fail with the path diagnostic" {
+    let tool: Option<str> = provide { std.sys.SystemFs } { bt_tool() }
+    let tool_path: str = match tool {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let flag: Option<str> = provide { std.sys.SystemFs } { bt_fixture("props/images/flag.png") }
+    let flag_path: str = match flag {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, Parser } {
+        if std.os.windows() { return }
+        let png: Vec<u8> = std.sys.Fs.read(flag_path.clone())?
+        let root: str = bt_app("outside", "", [
+            ("./App.tsx", "import a from \"./img/a.png\";\nconsole.log(a);\n"),
+        ])?
+        defer bt_cleanup(root)
+        std.sys.Fs.make_dir_all(std.path.join_in(std.path.host_flavor(), root, "img"))?
+        let base: str = std.sys.temp_dir()
+        let (pid, nonce): (i32, u64) = std.sys.Fs.temp_seed(base)
+        let outside: str = std.path.join_in(std.path.host_flavor(), base, "bsh-outside-${pid}-${nonce}.png")
+        std.sys.Fs.write(outside, png.clone())?
+        defer bt_cleanup(outside)
+        std.sys.Fs.symlink(outside, std.path.join_in(std.path.host_flavor(), root, "img/a.png"))?
+        let outside_msg: str = try { let _ = bundle_output(tool_path.clone(), bt_entry(root))?; "" } catch { BundleError { message } => message }
+        assert outside_msg.contains("`img/a.png` links to ")
+        assert outside_msg.contains("is outside the app's directory")
+
+        let root2: str = bt_app("bad-variant", "", [
+            ("./App.tsx", "import a from \"./img/a.png\";\nconsole.log(a);\n"),
+            ("./img/a.png", "\u{89}PNG"),
+        ])?
+        defer bt_cleanup(root2)
+        std.sys.Fs.write(std.path.join_in(std.path.host_flavor(), root2, "img/a.png"), png)?
+        std.sys.Fs.write(std.path.join_in(std.path.host_flavor(), root2, "img/a@2x.png"), std.bytes.of_str("not an image"))?
+        let variant_msg: str = try { let _ = bundle_output(tool_path.clone(), bt_entry(root2))?; "" } catch { BundleError { message } => message }
+        assert variant_msg.starts_with("img/a@2x.png\ncannot read image: ")
+    }
+}
+
+test "esbuild and lowering diagnostics keep stable contexts" {
+    let tool: Option<str> = provide { std.sys.SystemFs } { bt_tool() }
+    let tool_path: str = match tool {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, Parser } {
+        let root: str = bt_app("syntax", "", [
+            ("./App.tsx", "const broken = ;\n"),
+        ])?
+        defer bt_cleanup(root)
+        let entry: str = bt_entry(root)
+        let parse_msg: str = try { let _ = bundle_output(tool_path.clone(), entry.clone())?; "" } catch { BundleError { message } => message }
+        assert parse_msg.starts_with("esbuild failed for ")
+        assert parse_msg.contains("App.tsx")
+
+        bt_seed(root, "App.tsx", "const a = 1;\nconst b = <view />;\n")?
+        let lower_msg: str = try { let _ = bundle_output(tool_path.clone(), entry.clone())?; "" } catch { BundleError { message } => message }
+        assert lower_msg.contains(":2:")
+        assert lower_msg.contains("lowercase tag <view>")
+
+        let missing_tool: str = try { let _ = bundle_output("missing/esbuild", entry)?; "" } catch { BundleError { message } => message }
+        assert missing_tool.contains("missing/esbuild")
+    }
 }
