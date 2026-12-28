@@ -760,3 +760,238 @@ globalThis.bounded = [
         assert out.contains("cycle:TypeError:nsh: children nested too deeply")
     }
 }
+
+test "a rows branch expression is made once and keeps its node" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        dom_test_install(cx)
+        cx.eval(r#"
+import { mount, signal } from "nsh";
+import { cond, each, element, insert } from "nsh:rt";
+const items = signal([1]);
+const made = [];
+let host;
+function App() {
+  host = element("view");
+  insert(host, each(() => items(), (item) => {
+    const n = item();
+    return cond(() => true, () => () => {
+      made.push(n);
+      return element("view");
+    });
+  }));
+  return host;
+}
+mount(() => App());
+globalThis.parts = { items, host, made };
+"#)?
+        let parts = dom_test_global(cx, "parts")
+        let host = Native.node_id(cx, cx.get(parts, "host"))
+        let before = dom_test_children(cx, host)
+        assert before.len() == 1
+        let first_id = before[0]
+        cx.eval("globalThis.parts.items.set([1, 2])")?
+        let after = dom_test_children(cx, host)
+        assert after.len() == 2
+        assert after[0] == first_id
+        assert after[1] != first_id
+        assert dom_has_node(cx, first_id)
+        cx.eval("globalThis.madeText = globalThis.parts.made.join(',')")?
+        assert cx.text(dom_test_global(cx, "madeText")) == "1,2"
+    }
+}
+
+test "each function row outputs survive reorders and clean up once" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        dom_test_install(cx)
+        cx.eval(r#"
+import { cleanup, mount, signal } from "nsh";
+import { each, element, insert } from "nsh:rt";
+const items = signal([1, 2]);
+const made = [];
+const cleaned = [];
+let host;
+function App() {
+  host = element("view");
+  insert(host, each(() => items(), (item) => {
+    const n = item();
+    return () => {
+      made.push(n);
+      cleanup(() => cleaned.push(n));
+      return element("view");
+    };
+  }));
+  return host;
+}
+mount(() => App());
+globalThis.parts = { items, host, made, cleaned };
+"#)?
+        let parts = dom_test_global(cx, "parts")
+        let host = Native.node_id(cx, cx.get(parts, "host"))
+        let initial = dom_test_children(cx, host)
+        assert initial.len() == 2
+        let first_id = initial[0]
+        let second_id = initial[1]
+        cx.eval("globalThis.parts.items.set([2, 1])")?
+        let reordered = dom_test_children(cx, host)
+        assert reordered.len() == 2
+        assert reordered[0] == second_id
+        assert reordered[1] == first_id
+        cx.eval("globalThis.parts.items.set([2])")?
+        let remaining = dom_test_children(cx, host)
+        assert remaining.len() == 1
+        assert remaining[0] == second_id
+        assert !dom_has_node(cx, first_id)
+        cx.eval("globalThis.parts.items.set([])")?
+        assert dom_test_children(cx, host).len() == 0
+        cx.eval(r#"
+globalThis.madeText = globalThis.parts.made.join(',');
+globalThis.cleanedText = globalThis.parts.cleaned.join(',');
+"#)?
+        assert cx.text(dom_test_global(cx, "madeText")) == "1,2"
+        assert cx.text(dom_test_global(cx, "cleanedText")) == "1,2"
+    }
+}
+
+test "each throwing branch output propagates and recovers" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        dom_test_install(cx)
+        cx.eval(r#"
+import { cleanup, mount, signal } from "nsh";
+import { each, element, insert } from "nsh:rt";
+const items = signal([1]);
+const made = [];
+const cleaned = [];
+let fail = true;
+let host;
+function App() {
+  host = element("view");
+  insert(host, each(() => items(), (item) => {
+    const n = item();
+    return () => {
+      made.push(n);
+      cleanup(() => cleaned.push(n));
+      if (n === 2 && fail) throw new Error("branch boom");
+      return element("view");
+    };
+  }));
+  return host;
+}
+mount(() => App());
+globalThis.parts = { items, host, made, cleaned, setFail: (v) => { fail = v; } };
+"#)?
+        let parts = dom_test_global(cx, "parts")
+        let host = Native.node_id(cx, cx.get(parts, "host"))
+        let before = dom_test_children(cx, host)
+        assert before.len() == 1
+        let first_id = before[0]
+        cx.eval(r#"
+let message = '';
+try { globalThis.parts.items.set([1, 2]); } catch (e) { message = e.message; }
+if (message !== 'branch boom') throw new Error('expected branch boom, got ' + message);
+if (globalThis.parts.made.filter((n) => n === 1).length !== 1) {
+  throw new Error('first row should be made once: ' + globalThis.parts.made.join(','));
+}
+if (globalThis.parts.cleaned.indexOf(2) < 0) {
+  throw new Error('failed row should clean up: ' + globalThis.parts.cleaned.join(','));
+}
+globalThis.parts.setFail(false);
+globalThis.parts.items.set([1]);
+globalThis.parts.items.set([1, 2]);
+"#)?
+        let after = dom_test_children(cx, host)
+        assert after.len() == 2
+        assert after[0] == first_id
+        assert after[1] != first_id
+        assert dom_has_node(cx, first_id)
+    }
+}
+
+test "batch insert keeps temporary references linear and preserves order" {
+    provide { Native } {
+        let .Some(cx) = Native.open(32 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        dom_test_install(cx)
+        let parent = dom_create_element_id(cx, "view")
+        let anchor = dom_create_element_id(cx, "text")
+        let _ = dom_insert_before(cx, parent, anchor, 0)
+        let list = Native.list(cx)
+        let ids: Vec<u32> = []
+        let i: u32 = 0
+        while i < 256 {
+            let id = dom_create_element_id(cx, "view")
+            ids.push(id)
+            Native.put(cx, list, i, dom_handle(cx, id))
+            i += 1
+        }
+        Native.truncate(cx, Native.get(cx, STATE, "ops"), 0)
+        let mark = Native.mark(cx)
+        let status = dom_insert_id(cx, parent, list, anchor)
+        let refs = Native.mark(cx) - mark
+        Native.release(cx, mark)
+        assert status == 0
+        assert refs < 4096
+        assert dom_test_ops_len(cx) == 256
+        let children = dom_test_children(cx, parent)
+        assert children.len() == 257
+        let j: u32 = 0
+        while j < 256 {
+            assert children[j.to_u64()] == ids[j.to_u64()]
+            j += 1
+        }
+        assert children[256] == anchor
+    }
+}
+
+test "each array row outputs memoize nested functions" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        dom_test_install(cx)
+        cx.eval(r#"
+import { mount, signal } from "nsh";
+import { each, element, insert } from "nsh:rt";
+const items = signal([1]);
+let made = 0;
+let host;
+function App() {
+  host = element("view");
+  insert(host, each(() => items(), (item) => [
+    () => { made++; return element("view"); },
+    [() => { made++; return element("view"); }],
+  ]));
+  return host;
+}
+mount(() => App());
+globalThis.parts = { items, host, made: () => made };
+"#)?
+        let parts = dom_test_global(cx, "parts")
+        let host = Native.node_id(cx, cx.get(parts, "host"))
+        let before = dom_test_children(cx, host)
+        assert before.len() == 2
+        cx.eval("globalThis.parts.items.set([1, 2])")?
+        let after = dom_test_children(cx, host)
+        assert after.len() == 4
+        assert after[0] == before[0]
+        assert after[1] == before[1]
+        assert after[2] != before[0]
+        assert after[3] != before[1]
+        cx.eval("globalThis.madeText = String(globalThis.parts.made())")?
+        assert cx.text(dom_test_global(cx, "madeText")) == "4"
+    }
+}

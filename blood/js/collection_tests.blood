@@ -30,11 +30,23 @@ test "each keeps row identity across reorders, duplicate keys and item updates" 
             if (a0.index() !== 0 || a1.index() !== 1 || b.index() !== 2) {
                 throw new Error('initial indices');
             }
+            const mutable = rows();
+            if (mutable === first) throw new Error('each read should return a fresh snapshot');
+            if (typeof mutable.pop !== 'function') {
+                throw new Error('each snapshot should be a JavaScript Array');
+            }
+            mutable.pop();
+            mutable.push('junk');
+            const afterMutation = rows();
+            if (afterMutation === mutable) throw new Error('snapshot mutation should not be shared');
+            if (afterMutation.length !== 3 || afterMutation[2] !== b) {
+                throw new Error('snapshot mutation changed internal rows');
+            }
             globalThis.source.set([
                 { id: 'a', v: 10 }, { id: 'b', v: 20 }, { id: 'a', v: 30 },
             ]);
             const reordered = rows();
-            if (reordered === first) throw new Error('reorder should replace the row array');
+            if (reordered === first) throw new Error('each read should return a fresh snapshot');
             if (reordered[0] !== a0 || reordered[1] !== b || reordered[2] !== a1) {
                 throw new Error('duplicate keys should reuse rows in order');
             }
@@ -50,7 +62,7 @@ test "each keeps row identity across reorders, duplicate keys and item updates" 
                 { id: 'a', v: 11 }, { id: 'b', v: 21 }, { id: 'a', v: 31 },
             ]);
             const updated = rows();
-            if (updated !== reordered) throw new Error('same order should keep the row array');
+            if (updated === reordered) throw new Error('each read should return a fresh snapshot');
             if (updated[0] !== a0 || updated[1] !== b || updated[2] !== a1) {
                 throw new Error('item update should keep rows');
             }

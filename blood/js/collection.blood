@@ -14,6 +14,8 @@ priv const COL_OP_COND: u32 = 204
 priv const COL_OP_COND_EFFECT: u32 = 205
 priv const COL_OP_COND_DISPOSE: u32 = 206
 priv const COL_OP_EACH_RENDER: u32 = 207
+priv const COL_OP_EACH_READ: u32 = 208
+priv const COL_MAX_DEPTH: u32 = 64
 
 fn Cx.install_collection(cx: Cx, nsh: u32, rt: u32) needs { Native } {
     let each = Native.function(cx, COL_OP_EACH, UNDEFINED)
@@ -34,6 +36,7 @@ fn Cx.collection(cx: Cx, op: u32, capture: u32, args: [u32]) -> u32 needs { Nati
     if op == COL_OP_EACH_RUN { return col_each_run(cx, capture, arg(args, 0)) }
     if op == COL_OP_EACH_DISPOSE { return col_each_dispose(cx, capture) }
     if op == COL_OP_EACH_RENDER { return col_each_render_call(cx, capture, args) }
+    if op == COL_OP_EACH_READ { return col_each_read(cx, capture) }
     if op == COL_OP_COND { return col_cond(cx, args) }
     if op == COL_OP_COND_EFFECT { return col_cond_effect(cx, capture) }
     if op == COL_OP_COND_DISPOSE { return col_cond_dispose(cx, capture) }
@@ -196,6 +199,153 @@ priv fn col_update_row(cx: Cx, row: u32, item: u32, index: u64) -> u32 needs { N
     UNDEFINED
 }
 
+@derive(Copy)
+priv struct ColBudget {
+    priv left: u32
+}
+
+/// Whether `value` is an `each` handle (a read-only accessor whose rows
+/// already own their outputs), marked by a private object identity.
+priv fn col_is_each_handle(cx: Cx, value: u32) -> bool needs { Native } {
+    if cx.kind(value) != .Function {
+        return false
+    }
+    let marker = Native.get(cx, STATE, "eachHandleMarker")
+    if Native.failed(cx) != 0 {
+        let _ = Native.error(cx)
+        return false
+    }
+    if cx.kind(marker) != .Object {
+        return false
+    }
+    let tagged = cx.get(value, "$$nshEach")
+    if Native.failed(cx) != 0 {
+        let _ = Native.error(cx)
+        return false
+    }
+    Native.equal(cx, tagged, marker) != 0
+}
+
+priv fn col_tag_each_handle(cx: Cx, handle: u32) needs { Native } {
+    let marker = Native.get(cx, STATE, "eachHandleMarker")
+    if Native.failed(cx) != 0 {
+        let _ = Native.error(cx)
+        marker = UNDEFINED
+    }
+    if cx.kind(marker) != .Object {
+        marker = Native.object(cx)
+        if marker == EXCEPTION || Native.failed(cx) != 0 {
+            let _ = Native.error(cx)
+            return
+        }
+        cx.set(STATE, "eachHandleMarker", marker)
+        if Native.failed(cx) != 0 {
+            let _ = Native.error(cx)
+            return
+        }
+    }
+    cx.set(handle, "$$nshEach", marker)
+    if Native.failed(cx) != 0 {
+        let _ = Native.error(cx)
+    }
+}
+
+/// Whether `value` holds a function directly or through nested arrays.
+priv fn col_own_is_dynamic(
+    cx: Cx, value: u32, mut budget: ColBudget, depth: u32,
+) -> bool needs { Native } {
+    if depth > COL_MAX_DEPTH {
+        return false
+    }
+    let kind = cx.kind(value)
+    if kind == .Function {
+        return true
+    }
+    if kind != .Array {
+        return false
+    }
+    let len = Native.length(cx, value)
+    if Native.failed(cx) != 0 {
+        let _ = Native.error(cx)
+        return false
+    }
+    if len > budget.left {
+        return false
+    }
+    budget.left -= len
+    let i: u32 = 0
+    while i < len {
+        let item = Native.at(cx, value, i)
+        if Native.failed(cx) != 0 || item == EXCEPTION {
+            let _ = Native.error(cx)
+            return false
+        }
+        if col_own_is_dynamic(cx, item, mut budget, depth + 1) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// What a row keeps as its output: a function that makes nodes and each
+/// function inside an array, at any depth, get an item memo owned by the row.
+/// A later structural run of the list then reads those memos instead of
+/// making the nodes again. Nodes and `each` handles stay as they are.
+priv fn col_own_row_output(cx: Cx, value: u32, depth: u32) -> u32 needs { Native } {
+    let kind = cx.kind(value)
+    if kind == .Function {
+        if Native.node_id(cx, value) == 0 && !col_is_each_handle(cx, value) {
+            let g = rx_ensure_graph(cx)
+            return rx_item_memo(cx, g, value)
+        }
+        return value
+    }
+    if kind != .Array {
+        return value
+    }
+    if !col_own_is_dynamic(cx, value, mut ColBudget { left: COL_MAX_ITEMS }, depth) {
+        return value
+    }
+    let len = Native.length(cx, value)
+    if Native.failed(cx) != 0 {
+        let _ = Native.error(cx)
+        return value
+    }
+    if len > COL_MAX_ITEMS {
+        return value
+    }
+    let out = Native.array(cx)
+    if out == EXCEPTION || Native.failed(cx) != 0 {
+        let _ = Native.error(cx)
+        return value
+    }
+    let mark = Native.mark(cx)
+    defer Native.release(cx, mark)
+    let i: u32 = 0
+    while i < len {
+        let item = Native.at(cx, value, i)
+        if item == EXCEPTION || Native.failed(cx) != 0 {
+            let _ = Native.error(cx)
+            return value
+        }
+        let owned = col_own_row_output(cx, item, depth + 1)
+        if owned == EXCEPTION || Native.failed(cx) != 0 {
+            if Native.failed(cx) != 0 {
+                let _ = Native.error(cx)
+            }
+            return value
+        }
+        cx.push(out, owned)
+        if Native.failed(cx) != 0 {
+            let _ = Native.error(cx)
+            return value
+        }
+        i += 1
+    }
+    out
+}
+
 priv fn col_each_render_call(cx: Cx, capture: u32, args: [u32]) -> u32 needs { Native } {
     let render = cx.get(capture, "render")
     let call_args = [arg(args, 0), arg(args, 1)]
@@ -210,7 +360,18 @@ priv fn col_each_render_call(cx: Cx, capture: u32, args: [u32]) -> u32 needs { N
         cx.set(capture, "failed", cx.flag(true))
         return UNDEFINED
     }
-    output
+    let owned = col_own_row_output(cx, output, 0)
+    if owned == EXCEPTION || Native.failed(cx) != 0 {
+        let error = if Native.failed(cx) != 0 {
+            Native.error(cx)
+        } else {
+            Native.raise(cx, "nsh: row render failed")
+        }
+        cx.set(capture, "error", error)
+        cx.set(capture, "failed", cx.flag(true))
+        return UNDEFINED
+    }
+    owned
 }
 
 priv fn col_create_row(
@@ -309,7 +470,60 @@ priv fn col_each(cx: Cx, args: [u32]) -> u32 needs { Native } {
     if result == EXCEPTION {
         return EXCEPTION
     }
-    cx.readonly(out)
+    let handle = Native.function(cx, COL_OP_EACH_READ, state)
+    if handle == EXCEPTION || Native.failed(cx) != 0 {
+        let _ = Native.error(cx)
+        return EXCEPTION
+    }
+    col_tag_each_handle(cx, handle)
+    let g = rx_ensure_graph(cx)
+    let (out_id, _, _) = rx_find_accessor(cx, g, out)
+    if out_id != 0 {
+        rx_register_accessor(cx, g, out_id, handle, false)
+    }
+    handle
+}
+
+/// A public read of an `each` handle: subscribes to structural row changes
+/// and returns a fresh JavaScript Array snapshot of the current row outputs.
+/// Mutating the snapshot cannot change the list's internal row list.
+priv fn col_each_read(cx: Cx, capture: u32) -> u32 needs { Native } {
+    let state = capture
+    let out = cx.get(state, "out")
+    if out == EXCEPTION || Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let tracked = Native.call(cx, out, UNDEFINED, [])
+    if tracked == EXCEPTION || Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let outputs = cx.get(state, "outputs")
+    if outputs == EXCEPTION || Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let snapshot = Native.array(cx)
+    if snapshot == EXCEPTION || Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let mark = Native.mark(cx)
+    defer Native.release(cx, mark)
+    let n = Native.length(cx, outputs)
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let i: u32 = 0
+    while i < n {
+        let item = Native.at(cx, outputs, i)
+        if item == EXCEPTION || Native.failed(cx) != 0 {
+            return EXCEPTION
+        }
+        cx.push(snapshot, item)
+        if Native.failed(cx) != 0 {
+            return EXCEPTION
+        }
+        i += 1
+    }
+    snapshot
 }
 
 priv fn col_each_effect(cx: Cx, state: u32) -> u32 needs { Native } {

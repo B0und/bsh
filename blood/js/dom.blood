@@ -294,6 +294,8 @@ priv fn dom_retire_id(cx: Cx, id: u32, events: bool) needs { Native } {
 }
 
 priv fn dom_emit(cx: Cx, tag: str, id: u32, a: u32, b: u32) needs { Native } {
+    let mark = Native.mark(cx)
+    defer Native.release(cx, mark)
     let row = Native.list(cx)
     cx.push(row, Native.string(cx, tag))
     cx.push(row, cx.num(id))
@@ -446,6 +448,8 @@ priv fn dom_store_prop(cx: Cx, id: u32, key: str, value: u32) -> u32 needs { Nat
 // --- Child lists -------------------------------------------------------------
 
 priv fn dom_read_ids(cx: Cx, list: u32) -> Vec<u32> needs { Native } {
+    let mark = Native.mark(cx)
+    defer Native.release(cx, mark)
     let ids: Vec<u32> = []
     if cx.kind(list) != .Array {
         return ids
@@ -461,10 +465,14 @@ priv fn dom_read_ids(cx: Cx, list: u32) -> Vec<u32> needs { Native } {
 }
 
 priv fn dom_write_ids(cx: Cx, list: u32, ids: Vec<u32>) needs { Native } {
+    let mark = Native.mark(cx)
+    defer Native.release(cx, mark)
     let len = ids.len().to_u32()
     let i: u32 = 0
     while i < len {
+        let step = Native.mark(cx)
         Native.put(cx, list, i, cx.num(ids[i.to_u64()]))
+        Native.release(cx, step)
         i += 1
     }
     Native.truncate(cx, list, len)
@@ -514,6 +522,8 @@ priv fn dom_is_ancestor(cx: Cx, ancestor: u32, node: u32) -> bool needs { Native
 }
 
 priv fn dom_detach(cx: Cx, child: u32) needs { Native } {
+    let mark = Native.mark(cx)
+    defer Native.release(cx, mark)
     let parent = dom_parent(cx, child)
     if parent == 0 {
         return
@@ -534,6 +544,8 @@ priv fn dom_detach(cx: Cx, child: u32) needs { Native } {
 }
 
 priv fn dom_insert_before(cx: Cx, parent: u32, child: u32, before: u32) -> u32 needs { Native } {
+    let mark = Native.mark(cx)
+    defer Native.release(cx, mark)
     if !dom_has_node(cx, parent) || !dom_has_node(cx, child) {
         return Native.raise(cx, "nsh: not a node")
     }
@@ -551,29 +563,48 @@ priv fn dom_insert_before(cx: Cx, parent: u32, child: u32, before: u32) -> u32 n
         }
     }
     dom_detach(cx, child)
-    let children = dom_read_children(cx, parent)
-    let out: Vec<u32> = []
-    let placed = false
-    let i: u64 = 0
-    while i < children.len() {
-        let other = children[i]
-        if anchor != 0 && other == anchor && !placed {
-            out.push(child)
-            placed = true
+    if anchor == 0 {
+        let list = cx.get(dom_record(cx, parent), "children")
+        if list == EXCEPTION || Native.failed(cx) != 0 {
+            return EXCEPTION
         }
-        out.push(other)
-        i += 1
+        let len = Native.length(cx, list)
+        if Native.failed(cx) != 0 {
+            return EXCEPTION
+        }
+        let step = Native.mark(cx)
+        Native.put(cx, list, len, cx.num(child))
+        Native.release(cx, step)
+        if Native.failed(cx) != 0 {
+            return EXCEPTION
+        }
+    } else {
+        let children = dom_read_children(cx, parent)
+        let out: Vec<u32> = []
+        let placed = false
+        let i: u64 = 0
+        while i < children.len() {
+            let other = children[i]
+            if other == anchor && !placed {
+                out.push(child)
+                placed = true
+            }
+            out.push(other)
+            i += 1
+        }
+        if !placed {
+            out.push(child)
+        }
+        dom_write_children(cx, parent, out)
     }
-    if !placed {
-        out.push(child)
-    }
-    dom_write_children(cx, parent, out)
     dom_set_parent(cx, child, parent)
     dom_emit(cx, "insert", parent, cx.num(child), cx.num(anchor))
     0
 }
 
 priv fn dom_clear_subtree(cx: Cx, id: u32) needs { Native } {
+    let mark = Native.mark(cx)
+    defer Native.release(cx, mark)
     if !dom_has_node(cx, id) {
         return
     }
@@ -597,6 +628,8 @@ priv fn dom_clear_subtree(cx: Cx, id: u32) needs { Native } {
 }
 
 priv fn dom_remove_and_delete(cx: Cx, parent: u32, child: u32) -> u32 needs { Native } {
+    let mark = Native.mark(cx)
+    defer Native.release(cx, mark)
     if !dom_has_node(cx, parent) || !dom_has_node(cx, child) {
         return 0
     }
@@ -617,6 +650,188 @@ priv fn dom_remove_and_delete(cx: Cx, parent: u32, child: u32) -> u32 needs { Na
     dom_emit(cx, "remove", parent, cx.num(child), cx.num(0))
     dom_emit(cx, "delete", child, cx.num(0), cx.num(0))
     dom_clear_subtree(cx, child)
+    0
+}
+
+/// Inserts a resolved run of children in order before `marker` (or appends
+/// them), updating the parent's child list once. Fresh nodes take a fast path
+/// that appends or splices them in one pass, so inserting N siblings does not
+/// read and rewrite all earlier siblings for each one.
+priv fn dom_insert_ids(cx: Cx, parent: u32, ids: Vec<u32>, marker: u32) -> u32 needs { Native } {
+    if ids.len() == 0 {
+        return 0
+    }
+    let mark = Native.mark(cx)
+    defer Native.release(cx, mark)
+    if !dom_has_node(cx, parent) {
+        return Native.raise(cx, "nsh: not a node")
+    }
+    let fresh = true
+    let marker_in_ids = false
+    let seen: Map<u32, bool> = Map.new()
+    let check: u64 = 0
+    while check < ids.len() {
+        let id = ids[check]
+        if !dom_has_node(cx, id) || dom_parent(cx, id) != 0
+            || seen.lookup(id).is_some()
+        {
+            fresh = false
+        }
+        seen.insert(id, true)
+        if id == marker {
+            marker_in_ids = true
+        }
+        check += 1
+    }
+    if fresh && !marker_in_ids {
+        let anchor: u32 = 0
+        if marker != 0 && dom_has_node(cx, marker) && dom_parent(cx, marker) == parent {
+            anchor = marker
+        }
+        if anchor == 0 {
+            let list = cx.get(dom_record(cx, parent), "children")
+            if list == EXCEPTION || Native.failed(cx) != 0 {
+                return EXCEPTION
+            }
+            let pos = Native.length(cx, list)
+            if Native.failed(cx) != 0 {
+                return EXCEPTION
+            }
+            let j: u64 = 0
+            while j < ids.len() {
+                let id = ids[j]
+                if !dom_has_node(cx, id) {
+                    return Native.raise(cx, "nsh: not a node")
+                }
+                if id == parent || dom_is_ancestor(cx, id, parent) {
+                    return Native.raise(cx, "nsh: a node cannot be inserted into itself")
+                }
+                let step = Native.mark(cx)
+                Native.put(cx, list, pos, cx.num(id))
+                Native.release(cx, step)
+                if Native.failed(cx) != 0 {
+                    return EXCEPTION
+                }
+                pos += 1
+                dom_set_parent(cx, id, parent)
+                dom_emit(cx, "insert", parent, cx.num(id), cx.num(0))
+                j += 1
+            }
+            return 0
+        }
+        let children = dom_read_children(cx, parent)
+        let at: u64 = children.len()
+        let k: u64 = 0
+        while k < children.len() {
+            if children[k] == anchor {
+                at = k
+                break
+            }
+            k += 1
+        }
+        let out: Vec<u32> = []
+        let p: u64 = 0
+        while p < at {
+            out.push(children[p])
+            p += 1
+        }
+        let failure: u32 = 0
+        let j: u64 = 0
+        while j < ids.len() {
+            let id = ids[j]
+            if !dom_has_node(cx, id) {
+                failure = 1
+                break
+            }
+            if id == parent || dom_is_ancestor(cx, id, parent) {
+                failure = 2
+                break
+            }
+            out.push(id)
+            dom_set_parent(cx, id, parent)
+            dom_emit(cx, "insert", parent, cx.num(id), cx.num(anchor))
+            j += 1
+        }
+        let q: u64 = at
+        while q < children.len() {
+            out.push(children[q])
+            q += 1
+        }
+        dom_write_children(cx, parent, out)
+        if failure == 1 {
+            return Native.raise(cx, "nsh: not a node")
+        }
+        if failure == 2 {
+            return Native.raise(cx, "nsh: a node cannot be inserted into itself")
+        }
+        return 0
+    }
+    let children = dom_read_children(cx, parent)
+    let j: u64 = 0
+    while j < ids.len() {
+        let id = ids[j]
+        if !dom_has_node(cx, id) {
+            dom_write_children(cx, parent, children)
+            return Native.raise(cx, "nsh: not a node")
+        }
+        if id == parent || dom_is_ancestor(cx, id, parent) {
+            dom_write_children(cx, parent, children)
+            return Native.raise(cx, "nsh: a node cannot be inserted into itself")
+        }
+        let anchor: u32 = 0
+        if marker != 0 && marker != id && dom_has_node(cx, marker)
+            && dom_parent(cx, marker) == parent
+        {
+            anchor = marker
+        }
+        let skip = false
+        if dom_parent(cx, id) == parent {
+            let pos: u64 = children.len()
+            let idx: u64 = 0
+            while idx < children.len() {
+                if children[idx] == id {
+                    pos = idx
+                    break
+                }
+                idx += 1
+            }
+            let next: u32 = 0
+            if pos + 1 < children.len() {
+                next = children[pos + 1]
+            }
+            if next == anchor {
+                skip = true
+            } else if pos < children.len() {
+                let _ = children.remove_copy(pos) catch { std.NotFound { .. } => 0u32 }
+            }
+        } else {
+            if dom_parent(cx, id) != 0 {
+                dom_detach(cx, id)
+            }
+        }
+        if skip {
+            j += 1
+            continue
+        }
+        if anchor != 0 {
+            let at: u64 = children.len()
+            let k: u64 = 0
+            while k < children.len() {
+                if children[k] == anchor {
+                    at = k
+                    break
+                }
+                k += 1
+            }
+            children.insert(at, id) catch { std.NotFound { .. } => { children.push(id) } }
+        } else {
+            children.push(id)
+        }
+        dom_set_parent(cx, id, parent)
+        dom_emit(cx, "insert", parent, cx.num(id), cx.num(anchor))
+        j += 1
+    }
+    dom_write_children(cx, parent, children)
     0
 }
 
@@ -783,13 +998,32 @@ priv fn dom_materialize(cx: Cx, items: Vec<DomItem>, reuse: u32) -> Option<Vec<u
 }
 
 priv fn dom_reconcile(cx: Cx, parent: u32, old: Vec<u32>, new: Vec<u32>, marker: u32) -> u32 needs { Native } {
+    let mark = Native.mark(cx)
+    defer Native.release(cx, mark)
+    let children = dom_read_children(cx, parent)
     let i: u64 = 0
     while i < old.len() {
         let id = old[i]
         if !new.contains(id) {
-            let status = dom_remove_and_delete(cx, parent, id)
-            if status != 0 {
-                return status
+            if dom_has_node(cx, parent) && dom_has_node(cx, id)
+                && dom_parent(cx, id) == parent
+            {
+                let pos: u64 = children.len()
+                let k: u64 = 0
+                while k < children.len() {
+                    if children[k] == id {
+                        pos = k
+                        break
+                    }
+                    k += 1
+                }
+                if pos < children.len() {
+                    let _ = children.remove_copy(pos) catch { std.NotFound { .. } => 0u32 }
+                }
+                dom_set_parent(cx, id, 0)
+                dom_emit(cx, "remove", parent, cx.num(id), cx.num(0))
+                dom_emit(cx, "delete", id, cx.num(0), cx.num(0))
+                dom_clear_subtree(cx, id)
             }
         }
         i += 1
@@ -802,12 +1036,66 @@ priv fn dom_reconcile(cx: Cx, parent: u32, old: Vec<u32>, new: Vec<u32>, marker:
     while k > 0 {
         k -= 1
         let id = new[k]
-        let status = dom_insert_before(cx, parent, id, anchor)
-        if status != 0 {
-            return status
+        if !dom_has_node(cx, parent) || !dom_has_node(cx, id) {
+            dom_write_children(cx, parent, children)
+            return Native.raise(cx, "nsh: not a node")
         }
+        if id == parent || dom_is_ancestor(cx, id, parent) {
+            dom_write_children(cx, parent, children)
+            return Native.raise(cx, "nsh: a node cannot be inserted into itself")
+        }
+        let at: u32 = anchor
+        if at != 0 && (at == id || !dom_has_node(cx, at) || dom_parent(cx, at) != parent) {
+            at = 0
+        }
+        let skip = false
+        if dom_parent(cx, id) == parent {
+            let pos: u64 = children.len()
+            let idx: u64 = 0
+            while idx < children.len() {
+                if children[idx] == id {
+                    pos = idx
+                    break
+                }
+                idx += 1
+            }
+            let next: u32 = 0
+            if pos + 1 < children.len() {
+                next = children[pos + 1]
+            }
+            if next == at {
+                skip = true
+            } else if pos < children.len() {
+                let _ = children.remove_copy(pos) catch { std.NotFound { .. } => 0u32 }
+            }
+        } else {
+            if dom_parent(cx, id) != 0 {
+                dom_detach(cx, id)
+            }
+        }
+        if skip {
+            anchor = id
+            continue
+        }
+        if at != 0 {
+            let pos: u64 = children.len()
+            let idx: u64 = 0
+            while idx < children.len() {
+                if children[idx] == at {
+                    pos = idx
+                    break
+                }
+                idx += 1
+            }
+            children.insert(pos, id) catch { std.NotFound { .. } => { children.push(id) } }
+        } else {
+            children.push(id)
+        }
+        dom_set_parent(cx, id, parent)
+        dom_emit(cx, "insert", parent, cx.num(id), cx.num(at))
         anchor = id
     }
+    dom_write_children(cx, parent, children)
     0
 }
 
@@ -851,15 +1139,7 @@ priv fn dom_insert_id(cx: Cx, parent: u32, value: u32, marker: u32) -> u32 needs
     let .Some(ids) = dom_materialize(cx, items, 0) else {
         return EXCEPTION
     }
-    let i: u64 = 0
-    while i < ids.len() {
-        let status = dom_insert_before(cx, parent, ids[i], marker)
-        if status != 0 {
-            return status
-        }
-        i += 1
-    }
-    0
+    dom_insert_ids(cx, parent, ids, marker)
 }
 
 priv fn dom_read_handle_ids(cx: Cx, list: u32) -> Vec<u32> needs { Native } {
