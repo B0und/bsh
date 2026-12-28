@@ -1,6 +1,9 @@
 Package {
     name: "bsh.js"
-    deps: [Dep { name: "bsh" }]
+    deps: [
+        Dep { name: "bsh" }
+        Dep { name: "bsh.base" }
+    ]
     ffi: Ffi {
         symbols: ["bsh_js_*"]
         common: Link {

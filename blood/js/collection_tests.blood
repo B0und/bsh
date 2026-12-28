@@ -238,3 +238,416 @@ test "cond follows truthiness, returns fallback and disposes the previous branch
         "#)?
     }
 }
+
+
+priv fn col_test_open() -> Option<Cx> needs { Native } {
+    let .Some(cx) = Native.open(16 << 20, 1 << 20) else {
+        return .None
+    }
+    Native.begin(cx, 5000)
+    let nsh = Native.object(cx)
+    let rt = Native.object(cx)
+    cx.install_reactive(rt)
+    cx.install_collection(nsh, rt)
+    let global = Native.global(cx)
+    Native.set(cx, global, "rt", rt)
+    Native.set(cx, global, "nsh", nsh)
+    .Some(cx)
+}
+
+
+test "each matches Rust suffix-first identity through prepends, reversals, removals and cleanup" {
+    provide { Native } {
+        let .Some(cx) = col_test_open() else { assert false; return }
+        defer Native.close(cx)
+        defer Native.end(cx)
+        cx.eval("globalThis.identitySource = rt.signal([2, 1]); globalThis.identityCleanups = [];")?
+        cx.eval(r#"
+            const rt = globalThis.rt;
+            const source = globalThis.identitySource;
+            const cleanups = globalThis.identityCleanups;
+            const marks = [];
+            const marksOf = (list) => {
+                const out = [];
+                for (let i = 0; i < list.length; i++) out.push(list[i].mark);
+                return out.join(',');
+            };
+            const itemsOf = (list) => {
+                const out = [];
+                for (let i = 0; i < list.length; i++) out.push(list[i].item());
+                return out.join(',');
+            };
+            const indicesOf = (list) => {
+                const out = [];
+                for (let i = 0; i < list.length; i++) out.push(list[i].index());
+                return out.join(',');
+            };
+            const rows = rt.each(source, (item, index) => {
+                const mark = marks.length;
+                marks.push(mark);
+                rt.cleanup(() => cleanups.push(mark));
+                return { item, index, mark };
+            });
+            const initial = rows();
+            if (initial.length !== 2 || initial[0].mark !== 0 || initial[1].mark !== 1) {
+                throw new Error('initial rows');
+            }
+            const r2 = initial[0], r1 = initial[1];
+
+            source.set([1, 2, 1]);
+            const split = rows();
+            if (split.length !== 3) throw new Error('duplicate split length');
+            if (split[0].mark !== 2 || split[1] !== r2 || split[2] !== r1) {
+                throw new Error('common suffix must keep old duplicate row at the end');
+            }
+            if (split[1].item !== r2.item || split[1].index !== r2.index
+                || split[2].item !== r1.item || split[2].index !== r1.index) {
+                throw new Error('reused and suffix rows must keep their signals');
+            }
+            if (split[0].item() !== 1 || split[1].item() !== 2 || split[2].item() !== 1) {
+                throw new Error('split items');
+            }
+            if (split[0].index() !== 0 || split[1].index() !== 1 || split[2].index() !== 2) {
+                throw new Error('split indices');
+            }
+            if (cleanups.length !== 0) throw new Error('reused rows must not clean up');
+
+            source.set([0, 1, 2, 1]);
+            const prepended = rows();
+            if (prepended.length !== 4 || prepended[0].mark !== 3
+                || prepended[1] !== split[0] || prepended[2] !== r2 || prepended[3] !== r1) {
+                throw new Error('prepend identity');
+            }
+            if (prepended[1].index() !== 1 || prepended[2].index() !== 2
+                || prepended[3].index() !== 3) {
+                throw new Error('prepend indices');
+            }
+            if (cleanups.length !== 0) throw new Error('prepend must not clean up');
+
+            source.set([1, 2, 1, 0]);
+            const reversed = rows();
+            if (marksOf(reversed) !== '2,0,1,3') {
+                throw new Error('middle fallback order ' + marksOf(reversed));
+            }
+            if (itemsOf(reversed) !== '1,2,1,0') {
+                throw new Error('reversal items ' + itemsOf(reversed));
+            }
+            if (indicesOf(reversed) !== '0,1,2,3') {
+                throw new Error('reversal indices ' + indicesOf(reversed));
+            }
+            if (cleanups.length !== 0) throw new Error('reversal must not clean up');
+
+            source.set([2, 0]);
+            const removed = rows();
+            if (removed.length !== 2 || removed[0] !== r2 || removed[1] !== prepended[0]) {
+                throw new Error('removal keeps rows by key');
+            }
+            if (removed[0].item() !== 2 || removed[1].item() !== 0
+                || removed[0].index() !== 0 || removed[1].index() !== 1) {
+                throw new Error('removal items and indices');
+            }
+            if (cleanups.join(',') !== '2,1') {
+                throw new Error('removed duplicates should clean up in old order: ' + cleanups.join(','));
+            }
+
+            source.set([]);
+            if (rows().length !== 0) throw new Error('clear rows');
+            if (cleanups.join(',') !== '2,1,0,3') {
+                throw new Error('clear cleanups: ' + cleanups.join(','));
+            }
+        "#)?
+    }
+}
+
+test "each keyed fallback preserves suffix and matches duplicate keys in old order" {
+    provide { Native } {
+        let .Some(cx) = col_test_open() else { assert false; return }
+        defer Native.close(cx)
+        defer Native.end(cx)
+        cx.eval("globalThis.keyedSource = rt.signal([{ id: 'a', v: 1 }, { id: 'b', v: 2 }, { id: 'a', v: 3 }]);")?
+        cx.eval(r#"
+            const rt = globalThis.rt;
+            const source = globalThis.keyedSource;
+            const keyCalls = [];
+            const marksOf = (list) => {
+                const out = [];
+                for (let i = 0; i < list.length; i++) out.push(list[i].mark);
+                return out.join(',');
+            };
+            const valuesOf = (list) => {
+                const out = [];
+                for (let i = 0; i < list.length; i++) out.push(list[i].item().v);
+                return out.join(',');
+            };
+            const indicesOf = (list) => {
+                const out = [];
+                for (let i = 0; i < list.length; i++) out.push(list[i].index());
+                return out.join(',');
+            };
+            let renders = 0;
+            const rows = rt.each(
+                source,
+                (item, index) => {
+                    const mark = renders++;
+                    return { item, index, mark };
+                },
+                (item, index) => {
+                    keyCalls.push(index);
+                    return item.id;
+                },
+            );
+            const initial = rows();
+            if (marksOf(initial) !== '0,1,2') {
+                throw new Error('initial keyed rows');
+            }
+            if (keyCalls.join(',') !== '0,1,2') throw new Error('initial key calls');
+            keyCalls.length = 0;
+            source.set([{ id: 'b', v: 20 }, { id: 'a', v: 10 }, { id: 'a', v: 30 }]);
+            const next = rows();
+            if (keyCalls.join(',') !== '0,1,2') throw new Error('key calls per item');
+            if (marksOf(next) !== '1,0,2') {
+                throw new Error('keyed fallback should keep suffix duplicate: ' + marksOf(next));
+            }
+            if (valuesOf(next) !== '20,10,30') {
+                throw new Error('keyed item values ' + valuesOf(next));
+            }
+            if (indicesOf(next) !== '0,1,2') {
+                throw new Error('keyed indices ' + indicesOf(next));
+            }
+            if (next[1] !== initial[0] || next[0] !== initial[1] || next[2] !== initial[2]) {
+                throw new Error('keyed row identity');
+            }
+            if (renders !== 3) throw new Error('keyed fallback should reuse rows');
+        "#)?
+    }
+}
+
+test "each rejects oversized source arrays before walking them" {
+    provide { Native } {
+        let .Some(cx) = col_test_open() else { assert false; return }
+        defer Native.close(cx)
+        defer Native.end(cx)
+        cx.eval(r#"
+            const rt = globalThis.rt;
+            const source = rt.signal([1, 2]);
+            const rows = rt.each(source, (item, index) => ({ item, index }));
+            const before = rows();
+            const huge = [];
+            huge.length = (1 << 20) + 1;
+            let message = '';
+            try { source.set(huge); } catch (error) { message = error.message; }
+            if (!message.includes('1048576')) {
+                throw new Error('expected array bound error, got ' + message);
+            }
+            const survived = rows();
+            if (survived.length !== 2 || survived[0] !== before[0]
+                || survived[0].item() !== 1 || survived[1].item() !== 2) {
+                throw new Error('rejected source must keep current rows');
+            }
+            source.set([1]);
+            const next = rows();
+            if (next.length !== 1 || next[0] !== before[0] || next[0].index() !== 0) {
+                throw new Error('recovery after rejected source');
+            }
+        "#)?
+    }
+}
+
+test "each finishes row disposals when a cleanup throws and propagates the first error" {
+    provide { Native } {
+        let .Some(cx) = col_test_open() else { assert false; return }
+        defer Native.close(cx)
+        defer Native.end(cx)
+        cx.eval("globalThis.cleanupSource = rt.signal([1, 2, 3]); globalThis.cleanupLog = [];")?
+        cx.eval(r#"
+            const rt = globalThis.rt;
+            const source = globalThis.cleanupSource;
+            const log = globalThis.cleanupLog;
+            const rows = rt.each(source, (item, index) => {
+                const value = item();
+                rt.cleanup(() => {
+                    log.push(value);
+                    if (value === 1) throw new Error('first cleanup');
+                });
+                return { item, index };
+            });
+            globalThis.cleanupRows = rows;
+            if (rows().length !== 3) throw new Error('initial cleanup rows');
+
+            let message = '';
+            try { source.set([3]); } catch (error) { message = error.message; }
+            if (message !== 'first cleanup') {
+                throw new Error('expected first cleanup error, got ' + message);
+            }
+            if (log.join(',') !== '1,2') {
+                throw new Error('cleanup must finish later removed rows: ' + log.join(','));
+            }
+            const after = rows();
+            if (after.length !== 1 || after[0].item() !== 3 || after[0].index() !== 0) {
+                throw new Error('rows should update after cleanup error');
+            }
+            source.set([]);
+            if (log.join(',') !== '1,2,3' || rows().length !== 0) {
+                throw new Error('clear after cleanup error');
+            }
+            source.set([4, 5]);
+            if (rows().length !== 2 || rows()[0].item() !== 4 || rows()[1].item() !== 5) {
+                throw new Error('recovery after cleanup error');
+            }
+        "#)?
+    }
+}
+
+test "each dispose finishes all row cleanups and propagates the first cleanup error" {
+    provide { Native } {
+        let .Some(cx) = col_test_open() else { assert false; return }
+        defer Native.close(cx)
+        defer Native.end(cx)
+        cx.eval(r#"
+            globalThis.disposeLog = [];
+            globalThis.makeOwnedEach = () => {
+                const rt = globalThis.rt;
+                const source = rt.signal(['a', 'b', 'c']);
+                const rows = rt.each(source, (item, index) => {
+                    const value = item();
+                    rt.cleanup(() => {
+                        globalThis.disposeLog.push(value);
+                        if (value === 'a') throw new Error('dispose cleanup');
+                    });
+                    return { item, index };
+                });
+                globalThis.disposeRows = rows;
+                return rows;
+            };
+        "#)?
+        let owner = Cx.new_owner(cx, 0)
+        let maker = Native.get(cx, Native.global(cx), "makeOwnedEach")
+        let args: [u32] = []
+        let made = Cx.run_owned(cx, owner, maker, args)
+        if made == EXCEPTION || Native.failed(cx) != 0 {
+            let _ = Native.error(cx)
+            assert false
+            return
+        }
+        cx.eval("if (globalThis.disposeRows().length !== 3) throw new Error('inner rows');")?
+        Cx.dispose(cx, owner)
+        if Native.failed(cx) == 0 {
+            assert false
+            return
+        }
+        let error = Native.error(cx)
+        assert cx.text(error).contains("dispose cleanup")
+        cx.eval(r#"
+            if (globalThis.disposeLog.join(',') !== 'a,b,c') {
+                throw new Error('dispose must finish all rows: ' + globalThis.disposeLog.join(','));
+            }
+            if (globalThis.disposeRows().length !== 0) {
+                throw new Error('dispose should clear rows');
+            }
+        "#)?
+        Cx.dispose(cx, owner)
+        if Native.failed(cx) != 0 {
+            let _ = Native.error(cx)
+            assert false
+            return
+        }
+        cx.eval("if (globalThis.disposeLog.length !== 3) throw new Error('dispose should be idempotent');")?
+    }
+}
+
+test "each keeps prior rows when appending a row throws and recovers" {
+    provide { Native } {
+        let .Some(cx) = col_test_open() else { assert false; return }
+        defer Native.close(cx)
+        defer Native.end(cx)
+        cx.eval("globalThis.appendSource = rt.signal([1]); globalThis.failedCleanups = [];")?
+        cx.eval(r#"
+            const rt = globalThis.rt;
+            const source = globalThis.appendSource;
+            let failAt = -1;
+            const rows = rt.each(source, (item, index) => {
+                const value = item();
+                if (value === failAt) {
+                    rt.cleanup(() => globalThis.failedCleanups.push(value));
+                    throw new Error('row render failed');
+                }
+                rt.cleanup(() => {});
+                return { item, index };
+            });
+            const first = rows();
+            if (first.length !== 1 || first[0].item() !== 1) throw new Error('initial append rows');
+            failAt = 2;
+            let message = '';
+            try { source.set([1, 2]); } catch (error) { message = error.message; }
+            if (message !== 'row render failed') {
+                throw new Error('expected render failure, got ' + message);
+            }
+            if (globalThis.failedCleanups.join(',') !== '2') {
+                throw new Error('failed row owner should clean up: [' + globalThis.failedCleanups.join(',') + ']');
+            }
+            const survived = rows();
+            if (survived.length !== 1 || survived[0] !== first[0]
+                || survived[0].index() !== 0) {
+                throw new Error('prior row should survive append failure');
+            }
+            failAt = -1;
+            source.set([1, 2]);
+            const recovered = rows();
+            if (recovered.length !== 2 || recovered[0] !== first[0]) {
+                throw new Error('append recovery identity');
+            }
+            if (recovered[1].item() !== 2 || recovered[1].index() !== 1) {
+                throw new Error('append recovery row');
+            }
+        "#)?
+    }
+}
+
+
+test "each and cond handles are read-only accessors with writable internals" {
+    provide { Native } {
+        let .Some(cx) = col_test_open() else { assert false; return }
+        defer Native.close(cx)
+        defer Native.end(cx)
+        cx.eval("globalThis.handleSource = rt.signal([1, 2]); globalThis.whenValue = rt.signal(true);")?
+        cx.eval(r#"
+            const rt = globalThis.rt;
+            const rows = rt.each(
+                globalThis.handleSource,
+                (item, index) => ({ item, index }),
+            );
+            const view = rt.cond(globalThis.whenValue, () => 'yes', () => 'no');
+            if (typeof rows.set !== 'undefined' || typeof rows.update !== 'undefined') {
+                throw new Error('each handle exposes writers');
+            }
+            if (typeof view.set !== 'undefined' || typeof view.update !== 'undefined') {
+                throw new Error('cond handle exposes writers');
+            }
+            if (rows().length !== 2 || rows()[0].item() !== 1) {
+                throw new Error('each handle read');
+            }
+            if (view() !== 'yes') throw new Error('cond handle read');
+            globalThis.rowsHandle = rows;
+            globalThis.viewHandle = view;
+        "#)?
+        let rows_handle = Native.get(cx, Native.global(cx), "rowsHandle")
+        let view_handle = Native.get(cx, Native.global(cx), "viewHandle")
+        let (rows_acc, rows_writable) = Cx.signal_kind(cx, rows_handle)
+        assert rows_acc
+        assert !rows_writable
+        let (view_acc, view_writable) = Cx.signal_kind(cx, view_handle)
+        assert view_acc
+        assert !view_writable
+        cx.eval(r#"
+            globalThis.handleSource.set([3, 4, 5]);
+            if (rowsHandle().length !== 3 || rowsHandle()[2].item() !== 5) {
+                throw new Error('each internals should keep updating');
+            }
+            globalThis.whenValue.set(false);
+            if (viewHandle() !== 'no') throw new Error('cond internals should keep updating');
+            if (rowsHandle().length !== 3 || viewHandle() !== 'no') {
+                throw new Error('read-only handles should read current values');
+            }
+        "#)?
+    }
+}

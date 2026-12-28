@@ -344,3 +344,419 @@ globalThis.reorder = () => items.set([
         assert !dom_has_node(cx, row_b)
     }
 }
+
+test "failed mount disposes cleanups, preserves its error and rolls back state" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        dom_test_install(cx)
+        let _ = cx.eval(r#"
+import { cleanup, mount, signal } from "nsh";
+import { append, bindProp, element } from "nsh:rt";
+const live = signal("a");
+let getterRuns = 0;
+const log = [];
+globalThis.live = live;
+globalThis.runs = () => getterRuns;
+globalThis.log = log;
+globalThis.mountAgain = () => mount(() => element("view"));
+try {
+  mount(() => {
+    const v = element("view");
+    const child = element("text");
+    append(v, child);
+    bindProp(v, "testID", () => { getterRuns++; return live(); });
+    cleanup(() => { log.push("cleanup"); throw new Error("cleanup boom"); });
+    globalThis.leaked = v;
+    throw new Error("mount boom");
+  });
+  log.push("returned");
+} catch (e) {
+  log.push(e.message);
+}
+"#)?
+        let log = dom_test_global(cx, "log")
+        assert Native.length(cx, log) == 2
+        assert cx.text(Native.at(cx, log, 0)) == "cleanup"
+        assert cx.text(Native.at(cx, log, 1)) == "mount boom"
+        assert dom_test_children(cx, 1).len() == 0
+        assert dom_test_ops_len(cx) == 0
+        let leaked = dom_test_global(cx, "leaked")
+        let leaked_id = Native.node_id(cx, leaked)
+        assert leaked_id != 0
+        assert !dom_has_node(cx, leaked_id)
+        let runs_before = Native.numeric(cx, Native.call(cx, dom_test_global(cx, "runs"), UNDEFINED, []))
+        assert runs_before == 1.0
+        let _ = cx.eval("globalThis.live.set('b')")?
+        let runs_after = Native.numeric(cx, Native.call(cx, dom_test_global(cx, "runs"), UNDEFINED, []))
+        assert runs_after == runs_before
+        let _ = cx.eval("globalThis.disposeAgain = globalThis.mountAgain()")?
+        let root_children = dom_test_children(cx, 1)
+        assert root_children.len() == 1
+        assert dom_test_ops_len(cx) > 0
+        let _ = Native.call(cx, dom_test_global(cx, "disposeAgain"), UNDEFINED, [])
+        assert dom_test_children(cx, 1).len() == 0
+    }
+}
+
+test "dispose finishes removal and reraises a throwing cleanup" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        dom_test_install(cx)
+        cx.eval(r#"
+import { cleanup, mount } from "nsh";
+import { append, element } from "nsh:rt";
+const log = [];
+globalThis.log = log;
+globalThis.disposeBoom = mount(() => {
+  const root = element("view");
+  append(root, element("text"));
+  cleanup(() => { log.push("first"); throw new Error("dispose boom"); });
+  cleanup(() => log.push("second"));
+  globalThis.leakedChild = root;
+  return root;
+});
+"#)?
+        assert dom_test_children(cx, 1).len() == 1
+        Native.truncate(cx, Native.get(cx, STATE, "ops"), 0)
+        let dispose = dom_test_global(cx, "disposeBoom")
+        let result = Native.call(cx, dispose, UNDEFINED, [])
+        assert result == EXCEPTION || Native.failed(cx) != 0
+        let err = Native.error(cx)
+        assert cx.text(cx.get(err, "message")) == "dispose boom"
+        assert dom_test_children(cx, 1).len() == 0
+        let leaked_id = Native.node_id(cx, dom_test_global(cx, "leakedChild"))
+        assert leaked_id != 0
+        assert !dom_has_node(cx, leaked_id)
+        let ops_after = dom_test_ops_len(cx)
+        assert dom_test_tag_at(cx, 0) == "remove"
+        assert dom_test_tag_at(cx, 1) == "delete"
+        let again = Native.call(cx, dispose, UNDEFINED, [])
+        assert again != EXCEPTION && Native.failed(cx) == 0
+        assert dom_test_ops_len(cx) == ops_after
+        let log = dom_test_global(cx, "log")
+        assert Native.length(cx, log) == 2
+        let first = cx.text(Native.at(cx, log, 0))
+        let second = cx.text(Native.at(cx, log, 1))
+        assert (first == "first" && second == "second") || (first == "second" && second == "first")
+    }
+}
+
+test "failed mount leaves the next JavaScript turn usable" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        dom_test_install(cx)
+        let result = try cx.eval(r#"
+import { cleanup, mount } from "nsh";
+globalThis.cleaned = false;
+mount(() => {
+  cleanup(() => { globalThis.cleaned = true; });
+  throw new Error("uncaught mount boom");
+});
+"#)
+        let .Err(err) = result else { assert false; return }
+        assert err.message.contains("uncaught mount boom")
+        assert Native.truthy(cx, dom_test_global(cx, "cleaned")) != 0
+        assert dom_test_children(cx, 1).len() == 0
+        assert dom_test_ops_len(cx) == 0
+        let _ = cx.eval("globalThis.afterFailure = 41 + 1")?
+        assert Native.numeric(cx, dom_test_global(cx, "afterFailure")) == 42.0
+    }
+}
+
+test "committed deletes recycle ids while stale handles and event ids stay distinct" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        dom_test_install(cx)
+        cx.eval(r#"
+import { element, insert, prop } from "nsh:rt";
+import { signal } from "nsh";
+const parent = element("view");
+const old = element("view");
+const show = signal(false);
+insert(parent, () => show() ? [old] : []);
+const eventParent = element("view");
+const eventNode = element("view");
+prop(eventNode, "onPress", () => {});
+const showEvent = signal(false);
+insert(eventParent, () => showEvent() ? [eventNode] : []);
+globalThis.parts = { parent, old, show, eventParent, eventNode, showEvent };
+globalThis.makeNode = () => element("view");
+globalThis.callProp = (node) => prop(node, "testID", "stale");
+"#)?
+        let parts = dom_test_global(cx, "parts")
+        let old = cx.get(parts, "old")
+        let old_id = Native.node_id(cx, old)
+        let event_node = cx.get(parts, "eventNode")
+        let event_id = Native.node_id(cx, event_node)
+        let show = cx.get(parts, "show")
+        let show_event = cx.get(parts, "showEvent")
+        let ops = Native.get(cx, STATE, "ops")
+        assert old_id >= 2
+        assert event_id >= 2
+        Native.truncate(cx, ops, 0)
+        let set_show = cx.get(show, "set")
+        let set_event = cx.get(show_event, "set")
+        let _ = Native.call(cx, set_show, show, [cx.flag(true)])
+        let _ = Native.call(cx, set_event, show_event, [cx.flag(true)])
+        let _ = cx.flush()
+        assert dom_has_node(cx, old_id)
+        assert dom_has_node(cx, event_id)
+        let _ = Native.call(cx, set_show, show, [cx.flag(false)])
+        let _ = Native.call(cx, set_event, show_event, [cx.flag(false)])
+        let _ = cx.flush()
+        assert !dom_has_node(cx, old_id)
+        assert !dom_has_node(cx, event_id)
+        assert dom_node_id(cx, old) == 0
+        assert dom_node_id(cx, event_node) == 0
+        let make = dom_test_global(cx, "makeNode")
+        let before_commit = Native.call(cx, make, UNDEFINED, [])
+        let _ = cx.flush()
+        assert Native.node_id(cx, before_commit) != old_id
+        Native.truncate(cx, ops, 0)
+        cx.dom_commit()
+        let reused = Native.call(cx, make, UNDEFINED, [])
+        let _ = cx.flush()
+        let reused_id = Native.node_id(cx, reused)
+        assert reused_id == old_id
+        assert Native.equal(cx, reused, old) == 0
+        assert dom_node_id(cx, old) == 0
+        assert dom_node_id(cx, reused) == reused_id
+        let stale = Native.call(cx, dom_test_global(cx, "callProp"), UNDEFINED, [old])
+        assert stale == EXCEPTION || Native.failed(cx) != 0
+        let stale_err = Native.error(cx)
+        assert cx.text(cx.get(stale_err, "message")).contains("not a node")
+        Native.truncate(cx, ops, 0)
+        cx.dom_commit()
+        let after_event = Native.call(cx, make, UNDEFINED, [])
+        let _ = cx.flush()
+        assert Native.node_id(cx, after_event) != event_id
+        assert Native.node_id(cx, after_event) != old_id
+    }
+}
+
+test "stale internal node captures do not write a reused node id" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        dom_test_install(cx)
+        cx.eval(r#"
+import { bindProp, element, insert, prop } from "nsh:rt";
+import { signal } from "nsh";
+const src = signal("a");
+const owner = element("view");
+const bound = element("view");
+prop(bound, "testID", "initial");
+bindProp(bound, "testID", () => src());
+const showBound = signal(false);
+insert(owner, () => showBound() ? [bound] : []);
+const content = signal("x");
+const oldParent = element("view");
+insert(oldParent, () => content());
+const pager = element("view");
+const showParent = signal(false);
+insert(pager, () => showParent() ? [oldParent] : []);
+globalThis.parts = {
+  src, owner, bound, showBound, content, oldParent, pager, showParent,
+};
+globalThis.makeNode = () => element("view");
+"#)?
+        let parts = dom_test_global(cx, "parts")
+        let bound = cx.get(parts, "bound")
+        let bound_id = Native.node_id(cx, bound)
+        let old_parent = cx.get(parts, "oldParent")
+        let old_parent_id = Native.node_id(cx, old_parent)
+        let show_bound = cx.get(parts, "showBound")
+        let show_parent = cx.get(parts, "showParent")
+        let set_bound = cx.get(show_bound, "set")
+        let set_parent = cx.get(show_parent, "set")
+        let ops = Native.get(cx, STATE, "ops")
+        Native.truncate(cx, ops, 0)
+        let _ = Native.call(cx, set_bound, show_bound, [cx.flag(true)])
+        let _ = Native.call(cx, set_parent, show_parent, [cx.flag(true)])
+        let _ = cx.flush()
+        assert dom_test_children(cx, Native.node_id(cx, cx.get(parts, "owner"))).len() == 1
+        assert dom_test_children(cx, Native.node_id(cx, cx.get(parts, "pager"))).len() == 1
+        let _ = Native.call(cx, set_bound, show_bound, [cx.flag(false)])
+        let _ = cx.flush()
+        assert !dom_has_node(cx, bound_id)
+        Native.truncate(cx, ops, 0)
+        cx.dom_commit()
+        let make = dom_test_global(cx, "makeNode")
+        let replacement = Native.call(cx, make, UNDEFINED, [])
+        let _ = cx.flush()
+        let replacement_id = Native.node_id(cx, replacement)
+        assert replacement_id == bound_id
+        let _ = dom_prop(cx, [replacement, Native.string(cx, "testID"), Native.string(cx, "new")])
+        let src = cx.get(parts, "src")
+        let _ = Native.call(cx, cx.get(src, "set"), src, [Native.string(cx, "changed")])
+        let _ = cx.flush()
+        let replacement_props = cx.get(dom_test_record(cx, replacement_id), "props")
+        assert cx.text(cx.get(replacement_props, "testID")) == "new"
+        let _ = Native.call(cx, set_parent, show_parent, [cx.flag(false)])
+        let _ = cx.flush()
+        assert !dom_has_node(cx, old_parent_id)
+        Native.truncate(cx, ops, 0)
+        cx.dom_commit()
+        let replacement_parent = Native.call(cx, make, UNDEFINED, [])
+        let _ = cx.flush()
+        let parent_id = Native.node_id(cx, replacement_parent)
+        assert parent_id == old_parent_id
+        let content = cx.get(parts, "content")
+        Native.truncate(cx, ops, 0)
+        let _ = Native.call(cx, cx.get(content, "set"), content, [Native.string(cx, "y")])
+        let _ = cx.flush()
+        assert dom_test_children(cx, parent_id).len() == 0
+        assert dom_test_ops_len(cx) == 0
+    }
+}
+
+test "failed mount rollback clears nodes that reused a released id" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        dom_test_install(cx)
+        cx.eval(r#"
+import { element, insert } from "nsh:rt";
+import { mount, signal } from "nsh";
+const parent = element("view");
+const old = element("view");
+const show = signal(false);
+insert(parent, () => show() ? [old] : []);
+globalThis.parts = { old, show };
+globalThis.makeNode = () => element("view");
+globalThis.failMount = () => {
+  try {
+    mount(() => {
+      const node = element("view");
+      globalThis.leakedNode = node;
+      throw new Error("rollback boom");
+    });
+  } catch (e) {}
+};
+"#)?
+        let parts = dom_test_global(cx, "parts")
+        let old = cx.get(parts, "old")
+        let old_id = Native.node_id(cx, old)
+        let show = cx.get(parts, "show")
+        let ops = Native.get(cx, STATE, "ops")
+        Native.truncate(cx, ops, 0)
+        let _ = Native.call(cx, cx.get(show, "set"), show, [cx.flag(true)])
+        let _ = cx.flush()
+        let _ = Native.call(cx, cx.get(show, "set"), show, [cx.flag(false)])
+        let _ = cx.flush()
+        Native.truncate(cx, ops, 0)
+        cx.dom_commit()
+        let _ = Native.call(cx, dom_test_global(cx, "failMount"), UNDEFINED, [])
+        let _ = cx.flush()
+        assert Native.failed(cx) == 0
+        Native.truncate(cx, ops, 0)
+        let leaked = dom_test_global(cx, "leakedNode")
+        assert Native.node_id(cx, leaked) == old_id
+        assert !dom_has_node(cx, old_id)
+        assert dom_node_id(cx, leaked) == 0
+        cx.dom_commit()
+        let again = Native.call(cx, dom_test_global(cx, "makeNode"), UNDEFINED, [])
+        let _ = cx.flush()
+        assert Native.node_id(cx, again) == old_id
+        assert dom_node_id(cx, again) == old_id
+    }
+}
+
+test "repeated insert and delete recycles committed node ids without running out" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 60000)
+        defer Native.end(cx)
+        dom_test_install(cx)
+        cx.eval(r#"
+import { element, insert } from "nsh:rt";
+import { signal } from "nsh";
+const host = element("view");
+const tick = signal(0);
+insert(host, () => {
+  tick();
+  return [element("view")];
+});
+globalThis.host = host;
+globalThis.bump = () => tick.set(tick() + 1);
+"#)?
+        let ops = Native.get(cx, STATE, "ops")
+        Native.truncate(cx, ops, 0)
+        cx.dom_commit()
+        let bump = dom_test_global(cx, "bump")
+        let i: u32 = 0
+        while i < 33000 {
+            let _ = Native.call(cx, bump, UNDEFINED, [])
+            let _ = cx.flush()
+            if Native.failed(cx) != 0 {
+                let _ = Native.error(cx)
+                assert false
+                return
+            }
+            Native.truncate(cx, ops, 0)
+            cx.dom_commit()
+            i += 1
+        }
+        let host_id = Native.node_id(cx, dom_test_global(cx, "host"))
+        assert dom_test_children(cx, host_id).len() == 1
+        let next = Native.numeric(cx, Native.get(cx, STATE, "next"))
+        assert next <= 8.0
+    }
+}
+
+test "child flattening is bounded by depth and total items" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        dom_test_install(cx)
+        cx.eval(r#"
+import { element, insert } from "nsh:rt";
+const attempt = (name, build) => {
+  const v = element("view");
+  try {
+    insert(v, build());
+    return name + ":ok";
+  } catch (e) {
+    return name + ":" + e.name + ":" + e.message;
+  }
+};
+const deep = () => {
+  let x = "leaf";
+  for (let i = 0; i < 70; i++) x = [x];
+  return x;
+};
+const wideArray = [];
+wideArray.length = 1048576;
+const cycle = [];
+cycle.push(() => null, cycle, cycle);
+globalThis.bounded = [
+  attempt("deep", deep),
+  attempt("wide", () => [wideArray, wideArray]),
+  attempt("cycle", () => cycle),
+].join("|");
+"#)?
+        let out = cx.text(dom_test_global(cx, "bounded"))
+        assert out.contains("deep:TypeError:nsh: children nested too deeply")
+        assert out.contains("wide:RangeError:nsh: arrays of more than 1048576 items in all cannot be read (one says it has 1048576)")
+        assert out.contains("cycle:TypeError:nsh: children nested too deeply")
+    }
+}

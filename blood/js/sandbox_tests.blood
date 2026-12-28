@@ -1,0 +1,317 @@
+namespace bsh.js
+
+priv fn sand_log(cx: Cx) -> u32 needs { Native } {
+    Native.get(cx, STATE, "consoleLog")
+}
+
+priv fn sand_log_has(cx: Cx, needle: str) -> bool needs { Native } {
+    let log = sand_log(cx)
+    if Native.kind(cx, log) == 0 {
+        return false
+    }
+    let len = Native.length(cx, log).to_u64()
+    let i: u64 = 0
+    while i < len {
+        let line = cx.text(Native.at(cx, log, i.to_u32()))
+        if Native.failed(cx) != 0 {
+            let _ = Native.error(cx)
+            return false
+        }
+        if line.contains(needle) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+test "sandbox: a refused allocation stops the VM even when caught" {
+    provide { Native } {
+        let .Some(cx) = Native.open(4 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        let result = try cx.eval(r#"
+            globalThis.caught = false;
+            try {
+                globalThis.big = new Uint8Array(64 << 20);
+            } catch (e) {
+                globalThis.caught = true;
+            }
+            globalThis.afterCatch = true;
+        "#)
+        let .Err(err) = result else { assert false; return }
+        assert err.message.contains("out of memory")
+        assert cx.fatal()
+        assert Native.fatal(cx) != 0
+        assert Native.expired(cx) != 0
+        let reason = cx.fatal_reason()
+        let .Some(text) = reason else { assert false; return }
+        assert text.contains("out of memory")
+        let next = try cx.eval("globalThis.afterFatal = 1")
+        let .Err(stop) = next else { assert false; return }
+        assert stop.message.contains("out of memory")
+        let jobs = Native.jobs(cx, UNDEFINED)
+        assert jobs == -1
+        assert Native.failed(cx) != 0
+        let _ = Native.error(cx)
+        Native.end(cx)
+        Native.begin(cx, 2000)
+        let later = try cx.eval("globalThis.never = 1")
+        let .Err(stopped) = later else { assert false; return }
+        assert stopped.message.contains("out of memory")
+        assert cx.fatal()
+    }
+}
+
+test "sandbox: fatal state is sticky, reported once and blocks JS entrypoints" {
+    provide { Native } {
+        let .Some(cx) = Native.open(4 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        let global = Native.global(cx)
+        let array = cx.get(global, "Array")
+        assert cx.kind(array) == .Function
+        let result = try cx.eval("new Uint8Array(64 << 20)")
+        let .Err(err) = result else { assert false; return }
+        assert err.message.contains("out of memory")
+        assert Native.take_fatal(cx) == 1
+        assert Native.take_fatal(cx) == 0
+        let again = cx.take_fatal()
+        assert again is .None
+        let noargs: [u32] = []
+        assert Native.call(cx, array, UNDEFINED, noargs) == EXCEPTION
+        assert Native.failed(cx) != 0
+        let _ = Native.error(cx)
+        let fetched = Native.get(cx, global, "Array")
+        assert fetched == EXCEPTION
+        let _ = Native.error(cx)
+        let called = Native.eval(cx, "globalThis.shouldNotRun = 1")
+        assert called == EXCEPTION
+        assert Native.failed(cx) != 0
+    }
+}
+
+test "sandbox: fatal state is per VM and ordinary exceptions still recover" {
+    provide { Native } {
+        let .Some(first) = Native.open(4 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(first)
+        Native.begin(first, 2000)
+        defer Native.end(first)
+        let boom = try first.eval("throw new Error('ordinary')")
+        let .Err(err) = boom else { assert false; return }
+        assert err.message.contains("ordinary")
+        assert !first.fatal()
+        first.eval("globalThis.small = 1")?
+        assert Native.numeric(first, Native.get(first, Native.global(first), "small")) == 1.0
+        let failed = try first.eval("new Uint8Array(64 << 20)")
+        let .Err(oom) = failed else { assert false; return }
+        assert oom.message.contains("out of memory")
+        assert first.fatal()
+
+        let .Some(second) = Native.open(4 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(second)
+        Native.begin(second, 2000)
+        defer Native.end(second)
+        second.eval("globalThis.small = 2")?
+        assert Native.numeric(second, Native.get(second, Native.global(second), "small")) == 2.0
+        assert !second.fatal()
+    }
+}
+
+test "sandbox: detached promise rejections are reported at end of turn" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        cx.eval(r#"
+            Promise.reject(new Error("detached"));
+            Promise.reject("plain");
+        "#)?
+        assert cx.pending_rejections() == 2
+        let messages = cx.take_rejections()
+        assert messages.len() == 2
+        assert messages[0].contains("detached")
+        assert messages[1] == "plain"
+        assert cx.pending_rejections() == 0
+        assert cx.take_rejections().len() == 0
+    }
+}
+
+test "sandbox: rejections handled in the same turn are suppressed" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        cx.eval(r#"
+            const p = Promise.reject(new Error("later"));
+            const other = 1 + 1;
+            p.catch(() => {});
+            const q = Promise.reject(new Error("micro"));
+            Promise.resolve().then(() => Promise.resolve()).then(() => q.catch(() => {}));
+            Promise.reject(new Error("caught")).catch(() => {});
+            Promise.reject(new Error("then")).then(undefined, () => {});
+            Promise.reject(new Error("chain")).then(() => 1).catch(() => {});
+            (async () => { try { await Promise.reject(new Error("awaited")); } catch (e) {} })();
+            Promise.allSettled([Promise.reject(new Error("settled"))]);
+        "#)?
+        assert cx.pending_rejections() == 0
+        assert cx.take_rejections().len() == 0
+    }
+}
+
+test "sandbox: rejections from a chain and late handlers are reported once" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        cx.eval("Promise.reject(new Error('chained')).then(() => 1)")?
+        let chained = cx.take_rejections()
+        assert chained.len() == 1
+        assert chained[0].contains("chained")
+
+        cx.eval("globalThis.late = Promise.reject(new Error('too late'))")?
+        let first = cx.take_rejections()
+        assert first.len() == 1
+        assert first[0].contains("too late")
+        cx.eval("late.catch(() => {})")?
+        assert cx.pending_rejections() == 0
+        assert cx.take_rejections().len() == 0
+    }
+}
+
+test "sandbox: services reports returned promises and detached ones are not duplicated" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        cx.install_services()
+        cx.eval(r#"
+            setTimeout(async () => { throw new Error("async boom"); }, 0);
+            setTimeout(() => { Promise.reject(new Error("detached timer")); }, 0);
+            setTimeout(() => {}, 0);
+        "#)?
+        cx.advance(1)
+        assert sand_log_has(cx, "async boom")
+        assert cx.pending_rejections() == 1
+        let detached = cx.take_rejections()
+        assert detached.len() == 1
+        assert detached[0].contains("detached timer")
+        assert cx.pending_rejections() == 0
+    }
+}
+
+test "sandbox: pending rejections are bounded per VM" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        cx.eval("for (let i = 0; i < 400; i++) Promise.reject(new Error('r' + i))")?
+        let pending = cx.pending_rejections().to_u64()
+        let dropped = cx.rejections_dropped().to_u64()
+        assert pending > 0 && pending <= 256
+        assert pending + dropped == 400
+        let messages = cx.take_rejections()
+        assert messages.len() == pending
+        assert messages[0].contains("r0")
+        assert cx.pending_rejections() == 0
+    }
+}
+
+test "sandbox: fatal stops are not unhandled rejections" {
+    provide { Native } {
+        let .Some(cx) = Native.open(4 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        cx.eval("Promise.reject(new Error('pending when memory runs out'))")?
+        let out = try cx.eval("new Uint8Array(64 << 20)")
+        let .Err(err) = out else { assert false; return }
+        assert err.message.contains("out of memory")
+        assert cx.fatal()
+        assert cx.take_rejections().len() == 0
+        assert cx.pending_rejections() == 0
+    }
+}
+
+test "sandbox: own descriptor exposes getters, setters and flags natively" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        cx.eval(r#"
+            let reads = 0;
+            globalThis.readCount = () => reads;
+            globalThis.source = {};
+            Object.defineProperty(source, "getter", {
+                get() { reads++; return 4; },
+                set(v) { reads += v; },
+                enumerable: false,
+                configurable: true,
+            });
+            Object.defineProperty(source, "data", {
+                value: 7, writable: false, enumerable: true, configurable: false,
+            });
+            globalThis.sym = Symbol("s");
+            source[sym] = 3;
+            globalThis.inherited = Object.create({ inherited: 1 });
+            globalThis.proxy = new Proxy({ ok: 1 }, {
+                getOwnPropertyDescriptor(target, key) {
+                    if (key === "boom") throw new Error("trap boom");
+                    if (key === "virtual") {
+                        return { get() { return 42; }, enumerable: true, configurable: true };
+                    }
+                    return Reflect.getOwnPropertyDescriptor(target, key);
+                },
+            });
+            Object.getOwnPropertyDescriptor = () => { throw new Error("tampered"); };
+        "#)?
+        let global = Native.global(cx)
+        let source = cx.get(global, "source")
+        let getter = cx.own_descriptor(source, Native.string(cx, "getter"))
+        assert cx.kind(getter) == .Object
+        assert cx.kind(cx.get(getter, "get")) == .Function
+        assert cx.kind(cx.get(getter, "set")) == .Function
+        assert Native.truthy(cx, cx.get(getter, "enumerable")) == 0
+        assert Native.truthy(cx, cx.get(getter, "configurable")) != 0
+        assert cx.own_descriptor(source, Native.string(cx, "missing")) == UNDEFINED
+        cx.eval("if (readCount() !== 0) throw new Error('getter ran')")?
+
+        let data = cx.own_descriptor(source, Native.string(cx, "data"))
+        assert Native.numeric(cx, cx.get(data, "value")) == 7.0
+        assert Native.truthy(cx, cx.get(data, "writable")) == 0
+        assert Native.truthy(cx, cx.get(data, "enumerable")) != 0
+        assert Native.truthy(cx, cx.get(data, "configurable")) == 0
+
+        let sym = cx.get(global, "sym")
+        let symbol_desc = cx.own_descriptor(source, sym)
+        assert Native.numeric(cx, cx.get(symbol_desc, "value")) == 3.0
+
+        let inherited = cx.own_descriptor(cx.get(global, "inherited"), Native.string(cx, "inherited"))
+        assert inherited == UNDEFINED
+
+        let proxy = cx.get(global, "proxy")
+        let ok = cx.own_descriptor(proxy, Native.string(cx, "ok"))
+        assert Native.numeric(cx, cx.get(ok, "value")) == 1.0
+        assert Native.truthy(cx, cx.get(ok, "writable")) != 0
+        let virtual_desc = cx.own_descriptor(proxy, Native.string(cx, "virtual"))
+        assert cx.kind(cx.get(virtual_desc, "get")) == .Function
+        assert cx.kind(cx.get(virtual_desc, "value")) == .Empty
+        assert Native.truthy(cx, cx.get(virtual_desc, "enumerable")) != 0
+
+        let boom = cx.own_descriptor(proxy, Native.string(cx, "boom"))
+        assert boom == EXCEPTION
+        assert Native.failed(cx) != 0
+        let err = Native.error(cx)
+        assert cx.text(err).contains("trap boom")
+        assert !cx.fatal()
+        cx.eval("if (readCount() !== 0) throw new Error('getter ran later')")?
+    }
+}

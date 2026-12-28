@@ -19,6 +19,15 @@ pub extern service Native {
     fn mark(cx: Cx) -> u32 = "bsh_js_mark"
     fn release(cx: Cx, mark: u32) = "bsh_js_release"
     fn expired(cx: Cx) -> u32 = "bsh_js_expired"
+    fn fatal(cx: Cx) -> u32 = "bsh_js_fatal"
+    fn take_fatal(cx: Cx) -> u32 = "bsh_js_take_fatal"
+    fn fatal_message(cx: Cx, mut out: [u8]) -> u64 = "bsh_js_fatal_message"
+    fn take_rejections(cx: Cx) -> u32 = "bsh_js_take_rejections"
+    fn next_rejection(cx: Cx) -> u32 = "bsh_js_next_rejection"
+    fn pending_rejections(cx: Cx) -> u32 = "bsh_js_pending_rejections"
+    fn clear_rejections(cx: Cx) = "bsh_js_clear_rejections"
+    fn rejection_dropped(cx: Cx) -> u32 = "bsh_js_rejection_dropped"
+    fn own_descriptor(cx: Cx, obj: u32, key: u32) -> u32 = "bsh_js_own_descriptor"
     fn function(cx: Cx, op: u32, capture: u32) -> u32 = "bsh_js_function"
     fn call(cx: Cx, f: u32, receiver: u32, args: [u32]) -> u32 = "bsh_js_call"
     fn object(cx: Cx) -> u32 = "bsh_js_object"
@@ -121,6 +130,7 @@ pub fn dispatch(cx: Cx, op: u32, capture: u32, args: [u32]) -> u32 {
         if op < 200 { return cx.dom(op, capture, args) }
         if op < 250 { return cx.collection(op, capture, args) }
         if op < 300 { return cx.services(op, capture, args) }
+        if op < 400 { return cx.base(op, capture, args) }
         Native.raise(cx, "Unknown native operation")
     }
 }
@@ -233,17 +243,21 @@ test "a raised native exception keeps its full message" {
     }
 }
 
-test "the heap limit rejects a large allocation without poisoning the turn" {
+test "the heap limit stops the VM and forbids later execution" {
     provide { Native } {
         let .Some(cx) = Native.open(4 << 20, 1 << 20) else { assert false; return }
         defer Native.close(cx)
         Native.begin(cx, 2000)
         defer Native.end(cx)
-        let result = try cx.eval("globalThis.big = new Uint8Array(64 << 20)")
+        let result = try cx.eval("try { globalThis.big = new Uint8Array(64 << 20) } catch (e) {}")
         let .Err(err) = result else { assert false; return }
-        assert !err.message.is_empty()
-        cx.eval("globalThis.small = 1")?
-        assert Native.numeric(cx, Native.get(cx, Native.global(cx), "small")) == 1.0
+        assert err.message.contains("out of memory")
+        assert Native.fatal(cx) != 0
+        assert Native.take_fatal(cx) == 1
+        assert Native.take_fatal(cx) == 0
+        let again = try cx.eval("globalThis.small = 1")
+        let .Err(stop) = again else { assert false; return }
+        assert stop.message.contains("out of memory")
     }
 }
 

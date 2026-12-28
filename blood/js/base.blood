@@ -1,0 +1,1419 @@
+/// The `nsh/base` module: real, typed controls over the existing DOM graph,
+/// reactive props and headless renderer. Portable control rules live in
+/// `bsh.base.controls`; this file owns the JS module face, prop validation,
+/// style resolution (including Tailwind classes), scope propagation, effects
+/// and event dispatch.
+///
+/// Native operations are reserved in 300..399 for `nsh/base` only.
+namespace bsh.js
+
+pub const BASE_OP_BUTTON: u32 = 300
+pub const BASE_OP_CHECKBOX: u32 = 301
+pub const BASE_OP_LINK: u32 = 302
+pub const BASE_OP_TOGGLE: u32 = 303
+pub const BASE_OP_TOGGLE_GROUP: u32 = 304
+pub const BASE_OP_SWITCH: u32 = 305
+pub const BASE_OP_INPUT: u32 = 306
+pub const BASE_OP_TOOLBAR: u32 = 307
+pub const BASE_OP_TOOLBAR_GROUP: u32 = 308
+pub const BASE_OP_TOOLBAR_SEPARATOR: u32 = 309
+pub const BASE_OP_TABS: u32 = 310
+pub const BASE_OP_TAB: u32 = 311
+pub const BASE_OP_RADIO: u32 = 312
+pub const BASE_OP_RADIO_GROUP: u32 = 313
+pub const BASE_OP_PROGRESS: u32 = 314
+
+pub const BASE_OP_BIND: u32 = 340
+pub const BASE_OP_CHILDREN: u32 = 341
+pub const BASE_OP_PRESS: u32 = 342
+
+const BASE_KIND_BUTTON: u32 = 1
+const BASE_KIND_CHECKBOX: u32 = 2
+const BASE_KIND_LINK: u32 = 3
+const BASE_KIND_TOGGLE: u32 = 4
+const BASE_KIND_TOGGLE_GROUP: u32 = 5
+const BASE_KIND_SWITCH: u32 = 6
+const BASE_KIND_INPUT: u32 = 7
+const BASE_KIND_TOOLBAR: u32 = 8
+const BASE_KIND_TOOLBAR_GROUP: u32 = 9
+const BASE_KIND_TOOLBAR_SEPARATOR: u32 = 10
+const BASE_KIND_TABS: u32 = 11
+const BASE_KIND_TAB: u32 = 12
+const BASE_KIND_RADIO: u32 = 13
+const BASE_KIND_RADIO_GROUP: u32 = 14
+const BASE_KIND_PROGRESS: u32 = 15
+
+const BASE_PART_ROOT: u32 = 0
+const BASE_PART_INDICATOR: u32 = 1
+const BASE_PART_TRACK: u32 = 2
+const BASE_PART_THUMB: u32 = 3
+const BASE_PART_PROGRESS_TRACK: u32 = 4
+const BASE_PART_PROGRESS_INDICATOR: u32 = 5
+
+const BASE_SCOPE_TOOLBAR: u32 = 1
+const BASE_SCOPE_TOGGLE_GROUP: u32 = 2
+const BASE_SCOPE_TOOLBAR_GROUP: u32 = 3
+const BASE_SCOPE_RADIO_GROUP: u32 = 4
+const BASE_SCOPE_TABS: u32 = 5
+
+const BASE_COMMON_PROPS: [str; 8] = [
+    "style", "class", "classList", "testID", "accessibilityLabel", "role",
+    "ref", "pointerEvents",
+]
+
+/// Installs the `nsh/base` control exports from the typed registry.
+pub fn Cx.install_base(cx: Cx, exports: u32) needs { Native } {
+    Cx.set(cx, STATE, "baseScopes", Native.list(cx))
+    let registry = bsh.base.controls.default_registry()
+    for name in registry.names() {
+        let found = registry.find(name)
+        match found {
+            .Some(spec) => {
+                let op = base_op_for(spec.kind)
+                Cx.set(cx, exports, name, Native.function(cx, op, UNDEFINED))
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn base_op_for(kind: bsh.base.controls.ControlKind) -> u32 {
+    match kind {
+        .Button => BASE_OP_BUTTON
+        .Checkbox => BASE_OP_CHECKBOX
+        .Link => BASE_OP_LINK
+        .Toggle => BASE_OP_TOGGLE
+        .ToggleGroup => BASE_OP_TOGGLE_GROUP
+        .Switch => BASE_OP_SWITCH
+        .Input => BASE_OP_INPUT
+        .Toolbar => BASE_OP_TOOLBAR
+        .ToolbarGroup => BASE_OP_TOOLBAR_GROUP
+        .ToolbarSeparator => BASE_OP_TOOLBAR_SEPARATOR
+        .Tabs => BASE_OP_TABS
+        .Tab => BASE_OP_TAB
+        .Radio => BASE_OP_RADIO
+        .RadioGroup => BASE_OP_RADIO_GROUP
+        .Progress => BASE_OP_PROGRESS
+    }
+}
+
+/// Dispatch for the base native operation range (300..399).
+pub fn Cx.base(cx: Cx, op: u32, capture: u32, args: [u32]) -> u32 needs { Native } {
+    if op == BASE_OP_BUTTON { return base_build_button(cx, arg(args, 0)) }
+    if op == BASE_OP_CHECKBOX { return base_build_checkbox(cx, arg(args, 0)) }
+    if op == BASE_OP_LINK { return base_build_link(cx, arg(args, 0)) }
+    if op == BASE_OP_TOGGLE { return base_build_toggle(cx, arg(args, 0)) }
+    if op == BASE_OP_TOGGLE_GROUP { return base_build_toggle_group(cx, arg(args, 0)) }
+    if op == BASE_OP_SWITCH { return base_build_switch(cx, arg(args, 0)) }
+    if op == BASE_OP_INPUT { return base_build_input(cx, arg(args, 0)) }
+    if op == BASE_OP_TOOLBAR { return base_build_toolbar(cx, arg(args, 0)) }
+    if op == BASE_OP_TOOLBAR_GROUP { return base_build_toolbar_group(cx, arg(args, 0)) }
+    if op == BASE_OP_TOOLBAR_SEPARATOR { return base_build_toolbar_separator(cx, arg(args, 0)) }
+    if op == BASE_OP_TABS { return base_build_tabs(cx, arg(args, 0)) }
+    if op == BASE_OP_TAB { return base_build_tab(cx, arg(args, 0)) }
+    if op == BASE_OP_RADIO { return base_build_radio(cx, arg(args, 0)) }
+    if op == BASE_OP_RADIO_GROUP { return base_build_radio_group(cx, arg(args, 0)) }
+    if op == BASE_OP_PROGRESS { return base_build_progress(cx, arg(args, 0)) }
+    if op == BASE_OP_BIND { return base_bind_run(cx, capture) }
+    if op == BASE_OP_CHILDREN { return base_children_run(cx, capture) }
+    if op == BASE_OP_PRESS { return base_press_run(cx, capture) }
+    Native.raise(cx, "Unknown nsh/base operation")
+}
+
+// --- Prop reading and validation -------------------------------------------
+
+priv fn base_fail(cx: Cx, message: str) -> u32 needs { Native } {
+    let _ = Native.raise(cx, message)
+    EXCEPTION
+}
+
+priv fn base_prop(cx: Cx, props: u32, key: str) -> u32 needs { Native } {
+    if props == UNDEFINED || props == EXCEPTION {
+        return UNDEFINED
+    }
+    if Native.kind(cx, props) == KIND_FUNCTION {
+        let called = Native.call(cx, props, UNDEFINED, [])
+        if called == EXCEPTION || Native.failed(cx) != 0 {
+            return EXCEPTION
+        }
+        if Native.kind(cx, called) != KIND_OBJECT {
+            return UNDEFINED
+        }
+        let value = Cx.get(cx, called, key)
+        if Native.failed(cx) != 0 { return EXCEPTION }
+        return value
+    }
+    if Native.kind(cx, props) != KIND_OBJECT && Native.kind(cx, props) != KIND_ARRAY {
+        return UNDEFINED
+    }
+    let value = Cx.get(cx, props, key)
+    if Native.failed(cx) != 0 { return EXCEPTION }
+    value
+}
+
+priv fn base_bool(cx: Cx, props: u32, key: str) -> bool needs { Native } {
+    let value = base_prop(cx, props, key)
+    if value == EXCEPTION || value == UNDEFINED {
+        return false
+    }
+    Native.truthy(cx, value) != 0
+}
+
+priv fn base_opt_bool(cx: Cx, props: u32, key: str) -> Option<bool> needs { Native } {
+    let value = base_prop(cx, props, key)
+    if value == EXCEPTION || value == UNDEFINED {
+        return .None
+    }
+    if Native.kind(cx, value) == KIND_EMPTY {
+        return .None
+    }
+    .Some(Native.truthy(cx, value) != 0)
+}
+
+priv fn base_number(cx: Cx, props: u32, key: str, fallback: f64) -> f64 needs { Native } {
+    let value = base_prop(cx, props, key)
+    if value == EXCEPTION || value == UNDEFINED {
+        return fallback
+    }
+    if Native.kind(cx, value) != KIND_NUMBER {
+        return fallback
+    }
+    Native.numeric(cx, value)
+}
+
+priv fn base_string(cx: Cx, props: u32, key: str) -> str needs { Native } {
+    let value = base_prop(cx, props, key)
+    if value == EXCEPTION || value == UNDEFINED {
+        return ""
+    }
+    if Native.kind(cx, value) != KIND_STRING {
+        return ""
+    }
+    cx.text(value)
+}
+
+priv fn base_opt_string(cx: Cx, props: u32, key: str) -> Option<str> needs { Native } {
+    let value = base_prop(cx, props, key)
+    if value == EXCEPTION || value == UNDEFINED {
+        return .None
+    }
+    if Native.kind(cx, value) == KIND_EMPTY {
+        return .None
+    }
+    if Native.kind(cx, value) != KIND_STRING {
+        return .None
+    }
+    .Some(cx.text(value))
+}
+
+priv fn base_role_prop(cx: Cx, props: u32) -> Option<bsh.base.controls.Role> needs { Native } {
+    let value = base_prop(cx, props, "role")
+    if value == EXCEPTION {
+        return .None
+    }
+    if value == UNDEFINED || Native.kind(cx, value) == KIND_EMPTY {
+        return .None
+    }
+    if Native.kind(cx, value) != KIND_STRING {
+        let _ = Native.raise(cx, "nsh/base: role must be a string")
+        return .None
+    }
+    let name = cx.text(value)
+    match bsh.base.controls.role_from_name(name) {
+        .Some(role) => .Some(role)
+        .None => {
+            let message = "nsh/base: unknown accessibility role '$name'"
+            let _ = Native.raise(cx, message)
+            .None
+        }
+    }
+}
+
+priv fn base_axis_prop(cx: Cx, props: u32) -> Option<bsh.base.controls.Axis> needs { Native } {
+    let value = base_prop(cx, props, "axis")
+    if value == EXCEPTION {
+        return .None
+    }
+    if value == UNDEFINED || Native.kind(cx, value) == KIND_EMPTY {
+        return .None
+    }
+    if Native.kind(cx, value) != KIND_STRING {
+        let _ = Native.raise(cx, "nsh/base: axis must be 'horizontal' or 'vertical'")
+        return .None
+    }
+    let name = cx.text(value)
+    if name == "horizontal" {
+        return .Some(.Horizontal)
+    }
+    if name == "vertical" {
+        return .Some(.Vertical)
+    }
+    let message = "nsh/base: unknown axis '$name'"
+    let _ = Native.raise(cx, message)
+    .None
+}
+
+priv fn base_open_with_prop(cx: Cx, props: u32) -> bsh.base.controls.LinkOpenWith needs { Native } {
+    let value = base_prop(cx, props, "openWith")
+    if value == EXCEPTION || value == UNDEFINED || Native.kind(cx, value) == KIND_EMPTY {
+        return .System
+    }
+    if Native.kind(cx, value) != KIND_STRING {
+        let _ = Native.raise(cx, "nsh/base: Link openWith must be 'system' or 'app'")
+        return .System
+    }
+    let name = cx.text(value)
+    if name == "system" {
+        return .System
+    }
+    if name == "app" {
+        return .App
+    }
+    let message = "nsh/base: unknown Link openWith '$name'"
+    let _ = Native.raise(cx, message)
+    .System
+}
+
+priv fn base_string_in(list: [str], wanted: str) -> bool {
+    for item in list {
+        if item == wanted {
+            return true
+        }
+    }
+    false
+}
+
+priv fn base_unsupported_reason(control: str, key: str) -> str {
+    if key == "hitSlop" {
+        return "input metadata (hit slop) is not implemented in the Blood engine yet"
+    }
+    if key == "activeStyle" || key == "hoverStyle" || key == "focusVisibleStyle" {
+        return "interaction-state styles need engine pointer/focus state"
+    }
+    if key == "onMouseEnter" || key == "onMouseMove" || key == "onMouseLeave" || key == "onContextMenu" {
+        return "mouse events need engine pointer dispatch"
+    }
+    if key == "onLayout" {
+        return "layout events are not implemented in the Blood engine yet"
+    }
+    if key == "accessibilityHint" || key == "accessibilityDescription"
+        || key == "accessibilityDescribedBy" || key == "accessibilityValue"
+        || key == "accessibilityActions" || key == "accessibilityElementsHidden"
+        || key == "importantForAccessibility" || key == "accessibilityLiveRegion"
+        || key == "accessible" || key == "focusable" || key == "onAccessibilityAction" {
+        return "accessibility tree metadata/actions are not implemented in the Blood engine yet"
+    }
+    if control == "Link" && key == "title" {
+        return "the hover hint overlay is not implemented yet"
+    }
+    if control == "Tabs" && (key == "indicatorClass" || key == "indicatorStyle") {
+        return "the native indicator follow layout is not implemented yet"
+    }
+    if control == "Input"
+        && (key == "value" || key == "defaultValue" || key == "placeholder"
+            || key == "placeholderColor" || key == "selectionColor" || key == "caretColor"
+            || key == "masked" || key == "keyboardType" || key == "keyboardAppearance"
+            || key == "returnKeyType" || key == "autoCapitalize" || key == "autoCorrect"
+            || key == "spellCheck" || key == "autoFill" || key == "multiline"
+            || key == "scrollbar" || key == "maxLength" || key == "readonly"
+            || key == "submitBehavior" || key == "pasteBehavior" || key == "pasteMaxSize"
+            || key == "autoFocus" || key == "selectTextOnFocus" || key == "caret"
+            || key == "inputAccessoryViewID" || key == "selectedRange"
+            || key == "ios" || key == "android" || key == "desktop"
+            || key == "onChange" || key == "onSubmit" || key == "onFocus"
+            || key == "onBlur" || key == "onKeyPress" || key == "onPaste"
+            || key == "onSelectionChange" || key == "onCaretMove"
+            || key == "onContentSizeChange" || key == "onCompositionChange") {
+        return "Input value, placeholder and editing events need engine Input operations"
+    }
+    ""
+}
+
+priv fn base_validate(
+    cx: Cx, control: str, props: u32, extra: [str],
+) -> u32 needs { Native } {
+    if props == UNDEFINED || props == EXCEPTION || Native.kind(cx, props) != KIND_OBJECT {
+        return 0
+    }
+    let keys = Native.keys(cx, props)
+    if keys == EXCEPTION || Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let count = Native.length(cx, keys)
+    let i: u32 = 0
+    while i < count {
+        let key_ref = Native.at(cx, keys, i)
+        if key_ref == EXCEPTION || Native.failed(cx) != 0 {
+            return EXCEPTION
+        }
+        let key = cx.text(key_ref)
+        if !base_string_in(BASE_COMMON_PROPS, key) && !base_string_in(extra, key) {
+            let reason = base_unsupported_reason(control, key)
+            if reason.len() > 0 {
+                let message = "nsh/base: $control prop '$key' is not supported: $reason"
+                return base_fail(cx, message)
+            }
+            let message = "nsh/base: $control has no prop '$key'"
+            return base_fail(cx, message)
+        }
+        i += 1
+    }
+    0
+}
+
+// --- Component scopes ------------------------------------------------------
+
+priv fn base_scope_stack(cx: Cx) -> u32 needs { Native } {
+    let stack = Cx.get(cx, STATE, "baseScopes")
+    if Native.kind(cx, stack) != KIND_ARRAY {
+        let fresh = Native.list(cx)
+        Cx.set(cx, STATE, "baseScopes", fresh)
+        return fresh
+    }
+    stack
+}
+
+priv fn base_scope_top(cx: Cx) -> u32 needs { Native } {
+    let stack = base_scope_stack(cx)
+    let len = Native.length(cx, stack)
+    if len == 0 {
+        return UNDEFINED
+    }
+    Native.at(cx, stack, len - 1)
+}
+
+priv fn base_scope_push(cx: Cx, scope: u32) needs { Native } {
+    if scope == UNDEFINED || Native.kind(cx, scope) != KIND_OBJECT {
+        return
+    }
+    let stack = base_scope_stack(cx)
+    Cx.push(cx, stack, scope)
+}
+
+priv fn base_scope_pop(cx: Cx) needs { Native } {
+    let stack = base_scope_stack(cx)
+    let len = Native.length(cx, stack)
+    if len > 0 {
+        Native.truncate(cx, stack, len - 1)
+    }
+}
+
+priv fn base_scope_make(cx: Cx, kind: u32, props: u32) -> u32 needs { Native } {
+    let parent = base_scope_top(cx)
+    let scope = Native.object(cx)
+    if scope == EXCEPTION {
+        return UNDEFINED
+    }
+    Cx.set(cx, scope, "k", cx.num(kind))
+    Cx.set(cx, scope, "props", props)
+    Cx.set(cx, scope, "parent", parent)
+    scope
+}
+
+priv fn base_scope_disabled(cx: Cx, scope: u32) -> bool needs { Native } {
+    let at = scope
+    let guard: u32 = 0
+    while guard < 64 && at != UNDEFINED && Native.kind(cx, at) == KIND_OBJECT {
+        let kind_value = Cx.get(cx, at, "k")
+        let kind = if Native.kind(cx, kind_value) == KIND_NUMBER {
+            Native.numeric(cx, kind_value).to_u32()
+        } else {
+            0
+        }
+        if kind == BASE_SCOPE_TOOLBAR || kind == BASE_SCOPE_TOGGLE_GROUP
+            || kind == BASE_SCOPE_TOOLBAR_GROUP {
+            let p = Cx.get(cx, at, "props")
+            if base_bool(cx, p, "disabled") {
+                return true
+            }
+        }
+        at = Cx.get(cx, at, "parent")
+        guard += 1
+    }
+    false
+}
+
+priv fn base_scope_in_toolbar(cx: Cx, scope: u32) -> bool needs { Native } {
+    let at = scope
+    let guard: u32 = 0
+    while guard < 64 && at != UNDEFINED && Native.kind(cx, at) == KIND_OBJECT {
+        let kind_value = Cx.get(cx, at, "k")
+        let kind = if Native.kind(cx, kind_value) == KIND_NUMBER {
+            Native.numeric(cx, kind_value).to_u32()
+        } else {
+            0
+        }
+        if kind == BASE_SCOPE_TOOLBAR || kind == BASE_SCOPE_TOOLBAR_GROUP {
+            return true
+        }
+        at = Cx.get(cx, at, "parent")
+        guard += 1
+    }
+    false
+}
+
+priv fn base_scope_radio_invalid(cx: Cx, scope: u32) -> bool needs { Native } {
+    let at = scope
+    let guard: u32 = 0
+    while guard < 64 && at != UNDEFINED && Native.kind(cx, at) == KIND_OBJECT {
+        let kind_value = Cx.get(cx, at, "k")
+        let kind = if Native.kind(cx, kind_value) == KIND_NUMBER {
+            Native.numeric(cx, kind_value).to_u32()
+        } else {
+            0
+        }
+        if kind == BASE_SCOPE_RADIO_GROUP {
+            let p = Cx.get(cx, at, "props")
+            if base_bool(cx, p, "invalid") {
+                return true
+            }
+        }
+        at = Cx.get(cx, at, "parent")
+        guard += 1
+    }
+    false
+}
+
+priv fn base_scope_toolbar_axis(cx: Cx, scope: u32) -> bsh.base.controls.Axis needs { Native } {
+    let at = scope
+    let guard: u32 = 0
+    while guard < 64 && at != UNDEFINED && Native.kind(cx, at) == KIND_OBJECT {
+        let kind_value = Cx.get(cx, at, "k")
+        let kind = if Native.kind(cx, kind_value) == KIND_NUMBER {
+            Native.numeric(cx, kind_value).to_u32()
+        } else {
+            0
+        }
+        if kind == BASE_SCOPE_TOOLBAR {
+            let p = Cx.get(cx, at, "props")
+            let axis = base_axis_prop(cx, p)
+            match axis {
+                .Some(.Vertical) => return .Vertical
+                _ => return .Horizontal
+            }
+        }
+        at = Cx.get(cx, at, "parent")
+        guard += 1
+    }
+    .Horizontal
+}
+
+// --- State, accessibility and style ---------------------------------------
+
+@derive(Copy)
+priv struct BaseMeta {
+    role: bsh.base.controls.Role
+    disabled: bool
+    selected: bool
+    pressed: bool
+    checked: bool
+    indeterminate: bool
+    shows_checked: bool
+    shows_selected: bool
+    busy: bool
+    expanded: Option<bool>
+    has_popup: bool
+    current: bool
+    invalid: bool
+    states: u32
+    accessibility_state: bsh.base.controls.AccessibilityState
+    progress_fraction: f64
+    progress_indeterminate: bool
+    row_layout: bool
+}
+
+priv fn base_checked_from_js(cx: Cx, value: u32) -> Option<bsh.base.controls.Checked> needs { Native } {
+    if value == UNDEFINED || value == EXCEPTION {
+        return .None
+    }
+    let kind = Native.kind(cx, value)
+    if kind == KIND_EMPTY {
+        return .None
+    }
+    if kind == KIND_BOOL {
+        if Native.truthy(cx, value) != 0 {
+            return .Some(.True)
+        }
+        return .Some(.False)
+    }
+    if kind == KIND_STRING {
+        let text = cx.text(value)
+        if text == "mixed" {
+            return .Some(.Mixed)
+        }
+        if text == "true" {
+            return .Some(.True)
+        }
+        if text == "false" {
+            return .Some(.False)
+        }
+    }
+    .None
+}
+
+priv fn base_app_state(cx: Cx, props: u32) -> bsh.base.controls.AccessibilityState needs { Native } {
+    let value = base_prop(cx, props, "accessibilityState")
+    if value == EXCEPTION || value == UNDEFINED || Native.kind(cx, value) != KIND_OBJECT {
+        return bsh.base.controls.AccessibilityState {}
+    }
+    let checked_value = Cx.get(cx, value, "checked")
+    let pressed_value = Cx.get(cx, value, "pressed")
+    let expanded_value = Cx.get(cx, value, "expanded")
+    let expanded: Option<bool> = if Native.kind(cx, expanded_value) == KIND_EMPTY
+        || expanded_value == UNDEFINED {
+        .None
+    } else {
+        .Some(Native.truthy(cx, expanded_value) != 0)
+    }
+    bsh.base.controls.AccessibilityState {
+        disabled: Native.truthy(cx, Cx.get(cx, value, "disabled")) != 0,
+        selected: Native.truthy(cx, Cx.get(cx, value, "selected")) != 0,
+        checked: base_checked_from_js(cx, checked_value),
+        busy: Native.truthy(cx, Cx.get(cx, value, "busy")) != 0,
+        expanded: expanded,
+        pressed: base_checked_from_js(cx, pressed_value),
+        has_popup: Native.truthy(cx, Cx.get(cx, value, "hasPopup")) != 0,
+        invalid: Native.truthy(cx, Cx.get(cx, value, "invalid")) != 0,
+    }
+}
+
+priv fn base_meta(cx: Cx, kind: u32, props: u32, scope: u32) -> BaseMeta needs { Native } {
+    let role_prop = base_role_prop(cx, props)
+    let group_disabled = base_scope_disabled(cx, scope)
+    let states: u32 = 0
+    let meta = BaseMeta {
+        role: .None,
+        disabled: false,
+        selected: false,
+        pressed: false,
+        checked: false,
+        indeterminate: false,
+        shows_checked: false,
+        shows_selected: false,
+        busy: false,
+        expanded: .None,
+        has_popup: false,
+        current: false,
+        invalid: false,
+        states: states,
+        accessibility_state: bsh.base.controls.AccessibilityState {},
+        progress_fraction: 0.0,
+        progress_indeterminate: false,
+        row_layout: false,
+    }
+    if kind == BASE_KIND_BUTTON {
+        let app = base_app_state(cx, props)
+        let resolved = bsh.base.controls.Button.resolve(bsh.base.controls.ButtonOptions {
+            disabled: base_bool(cx, props, "disabled") || group_disabled,
+            selected: base_bool(cx, props, "selected"),
+            busy: base_bool(cx, props, "busy"),
+            expanded: base_opt_bool(cx, props, "expanded"),
+            has_popup: base_bool(cx, props, "hasPopup"),
+            role: role_prop,
+            app_state: app,
+        })
+        meta.role = resolved.role
+        meta.disabled = resolved.disabled
+        meta.selected = resolved.selected
+        meta.shows_selected = bsh.base.controls.Button.shows_selected(resolved)
+        meta.busy = resolved.busy
+        meta.expanded = resolved.expanded
+        meta.has_popup = resolved.has_popup
+        meta.accessibility_state = resolved.accessibility_state
+        meta.invalid = resolved.accessibility_state.invalid
+        meta.checked = resolved.accessibility_state.checked == .Some(.True)
+    } else if kind == BASE_KIND_CHECKBOX {
+        let resolved = bsh.base.controls.Checkbox.resolve(bsh.base.controls.CheckboxOptions {
+            checked: base_bool(cx, props, "checked"),
+            indeterminate: base_bool(cx, props, "indeterminate"),
+            disabled: base_bool(cx, props, "disabled"),
+            invalid: base_bool(cx, props, "invalid"),
+            role: role_prop,
+        })
+        meta.role = resolved.role
+        meta.disabled = resolved.disabled
+        meta.checked = resolved.checked
+        meta.indeterminate = resolved.indeterminate
+        meta.shows_checked = resolved.shows_checked
+        meta.invalid = resolved.invalid
+        meta.accessibility_state = resolved.accessibility_state
+    } else if kind == BASE_KIND_TOGGLE {
+        let resolved = bsh.base.controls.Toggle.resolve(bsh.base.controls.ToggleOptions {
+            pressed: base_bool(cx, props, "pressed"),
+            disabled: base_bool(cx, props, "disabled"),
+            group_disabled: group_disabled,
+        })
+        meta.role = match role_prop { .Some(r) => r, .None => resolved.role }
+        meta.disabled = resolved.disabled
+        meta.pressed = resolved.pressed
+        meta.accessibility_state = resolved.accessibility_state
+    } else if kind == BASE_KIND_SWITCH {
+        let resolved = bsh.base.controls.Switch.resolve(bsh.base.controls.SwitchOptions {
+            checked: base_bool(cx, props, "checked"),
+            disabled: base_bool(cx, props, "disabled"),
+            invalid: base_bool(cx, props, "invalid"),
+        })
+        meta.role = match role_prop { .Some(r) => r, .None => resolved.role }
+        meta.disabled = resolved.disabled
+        meta.checked = resolved.checked
+        meta.shows_checked = resolved.checked
+        meta.invalid = resolved.invalid
+        meta.accessibility_state = resolved.accessibility_state
+    } else if kind == BASE_KIND_RADIO {
+        let resolved = bsh.base.controls.Radio.resolve(bsh.base.controls.RadioOptions {
+            checked: base_bool(cx, props, "checked"),
+            disabled: base_bool(cx, props, "disabled"),
+            invalid: base_bool(cx, props, "invalid"),
+            group_disabled: false,
+            group_invalid: base_scope_radio_invalid(cx, scope),
+        })
+        meta.role = match role_prop { .Some(r) => r, .None => resolved.role }
+        meta.disabled = resolved.disabled
+        meta.checked = resolved.checked
+        meta.shows_checked = resolved.checked
+        meta.invalid = resolved.invalid
+        meta.accessibility_state = resolved.accessibility_state
+    } else if kind == BASE_KIND_LINK {
+        let resolved = bsh.base.controls.Link.resolve(bsh.base.controls.LinkOptions {
+            href: base_opt_string(cx, props, "href"),
+            open_with: base_open_with_prop(cx, props),
+            disabled: base_bool(cx, props, "disabled") || group_disabled,
+            current: base_bool(cx, props, "current"),
+        })
+        meta.role = match role_prop { .Some(r) => r, .None => resolved.role }
+        meta.disabled = resolved.disabled
+        meta.current = resolved.current
+        meta.accessibility_state = resolved.accessibility_state
+    } else if kind == BASE_KIND_TAB {
+        let resolved = bsh.base.controls.Tab.resolve(bsh.base.controls.TabOptions {
+            selected: base_bool(cx, props, "selected"),
+            disabled: base_bool(cx, props, "disabled"),
+            group_disabled: group_disabled,
+        })
+        meta.role = match role_prop { .Some(r) => r, .None => resolved.role }
+        meta.disabled = resolved.disabled
+        meta.selected = resolved.selected
+        meta.shows_selected = resolved.selected && !resolved.disabled
+        meta.accessibility_state = resolved.accessibility_state
+    } else if kind == BASE_KIND_TOGGLE_GROUP {
+        let axis = base_axis_prop(cx, props)
+        let resolved = bsh.base.controls.ToggleGroup.resolve(bsh.base.controls.ToggleGroupOptions {
+            disabled: base_bool(cx, props, "disabled"),
+            axis: axis,
+            in_toolbar: base_scope_in_toolbar(cx, scope),
+        })
+        meta.role = match role_prop { .Some(r) => r, .None => resolved.role }
+        meta.disabled = resolved.disabled
+    } else if kind == BASE_KIND_TOOLBAR {
+        let axis = base_axis_prop(cx, props)
+        meta.role = match role_prop { .Some(r) => r, .None => bsh.base.controls.Role.Toolbar }
+        meta.disabled = base_bool(cx, props, "disabled")
+        meta.row_layout = match axis { .Some(.Vertical) => false, _ => true }
+    } else if kind == BASE_KIND_TOOLBAR_GROUP {
+        meta.role = match role_prop { .Some(r) => r, .None => bsh.base.controls.Role.Group }
+        meta.disabled = base_bool(cx, props, "disabled")
+        if base_scope_in_toolbar(cx, scope) {
+            meta.row_layout = base_scope_toolbar_axis(cx, scope) == .Horizontal
+        }
+    } else if kind == BASE_KIND_TOOLBAR_SEPARATOR {
+        meta.role = match role_prop { .Some(r) => r, .None => bsh.base.controls.Role.None }
+    } else if kind == BASE_KIND_TABS {
+        meta.role = match role_prop { .Some(r) => r, .None => bsh.base.controls.Role.Tablist }
+    } else if kind == BASE_KIND_RADIO_GROUP {
+        meta.role = match role_prop { .Some(r) => r, .None => bsh.base.controls.Role.Radiogroup }
+        meta.invalid = base_bool(cx, props, "invalid")
+    } else if kind == BASE_KIND_PROGRESS {
+        let indeterminate = base_bool(cx, props, "indeterminate")
+        let value = base_number(cx, props, "value", 0.0)
+        meta.role = match role_prop { .Some(r) => r, .None => bsh.base.controls.Role.Progressbar }
+        meta.progress_indeterminate = indeterminate
+        meta.progress_fraction = bsh.base.controls.progress_fraction(value, indeterminate)
+        meta.invalid = false
+        meta.accessibility_state = bsh.base.controls.AccessibilityState {}
+    } else if kind == BASE_KIND_INPUT {
+        meta.role = match role_prop { .Some(r) => r, .None => bsh.base.controls.Role.Textbox }
+    }
+    let bits: u32 = 0
+    if meta.disabled { bits = bits | bsh.tailwind.STATE_DISABLED }
+    if meta.shows_selected { bits = bits | bsh.tailwind.STATE_SELECTED }
+    if meta.shows_checked { bits = bits | bsh.tailwind.STATE_CHECKED }
+    if meta.indeterminate { bits = bits | bsh.tailwind.STATE_INDETERMINATE }
+    if meta.pressed { bits = bits | bsh.tailwind.STATE_ARIA_PRESSED }
+    if meta.busy { bits = bits | bsh.tailwind.STATE_BUSY }
+    if meta.invalid { bits = bits | bsh.tailwind.STATE_INVALID }
+    match meta.expanded {
+        .Some(true) => {
+            if kind != BASE_KIND_TOOLBAR {
+                bits = bits | bsh.tailwind.STATE_EXPANDED
+            }
+        }
+        _ => {}
+    }
+    meta.states = bits
+    meta
+}
+
+priv fn base_js_checked(cx: Cx, value: bsh.base.controls.Checked) -> u32 needs { Native } {
+    match value {
+        .False => Native.string(cx, "false")
+        .True => Native.string(cx, "true")
+        .Mixed => Native.string(cx, "mixed")
+    }
+}
+
+priv fn base_accessibility_js(cx: Cx, state: bsh.base.controls.AccessibilityState) -> u32 needs { Native } {
+    let obj = Native.object(cx)
+    if obj == EXCEPTION { return UNDEFINED }
+    Cx.set(cx, obj, "disabled", cx.flag(state.disabled))
+    Cx.set(cx, obj, "selected", cx.flag(state.selected))
+    Cx.set(cx, obj, "busy", cx.flag(state.busy))
+    Cx.set(cx, obj, "invalid", cx.flag(state.invalid))
+    Cx.set(cx, obj, "hasPopup", cx.flag(state.has_popup))
+    match state.checked {
+        .Some(value) => Cx.set(cx, obj, "checked", base_js_checked(cx, value))
+        .None => {}
+    }
+    match state.pressed {
+        .Some(value) => Cx.set(cx, obj, "pressed", base_js_checked(cx, value))
+        .None => {}
+    }
+    match state.expanded {
+        .Some(value) => Cx.set(cx, obj, "expanded", cx.flag(value))
+        .None => {}
+    }
+    obj
+}
+
+priv fn base_store_meta(cx: Cx, node: u32, meta: BaseMeta) needs { Native } {
+    let rec = dom_record(cx, node)
+    if Native.kind(cx, rec) != KIND_OBJECT {
+        return
+    }
+    let props = Cx.get(cx, rec, "props")
+    if Native.kind(cx, props) != KIND_OBJECT {
+        return
+    }
+    Cx.set(cx, props, "role", Native.string(cx, meta.role.name()))
+    Cx.set(cx, props, "disabled", cx.flag(meta.disabled))
+    Cx.set(cx, props, "selected", cx.flag(meta.selected))
+    Cx.set(cx, props, "checked", cx.flag(meta.shows_checked || meta.checked))
+    Cx.set(cx, props, "indeterminate", cx.flag(meta.indeterminate))
+    Cx.set(cx, props, "pressed", cx.flag(meta.pressed))
+    Cx.set(cx, props, "busy", cx.flag(meta.busy))
+    Cx.set(cx, props, "hasPopup", cx.flag(meta.has_popup))
+    Cx.set(cx, props, "current", cx.flag(meta.current))
+    Cx.set(cx, props, "invalid", cx.flag(meta.invalid))
+    match meta.expanded {
+        .Some(value) => Cx.set(cx, props, "expanded", cx.flag(value))
+        .None => Cx.set(cx, props, "expanded", UNDEFINED)
+    }
+    Cx.set(cx, props, "accessibilityState", base_accessibility_js(cx, meta.accessibility_state))
+}
+
+priv fn base_class_style(cx: Cx, classes: str, states: u32) -> u32 needs { Native } {
+    if classes.trim().len() == 0 {
+        return UNDEFINED
+    }
+    let compiled = bsh.tailwind.compile(classes)
+    let unknown = compiled.unknown_classes()
+    if unknown.len() > 0 {
+        let first = unknown[0].clone()
+        let message = "nsh/base: unsupported Tailwind class '$first'"
+        return base_fail(cx, message)
+    }
+    let applied = compiled.resolved(bsh.tailwind.Context { states: states })
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let obj = Native.object(cx)
+    if obj == EXCEPTION || Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    for item in applied {
+        let value: u32 = match item.value {
+            .Number(n) => Native.number(cx, n)
+            .Text(s) => Native.string(cx, s)
+            .Bool(b) => cx.flag(b)
+        }
+        if value == EXCEPTION || Native.failed(cx) != 0 {
+            return EXCEPTION
+        }
+        Cx.set(cx, obj, item.key, value)
+        if Native.failed(cx) != 0 {
+            return EXCEPTION
+        }
+    }
+    obj
+}
+
+priv fn base_class_text(cx: Cx, props: u32, class_key: str, include_list: bool) -> str needs { Native } {
+    let out = base_string(cx, props, class_key).trim().clone()
+    if !include_list {
+        return out
+    }
+    let list = base_prop(cx, props, "classList")
+    if list == EXCEPTION || list == UNDEFINED || Native.kind(cx, list) != KIND_OBJECT {
+        return out
+    }
+    let keys = Native.keys(cx, list)
+    if keys == EXCEPTION || Native.failed(cx) != 0 {
+        return out
+    }
+    let count = Native.length(cx, keys)
+    let i: u32 = 0
+    while i < count {
+        let key_ref = Native.at(cx, keys, i)
+        if key_ref == EXCEPTION || Native.failed(cx) != 0 {
+            return out
+        }
+        let key = cx.text(key_ref)
+        let value = Cx.get(cx, list, key)
+        if Native.failed(cx) != 0 {
+            return out
+        }
+        if Native.truthy(cx, value) != 0 {
+            if out.len() > 0 {
+                out.push(" ")
+            }
+            out.push(key)
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn base_push_style_if(cx: Cx, props: u32, key: str, values: u32) -> bool needs { Native } {
+    let value = base_prop(cx, props, key)
+    if value == EXCEPTION || value == UNDEFINED {
+        return false
+    }
+    let kind = Native.kind(cx, value)
+    if kind == KIND_OBJECT || kind == KIND_ARRAY {
+        cx.push(values, value)
+        return true
+    }
+    false
+}
+
+priv fn base_compose_style(
+    cx: Cx, kind: u32, part: u32, props: u32, meta: BaseMeta, bind_state: u32,
+) -> u32 needs { Native } {
+    let class_key = if part == BASE_PART_INDICATOR || part == BASE_PART_PROGRESS_INDICATOR {
+        "indicatorClass"
+    } else if part == BASE_PART_TRACK || part == BASE_PART_PROGRESS_TRACK {
+        "trackClass"
+    } else if part == BASE_PART_THUMB {
+        "thumbClass"
+    } else {
+        "class"
+    }
+    let style_key = if part == BASE_PART_INDICATOR || part == BASE_PART_PROGRESS_INDICATOR {
+        "indicatorStyle"
+    } else if part == BASE_PART_TRACK || part == BASE_PART_PROGRESS_TRACK {
+        "trackStyle"
+    } else if part == BASE_PART_THUMB {
+        "thumbStyle"
+    } else {
+        "style"
+    }
+    let include_list = part == BASE_PART_ROOT
+    let values = Native.array(cx)
+    if values == EXCEPTION || Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let mut_count = 0u32
+    if kind == BASE_KIND_PROGRESS && part == BASE_PART_PROGRESS_INDICATOR
+        && !meta.progress_indeterminate {
+        let width_obj = Native.object(cx)
+        let percent = ""
+        let pct = meta.progress_fraction * 100.0
+        std.text.push_f64_shortest_compact(mut percent, pct)
+        percent.push("%")
+        Cx.set(cx, width_obj, "width", Native.string(cx, percent))
+        if Native.failed(cx) != 0 { return EXCEPTION }
+        cx.push(values, width_obj)
+        mut_count += 1
+    }
+    if part == BASE_PART_ROOT && meta.row_layout {
+        let row_obj = Native.object(cx)
+        Cx.set(cx, row_obj, "flexDirection", Native.string(cx, "row"))
+        if Native.failed(cx) != 0 { return EXCEPTION }
+        cx.push(values, row_obj)
+        mut_count += 1
+    }
+    let classes = base_class_text(cx, props, class_key, include_list)
+    if Native.failed(cx) != 0 { return EXCEPTION }
+    if classes.len() > 0 {
+        let cached_text = Cx.get(cx, bind_state, "classText")
+        let cached_states = Cx.get(cx, bind_state, "classStates")
+        let cached_obj = Cx.get(cx, bind_state, "classObj")
+        let same = Native.kind(cx, cached_text) == KIND_STRING
+            && cx.text(cached_text) == classes
+            && Native.kind(cx, cached_states) == KIND_NUMBER
+            && Native.numeric(cx, cached_states).to_u32() == meta.states
+            && Native.kind(cx, cached_obj) == KIND_OBJECT
+        if same {
+            cx.push(values, cached_obj)
+            mut_count += 1
+        } else {
+            let obj = base_class_style(cx, classes, meta.states)
+            if Native.failed(cx) != 0 { return EXCEPTION }
+            if obj == EXCEPTION { return EXCEPTION }
+            if obj != UNDEFINED {
+                Cx.set(cx, bind_state, "classText", Native.string(cx, classes))
+                Cx.set(cx, bind_state, "classStates", cx.num(meta.states))
+                Cx.set(cx, bind_state, "classObj", obj)
+                cx.push(values, obj)
+                mut_count += 1
+            }
+        }
+    }
+    let style_value = base_prop(cx, props, style_key)
+    if style_value == EXCEPTION { return EXCEPTION }
+    if style_value != UNDEFINED {
+        let sk = Native.kind(cx, style_value)
+        if sk == KIND_OBJECT || sk == KIND_ARRAY {
+            cx.push(values, style_value)
+            mut_count += 1
+        }
+    }
+    if part == BASE_PART_ROOT {
+        if kind == BASE_KIND_BUTTON {
+            if meta.shows_selected {
+                if base_push_style_if(cx, props, "selectedStyle", values) { mut_count += 1 }
+            }
+            if meta.disabled {
+                if base_push_style_if(cx, props, "disabledStyle", values) { mut_count += 1 }
+            }
+        } else if kind == BASE_KIND_CHECKBOX {
+            if meta.shows_checked && !meta.disabled {
+                if base_push_style_if(cx, props, "checkedStyle", values) { mut_count += 1 }
+            }
+            if meta.indeterminate && !meta.disabled {
+                if base_push_style_if(cx, props, "indeterminateStyle", values) { mut_count += 1 }
+            }
+            if meta.disabled {
+                if base_push_style_if(cx, props, "disabledStyle", values) { mut_count += 1 }
+            }
+        } else if kind == BASE_KIND_SWITCH {
+            if meta.checked && !meta.disabled {
+                if base_push_style_if(cx, props, "checkedStyle", values) { mut_count += 1 }
+            }
+            if meta.disabled {
+                if base_push_style_if(cx, props, "disabledStyle", values) { mut_count += 1 }
+            }
+        } else if kind == BASE_KIND_RADIO {
+            if meta.checked && !meta.disabled {
+                if base_push_style_if(cx, props, "checkedStyle", values) { mut_count += 1 }
+            }
+            if meta.disabled {
+                if base_push_style_if(cx, props, "disabledStyle", values) { mut_count += 1 }
+            }
+        } else if kind == BASE_KIND_TOGGLE {
+            if meta.pressed && !meta.disabled {
+                if base_push_style_if(cx, props, "pressedStyle", values) { mut_count += 1 }
+            }
+            if meta.disabled {
+                if base_push_style_if(cx, props, "disabledStyle", values) { mut_count += 1 }
+            }
+        } else if kind == BASE_KIND_TAB {
+            if meta.shows_selected {
+                if base_push_style_if(cx, props, "selectedStyle", values) { mut_count += 1 }
+            }
+            if meta.disabled {
+                if base_push_style_if(cx, props, "disabledStyle", values) { mut_count += 1 }
+            }
+        } else if kind == BASE_KIND_LINK {
+            if meta.disabled {
+                if base_push_style_if(cx, props, "disabledStyle", values) { mut_count += 1 }
+            }
+        }
+        if Native.failed(cx) != 0 { return EXCEPTION }
+    }
+    if mut_count == 0 {
+        return UNDEFINED
+    }
+    values
+}
+
+priv fn base_bind_run(cx: Cx, capture: u32) -> u32 needs { Native } {
+    let node = Native.index(cx, Native.at(cx, capture, 0))
+    let kind_value = Native.at(cx, capture, 1)
+    let part_value = Native.at(cx, capture, 2)
+    let props = Native.at(cx, capture, 3)
+    let scope = Native.at(cx, capture, 4)
+    let bind_state = Native.at(cx, capture, 5)
+    if node == 0 || Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let kind = if Native.kind(cx, kind_value) == KIND_NUMBER {
+        Native.numeric(cx, kind_value).to_u32()
+    } else {
+        0
+    }
+    let part = if Native.kind(cx, part_value) == KIND_NUMBER {
+        Native.numeric(cx, part_value).to_u32()
+    } else {
+        0
+    }
+    let meta = base_meta(cx, kind, props, scope)
+    if Native.failed(cx) != 0 { return EXCEPTION }
+    let style_value = base_compose_style(cx, kind, part, props, meta, bind_state)
+    if Native.failed(cx) != 0 || style_value == EXCEPTION { return EXCEPTION }
+    let prev_style = Native.truthy(cx, Cx.get(cx, bind_state, "hasStyle")) != 0
+    if style_value != UNDEFINED {
+        let status = dom_store_prop(cx, node, "style", style_value)
+        if status != 0 || Native.failed(cx) != 0 { return EXCEPTION }
+        Cx.set(cx, bind_state, "hasStyle", cx.flag(true))
+    } else if prev_style {
+        let empty = Native.array(cx)
+        let status = dom_store_prop(cx, node, "style", empty)
+        if status != 0 || Native.failed(cx) != 0 { return EXCEPTION }
+        Cx.set(cx, bind_state, "hasStyle", cx.flag(false))
+    }
+    if part == BASE_PART_ROOT {
+        let test_id = base_prop(cx, props, "testID")
+        if test_id == EXCEPTION { return EXCEPTION }
+        let prev_test_id = Cx.get(cx, bind_state, "testID")
+        if Native.equal(cx, prev_test_id, test_id) == 0 {
+            let status = dom_store_prop(cx, node, "testID", test_id)
+            if status != 0 || Native.failed(cx) != 0 { return EXCEPTION }
+            Cx.set(cx, bind_state, "testID", test_id)
+        }
+        let label = base_prop(cx, props, "accessibilityLabel")
+        if label == EXCEPTION { return EXCEPTION }
+        let prev_label = Cx.get(cx, bind_state, "label")
+        if Native.equal(cx, prev_label, label) == 0 {
+            let status = dom_store_prop(cx, node, "accessibilityLabel", label)
+            if status != 0 || Native.failed(cx) != 0 { return EXCEPTION }
+            Cx.set(cx, bind_state, "label", label)
+        }
+        let pointer = base_prop(cx, props, "pointerEvents")
+        if pointer == EXCEPTION { return EXCEPTION }
+        let prev_pointer = Cx.get(cx, bind_state, "pointerEvents")
+        if Native.equal(cx, prev_pointer, pointer) == 0 {
+            if pointer != UNDEFINED && Native.kind(cx, pointer) != KIND_EMPTY {
+                let status = dom_store_prop(cx, node, "pointerEvents", pointer)
+                if status != 0 || Native.failed(cx) != 0 { return EXCEPTION }
+            }
+            Cx.set(cx, bind_state, "pointerEvents", pointer)
+        }
+        base_store_meta(cx, node, meta)
+    }
+    UNDEFINED
+}
+
+priv fn base_start_bind(
+    cx: Cx, node: u32, kind: u32, part: u32, props: u32, scope: u32,
+) -> u32 needs { Native } {
+    let bind_state = Native.object(cx)
+    if bind_state == EXCEPTION { return EXCEPTION }
+    Cx.set(cx, bind_state, "hasStyle", cx.flag(false))
+    let capture = Native.list(cx)
+    if capture == EXCEPTION { return EXCEPTION }
+    cx.push(capture, cx.num(node))
+    cx.push(capture, cx.num(kind))
+    cx.push(capture, cx.num(part))
+    cx.push(capture, props)
+    cx.push(capture, scope)
+    cx.push(capture, bind_state)
+    let run = Native.function(cx, BASE_OP_BIND, capture)
+    if run == EXCEPTION || Native.failed(cx) != 0 { return EXCEPTION }
+    let result = cx.render_effect(run)
+    if Native.failed(cx) != 0 || result == EXCEPTION { return EXCEPTION }
+    0
+}
+
+// --- Children, refs and event handlers ------------------------------------
+
+priv fn base_text_child(cx: Cx, value: u32) -> u32 needs { Native } {
+    let content = cx.text(value)
+    if Native.failed(cx) != 0 { return EXCEPTION }
+    let id = dom_create_element_id(cx, "text")
+    if id == 0 || Native.failed(cx) != 0 { return EXCEPTION }
+    let literal = dom_create_text_id(cx, content)
+    if literal == 0 || Native.failed(cx) != 0 { return EXCEPTION }
+    let status = dom_insert_before(cx, id, literal, 0)
+    if status != 0 || Native.failed(cx) != 0 { return EXCEPTION }
+    let handle = dom_handle(cx, id)
+    if handle == EXCEPTION || Native.failed(cx) != 0 { return EXCEPTION }
+    handle
+}
+
+priv fn base_wrap_children(cx: Cx, value: u32) -> u32 needs { Native } {
+    if value == UNDEFINED || value == EXCEPTION {
+        return value
+    }
+    let kind = Native.kind(cx, value)
+    if kind == KIND_STRING || kind == KIND_NUMBER {
+        return base_text_child(cx, value)
+    }
+    if kind == KIND_ARRAY {
+        let count = Native.length(cx, value)
+        let changed = false
+        let i: u32 = 0
+        while i < count {
+            let item = Native.at(cx, value, i)
+            let ik = Native.kind(cx, item)
+            if ik == KIND_STRING || ik == KIND_NUMBER {
+                changed = true
+            }
+            i += 1
+        }
+        if !changed {
+            return value
+        }
+        let out = Native.array(cx)
+        if out == EXCEPTION || Native.failed(cx) != 0 {
+            return EXCEPTION
+        }
+        let j: u32 = 0
+        while j < count {
+            let item = Native.at(cx, value, j)
+            let ik = Native.kind(cx, item)
+            if ik == KIND_STRING || ik == KIND_NUMBER {
+                let node = base_text_child(cx, item)
+                if node == EXCEPTION { return EXCEPTION }
+                cx.push(out, node)
+            } else {
+                cx.push(out, item)
+            }
+            j += 1
+        }
+        return out
+    }
+    value
+}
+
+priv fn base_children_run(cx: Cx, capture: u32) -> u32 needs { Native } {
+    let props = Native.at(cx, capture, 0)
+    let key_ref = Native.at(cx, capture, 1)
+    let scope = Native.at(cx, capture, 2)
+    if Native.failed(cx) != 0 || key_ref == EXCEPTION {
+        return EXCEPTION
+    }
+    let key = cx.text(key_ref)
+    if Native.failed(cx) != 0 { return EXCEPTION }
+    let pushed = scope != UNDEFINED && Native.kind(cx, scope) == KIND_OBJECT
+    if pushed {
+        base_scope_push(cx, scope)
+    }
+    let value = base_prop(cx, props, key)
+    if pushed {
+        base_scope_pop(cx)
+    }
+    base_wrap_children(cx, value)
+}
+
+priv fn base_insert_children(
+    cx: Cx, node: u32, props: u32, scope: u32, key: str,
+) -> u32 needs { Native } {
+    let capture = Native.list(cx)
+    if capture == EXCEPTION { return EXCEPTION }
+    cx.push(capture, props)
+    cx.push(capture, Native.string(cx, key))
+    cx.push(capture, scope)
+    let reader = Native.function(cx, BASE_OP_CHILDREN, capture)
+    if reader == EXCEPTION || Native.failed(cx) != 0 { return EXCEPTION }
+    let status = dom_insert_id(cx, node, reader, 0)
+    if status != 0 || Native.failed(cx) != 0 { return EXCEPTION }
+    0
+}
+
+priv fn base_apply_ref(cx: Cx, node: u32, props: u32) -> u32 needs { Native } {
+    let target = base_prop(cx, props, "ref")
+    if target == EXCEPTION || target == UNDEFINED || Native.kind(cx, target) == KIND_EMPTY {
+        return 0
+    }
+    let status = dom_store_prop(cx, node, "ref", target)
+    if status != 0 || Native.failed(cx) != 0 { return EXCEPTION }
+    0
+}
+
+priv fn base_press_handler(cx: Cx, kind: u32, props: u32, scope: u32) -> u32 needs { Native } {
+    let capture = Native.list(cx)
+    if capture == EXCEPTION { return EXCEPTION }
+    cx.push(capture, cx.num(kind))
+    cx.push(capture, props)
+    cx.push(capture, scope)
+    let handler = Native.function(cx, BASE_OP_PRESS, capture)
+    if handler == EXCEPTION || Native.failed(cx) != 0 { return EXCEPTION }
+    handler
+}
+
+priv fn base_event_object(cx: Cx) -> u32 needs { Native } {
+    let obj = Native.object(cx)
+    if obj == EXCEPTION || Native.failed(cx) != 0 {
+        return UNDEFINED
+    }
+    obj
+}
+
+priv fn base_call_handler(
+    cx: Cx, props: u32, key: str, args: [u32],
+) -> u32 needs { Native } {
+    let handler = base_prop(cx, props, key)
+    if handler == EXCEPTION || Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    if handler == UNDEFINED || Native.kind(cx, handler) != KIND_FUNCTION {
+        return UNDEFINED
+    }
+    let result = Native.call(cx, handler, UNDEFINED, args)
+    if result == EXCEPTION || Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    result
+}
+
+priv fn base_press_run(cx: Cx, capture: u32) -> u32 needs { Native } {
+    let kind_value = Native.at(cx, capture, 0)
+    let props = Native.at(cx, capture, 1)
+    let scope = Native.at(cx, capture, 2)
+    if Native.failed(cx) != 0 || kind_value == EXCEPTION {
+        return EXCEPTION
+    }
+    let kind = if Native.kind(cx, kind_value) == KIND_NUMBER {
+        Native.numeric(cx, kind_value).to_u32()
+    } else {
+        0
+    }
+    let meta = base_meta(cx, kind, props, scope)
+    if Native.failed(cx) != 0 { return EXCEPTION }
+    if kind == BASE_KIND_BUTTON {
+        let resolved = bsh.base.controls.Button.resolve(bsh.base.controls.ButtonOptions {
+            disabled: meta.disabled,
+            selected: meta.selected,
+            busy: meta.busy,
+            expanded: meta.expanded,
+            has_popup: meta.has_popup,
+            role: .Some(meta.role),
+            app_state: bsh.base.controls.AccessibilityState {},
+        })
+        if !bsh.base.controls.Button.can_press(resolved) {
+            return UNDEFINED
+        }
+        let empty: [u32] = []
+        let _ = base_call_handler(cx, props, "onPressDown", empty)
+        let _ = base_call_handler(cx, props, "onPress", empty)
+        let _ = base_call_handler(cx, props, "onPressUp", empty)
+        return UNDEFINED
+    }
+    if kind == BASE_KIND_TOGGLE {
+        let resolved = bsh.base.controls.Toggle.resolve(bsh.base.controls.ToggleOptions {
+            pressed: meta.pressed,
+            disabled: meta.disabled,
+            group_disabled: false,
+        })
+        if !bsh.base.controls.Toggle.can_press(resolved) {
+            return UNDEFINED
+        }
+        let empty: [u32] = []
+        let _ = base_call_handler(cx, props, "onPressDown", empty)
+        let next = bsh.base.controls.Toggle.next(resolved)
+        match next {
+            .Some(pressed) => {
+                let event = base_event_object(cx)
+                Cx.set(cx, event, "pressed", cx.flag(pressed))
+                let args: [u32] = [event]
+                let _ = base_call_handler(cx, props, "onChange", args)
+            }
+            .None => {}
+        }
+        let _ = base_call_handler(cx, props, "onPressUp", empty)
+        return UNDEFINED
+    }
+    if kind == BASE_KIND_CHECKBOX {
+        let resolved = bsh.base.controls.Checkbox.resolve(bsh.base.controls.CheckboxOptions {
+            checked: meta.checked,
+            indeterminate: meta.indeterminate,
+            disabled: meta.disabled,
+            invalid: meta.invalid,
+            role: .Some(meta.role),
+        })
+        match bsh.base.controls.Checkbox.next(resolved) {
+            .Some(checked) => {
+                let event = base_event_object(cx)
+                Cx.set(cx, event, "checked", cx.flag(checked))
+                let args: [u32] = [event]
+                let _ = base_call_handler(cx, props, "onChange", args)
+            }
+            .None => {}
+        }
+        return UNDEFINED
+    }
+    if kind == BASE_KIND_SWITCH {
+        let resolved = bsh.base.controls.Switch.resolve(bsh.base.controls.SwitchOptions {
+            checked: meta.checked,
+            disabled: meta.disabled,
+            invalid: meta.invalid,
+        })
+        match bsh.base.controls.Switch.next(resolved) {
+            .Some(checked) => {
+                let event = base_event_object(cx)
+                Cx.set(cx, event, "checked", cx.flag(checked))
+                let args: [u32] = [event]
+                let _ = base_call_handler(cx, props, "onChange", args)
+            }
+            .None => {}
+        }
+        return UNDEFINED
+    }
+    if kind == BASE_KIND_RADIO {
+        let resolved = bsh.base.controls.Radio.resolve(bsh.base.controls.RadioOptions {
+            checked: meta.checked,
+            disabled: meta.disabled,
+            invalid: meta.invalid,
+            group_disabled: false,
+            group_invalid: base_scope_radio_invalid(cx, scope),
+        })
+        match bsh.base.controls.Radio.next(resolved) {
+            .Some(checked) => {
+                let event = base_event_object(cx)
+                Cx.set(cx, event, "checked", cx.flag(checked))
+                let args: [u32] = [event]
+                let _ = base_call_handler(cx, props, "onChange", args)
+            }
+            .None => {}
+        }
+        return UNDEFINED
+    }
+    if kind == BASE_KIND_TAB {
+        let resolved = bsh.base.controls.Tab.resolve(bsh.base.controls.TabOptions {
+            selected: meta.selected,
+            disabled: meta.disabled,
+            group_disabled: false,
+        })
+        if !bsh.base.controls.Tab.can_press(resolved) {
+            return UNDEFINED
+        }
+        let empty: [u32] = []
+        let _ = base_call_handler(cx, props, "onPress", empty)
+        return UNDEFINED
+    }
+    if kind == BASE_KIND_LINK {
+        let resolved = bsh.base.controls.Link.resolve(bsh.base.controls.LinkOptions {
+            href: base_opt_string(cx, props, "href"),
+            open_with: base_open_with_prop(cx, props),
+            disabled: meta.disabled,
+            current: meta.current,
+        })
+        let actions = bsh.base.controls.Link.actions(resolved)
+        let empty: [u32] = []
+        for action in actions {
+            match action {
+                .Open(href) => {
+                    let event = base_event_object(cx)
+                    Cx.set(cx, event, "href", Native.string(cx, href))
+                    let args: [u32] = [event]
+                    let _ = base_call_handler(cx, props, "onOpen", args)
+                }
+                .Press => {
+                    let _ = base_call_handler(cx, props, "onPress", empty)
+                }
+            }
+        }
+        return UNDEFINED
+    }
+    UNDEFINED
+}

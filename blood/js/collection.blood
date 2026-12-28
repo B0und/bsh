@@ -3,6 +3,8 @@
 namespace bsh.js
 
 priv const COL_NONE_ROW: u32 = 0xffff_ffffu32
+priv const COL_NONE_INDEX: u64 = 0xffff_ffff_ffff_ffffu64
+priv const COL_MAX_ITEMS: u32 = 1048576u32
 
 priv const COL_OP_EACH: u32 = 200
 priv const COL_OP_EACH_EFFECT: u32 = 201
@@ -11,6 +13,7 @@ priv const COL_OP_EACH_DISPOSE: u32 = 203
 priv const COL_OP_COND: u32 = 204
 priv const COL_OP_COND_EFFECT: u32 = 205
 priv const COL_OP_COND_DISPOSE: u32 = 206
+priv const COL_OP_EACH_RENDER: u32 = 207
 
 fn Cx.install_collection(cx: Cx, nsh: u32, rt: u32) needs { Native } {
     let each = Native.function(cx, COL_OP_EACH, UNDEFINED)
@@ -30,6 +33,7 @@ fn Cx.collection(cx: Cx, op: u32, capture: u32, args: [u32]) -> u32 needs { Nati
     if op == COL_OP_EACH_EFFECT { return col_each_effect(cx, capture) }
     if op == COL_OP_EACH_RUN { return col_each_run(cx, capture, arg(args, 0)) }
     if op == COL_OP_EACH_DISPOSE { return col_each_dispose(cx, capture) }
+    if op == COL_OP_EACH_RENDER { return col_each_render_call(cx, capture, args) }
     if op == COL_OP_COND { return col_cond(cx, args) }
     if op == COL_OP_COND_EFFECT { return col_cond_effect(cx, capture) }
     if op == COL_OP_COND_DISPOSE { return col_cond_dispose(cx, capture) }
@@ -71,15 +75,62 @@ priv fn col_signal_set(cx: Cx, signal: u32, value: u32) -> u32 needs { Native } 
     Native.call(cx, setter, signal, call_args)
 }
 
+@derive(Copy)
+priv struct ColError {
+    priv has: bool = false
+    priv value: u32 = 0
+}
+
+priv fn col_no_error() -> ColError {
+    ColError { has: false, value: 0 }
+}
+
+/// Keeps the first error, clearing any pending exception so later cleanup and
+/// state updates still run.
+priv fn col_capture_pending(cx: Cx, first: ColError) -> ColError needs { Native } {
+    if Native.failed(cx) == 0 {
+        return first
+    }
+    let error = Native.error(cx)
+    if first.has {
+        return first
+    }
+    ColError { has: true, value: error }
+}
+
+priv fn col_record_error(first: ColError, error: u32) -> ColError {
+    if first.has {
+        return first
+    }
+    ColError { has: true, value: error }
+}
+
+priv fn col_rethrow_error(cx: Cx, first: ColError) -> u32 needs { Native } {
+    if first.has {
+        return Native.rethrow(cx, first.value)
+    }
+    UNDEFINED
+}
+
 priv fn col_read_items(cx: Cx, items: u32) -> Vec<u32> needs { Native } {
     let out: Vec<u32> = []
     if !col_is_array(cx, items) {
         return out
     }
     let n = Native.length(cx, items)
+    if Native.failed(cx) != 0 {
+        return out
+    }
+    if n > COL_MAX_ITEMS {
+        let _ = Native.raise(cx, "nsh: arrays of more than 1048576 items in all cannot be read (one says it has $n)")
+        return out
+    }
     let i: u32 = 0
     while i < n {
         out.push(Native.at(cx, items, i))
+        if Native.failed(cx) != 0 {
+            return out
+        }
         i += 1
     }
     out
@@ -112,9 +163,14 @@ priv fn col_compute_key(
     item
 }
 
-priv fn col_dispose_row(cx: Cx, row: u32) needs { Native } {
+priv fn col_dispose_row(cx: Cx, row: u32, first: ColError) -> ColError needs { Native } {
+    let err = col_capture_pending(cx, first)
     let owner = Native.index(cx, cx.get(row, "owner"))
+    if Native.failed(cx) != 0 {
+        return col_capture_pending(cx, err)
+    }
     cx.dispose(owner)
+    col_capture_pending(cx, err)
 }
 
 priv fn col_update_row(cx: Cx, row: u32, item: u32, index: u64) -> u32 needs { Native } {
@@ -140,6 +196,23 @@ priv fn col_update_row(cx: Cx, row: u32, item: u32, index: u64) -> u32 needs { N
     UNDEFINED
 }
 
+priv fn col_each_render_call(cx: Cx, capture: u32, args: [u32]) -> u32 needs { Native } {
+    let render = cx.get(capture, "render")
+    let call_args = [arg(args, 0), arg(args, 1)]
+    let output = Native.call(cx, render, UNDEFINED, call_args)
+    if output == EXCEPTION || Native.failed(cx) != 0 {
+        let error = if Native.failed(cx) != 0 {
+            Native.error(cx)
+        } else {
+            Native.raise(cx, "nsh: row render failed")
+        }
+        cx.set(capture, "error", error)
+        cx.set(capture, "failed", cx.flag(true))
+        return UNDEFINED
+    }
+    output
+}
+
 priv fn col_create_row(
     cx: Cx, state: u32, item: u32, index: u64, key_value: u32,
 ) -> u32 needs { Native } {
@@ -155,17 +228,49 @@ priv fn col_create_row(
         return EXCEPTION
     }
     let owner = cx.new_owner(parent)
-    let call_args = [item_signal, index_signal]
-    let output = cx.run_owned(owner, render, call_args)
-    if output == EXCEPTION {
+    let capture = Native.object(cx)
+    if capture == EXCEPTION {
         let error = Native.error(cx)
         cx.dispose(owner)
+        let _ = col_capture_pending(cx, col_no_error())
+        return Native.rethrow(cx, error)
+    }
+    cx.set(capture, "render", render)
+    cx.set(capture, "failed", cx.flag(false))
+    cx.set(capture, "error", UNDEFINED)
+    let wrapper = Native.function(cx, COL_OP_EACH_RENDER, capture)
+    if wrapper == EXCEPTION || Native.failed(cx) != 0 {
+        let error = if Native.failed(cx) != 0 {
+            Native.error(cx)
+        } else {
+            Native.raise(cx, "nsh: row render wrapper failed")
+        }
+        cx.dispose(owner)
+        let _ = col_capture_pending(cx, col_no_error())
+        return Native.rethrow(cx, error)
+    }
+    let call_args = [item_signal, index_signal]
+    let output = cx.run_owned(owner, wrapper, call_args)
+    if Native.failed(cx) != 0 || Native.truthy(cx, cx.get(capture, "failed")) != 0
+        || output == EXCEPTION
+    {
+        let error = if Native.failed(cx) != 0 {
+            Native.error(cx)
+        } else {
+            cx.get(capture, "error")
+        }
+        if Native.failed(cx) != 0 {
+            let _ = Native.error(cx)
+        }
+        cx.dispose(owner)
+        let _ = col_capture_pending(cx, col_no_error())
         return Native.rethrow(cx, error)
     }
     let row = Native.object(cx)
     if row == EXCEPTION {
         let error = Native.error(cx)
         cx.dispose(owner)
+        let _ = col_capture_pending(cx, col_no_error())
         return Native.rethrow(cx, error)
     }
     cx.set(row, "key", key_value)
@@ -176,23 +281,6 @@ priv fn col_create_row(
     cx.set(row, "output", output)
     cx.set(row, "owner", cx.num(owner))
     row
-}
-
-priv fn col_rollback_build(cx: Cx, state: u32, old_rows: Vec<u32>, created: Vec<u32>) needs { Native } {
-    for row in created {
-        col_dispose_row(cx, row)
-    }
-    for row in old_rows {
-        col_dispose_row(cx, row)
-    }
-    let rows = Native.list(cx)
-    let outputs = Native.list(cx)
-    cx.set(state, "rows", rows)
-    cx.set(state, "outputs", outputs)
-    let out = cx.get(state, "out")
-    if out != EXCEPTION {
-        let _ = col_signal_set(cx, out, outputs)
-    }
 }
 
 priv fn col_each(cx: Cx, args: [u32]) -> u32 needs { Native } {
@@ -221,7 +309,7 @@ priv fn col_each(cx: Cx, args: [u32]) -> u32 needs { Native } {
     if result == EXCEPTION {
         return EXCEPTION
     }
-    out
+    cx.readonly(out)
 }
 
 priv fn col_each_effect(cx: Cx, state: u32) -> u32 needs { Native } {
@@ -242,154 +330,479 @@ priv fn col_each_effect(cx: Cx, state: u32) -> u32 needs { Native } {
     cx.run_owned(owner, run, run_args)
 }
 
+priv fn col_key_token(cx: Cx, key: u32, kind: u32) -> str needs { Native } {
+    if kind == 0 {
+        if Native.equal(cx, key, UNDEFINED) != 0 {
+            return "u"
+        }
+        return "z"
+    }
+    if kind == 1 {
+        if Native.truthy(cx, key) != 0 {
+            return "b1"
+        }
+        return "b0"
+    }
+    if kind == 2 {
+        let number = Native.numeric(cx, key)
+        if number.is_nan() {
+            return "n:NaN"
+        }
+        let normalized = if number == 0.0 { 0.0 } else { number }
+        let token = "n:"
+        token.push_f64_shortest_compact(normalized)
+        return token
+    }
+    let token = "s:"
+    token.push(cx.text(key))
+    token
+}
+
+priv fn col_match_middle(
+    cx: Cx,
+    old_rows: Vec<u32>,
+    keys: Vec<u32>,
+    start: u64,
+    old_mid_len: u64,
+    new_mid_len: u64,
+) -> Vec<u32> needs { Native } {
+    let matched = Vec.filled(new_mid_len, COL_NONE_ROW)
+    let claimed = Vec.filled(old_mid_len, false)
+    let next_old = Vec.filled(old_mid_len, COL_NONE_INDEX)
+    let heads: Map<str, u64> = Map.new()
+    let object_old: Vec<u64> = []
+    let r = old_mid_len
+    while r > 0 {
+        r -= 1
+        let old_key = cx.get(old_rows[start + r], "key")
+        let kind = Native.kind(cx, old_key)
+        if kind <= 3 {
+            let token = col_key_token(cx, old_key, kind)
+            let prev: u64 = match heads.lookup_str(token) {
+                .Some(value) => value,
+                .None => COL_NONE_INDEX,
+            }
+            next_old[r] = prev
+            heads.insert(token, r)
+        } else {
+            object_old.push(r)
+        }
+    }
+    let j: u64 = 0
+    while j < new_mid_len {
+        let key = keys[start + j]
+        let kind = Native.kind(cx, key)
+        if kind <= 3 {
+            if heads.len() > 0 {
+                let token = col_key_token(cx, key, kind)
+                match heads.lookup_str(token) {
+                    .Some(first) => {
+                        let cur = first
+                        while cur != COL_NONE_INDEX {
+                            if !claimed[cur]
+                                && col_same_key(cx, cx.get(old_rows[start + cur], "key"), key)
+                            {
+                                matched[j] = cur.to_u32()
+                                claimed[cur] = true
+                                break
+                            }
+                            cur = next_old[cur]
+                        }
+                    }
+                    .None => ()
+                }
+            }
+        } else {
+            let idx = object_old.len()
+            while idx > 0 {
+                idx -= 1
+                let cur = object_old[idx]
+                if !claimed[cur]
+                    && col_same_key(cx, cx.get(old_rows[start + cur], "key"), key)
+                {
+                    matched[j] = cur.to_u32()
+                    claimed[cur] = true
+                    break
+                }
+            }
+        }
+        j += 1
+    }
+    matched
+}
+
+priv fn col_publish_rows(
+    cx: Cx, state: u32, rows: Vec<u32>, first: ColError,
+) -> u32 needs { Native } {
+    let err = col_capture_pending(cx, first)
+    let next_rows = Native.list(cx)
+    let next_outputs = Native.list(cx)
+    let i: u64 = 0
+    while i < rows.len() {
+        let row = rows[i]
+        cx.push(next_rows, row)
+        cx.push(next_outputs, cx.get(row, "output"))
+        i += 1
+    }
+    cx.set(state, "rows", next_rows)
+    cx.set(state, "outputs", next_outputs)
+    let after = col_capture_pending(cx, err)
+    let out = cx.get(state, "out")
+    let out_err = col_capture_pending(cx, after)
+    if out != EXCEPTION {
+        let _ = col_signal_set(cx, out, next_outputs)
+    }
+    let final = col_capture_pending(cx, out_err)
+    col_rethrow_error(cx, final)
+}
+
 priv fn col_each_run(cx: Cx, state: u32, items: u32) -> u32 needs { Native } {
     let key_opt = cx.get(state, "key")
     let keyed = col_is_function(cx, key_opt)
     let by_index = !keyed && col_is_string(cx, key_opt) && cx.text(key_opt) == "index"
     let new_items = col_read_items(cx, items)
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
     let old_rows = col_read_rows(cx, state)
     let new_len = new_items.len()
     let old_len = old_rows.len()
-    let sources = Vec.filled(new_len, COL_NONE_ROW)
-    let keys = Vec.filled(new_len, UNDEFINED)
-    let used = Vec.filled(old_len, false)
-    let start: u64 = 0
-    let failed = false
-    let limit = std.num.min(old_len, new_len)
-    while start < limit {
-        let item = new_items[start]
-        let key_value = col_compute_key(cx, state, item, start, keyed, by_index)
-        if key_value == EXCEPTION {
-            failed = true
-            break
+    let err = col_no_error()
+    if by_index {
+        let keep = std.num.min(old_len, new_len)
+        let j = if new_len < old_len { new_len } else { old_len }
+        while j < old_len {
+            err = col_dispose_row(cx, old_rows[j], err)
+            j += 1
         }
-        keys[start] = key_value
-        let old_row = old_rows[start]
-        if col_same_key(cx, cx.get(old_row, "key"), key_value) {
-            let update = col_update_row(cx, old_row, item, start)
+        let next_rows: Vec<u32> = []
+        let i: u64 = 0
+        let update_failed = false
+        while i < keep {
+            let row = old_rows[i]
+            let update = col_update_row(cx, row, new_items[i], i)
             if update == EXCEPTION {
-                failed = true
+                let error = Native.error(cx)
+                err = col_record_error(err, error)
+                update_failed = true
                 break
             }
-            sources[start] = start.to_u32()
-            used[start] = true
+            next_rows.push(row)
+            i += 1
+        }
+        if update_failed {
+            let drop_i = i
+            while drop_i < keep {
+                err = col_dispose_row(cx, old_rows[drop_i], err)
+                drop_i += 1
+            }
+            return col_publish_rows(cx, state, next_rows, err)
+        }
+        if old_len < new_len {
+            let create_i = old_len
+            while create_i < new_len {
+                let item = new_items[create_i]
+                let key_value = cx.num(create_i.to_u32())
+                let row = col_create_row(cx, state, item, create_i, key_value)
+                if row == EXCEPTION {
+                    let error = Native.error(cx)
+                    err = col_record_error(err, error)
+                    break
+                }
+                next_rows.push(row)
+                create_i += 1
+            }
+        }
+        if old_len == new_len {
+            return col_rethrow_error(cx, err)
+        }
+        return col_publish_rows(cx, state, next_rows, err)
+    }
+    let keys = Vec.filled(new_len, UNDEFINED)
+    if !keyed {
+        let z: u64 = 0
+        while z < new_len {
+            keys[z] = new_items[z]
+            z += 1
+        }
+    }
+    let start: u64 = 0
+    let prefix_failed = false
+    while start < old_len && start < new_len {
+        let item = new_items[start]
+        let key_value = if keyed {
+            let key = col_compute_key(cx, state, item, start, true, false)
+            if key == EXCEPTION {
+                let error = Native.error(cx)
+                err = col_record_error(err, error)
+                prefix_failed = true
+                break
+            }
+            keys[start] = key
+            key
+        } else {
+            item
+        }
+        if col_same_key(cx, cx.get(old_rows[start], "key"), key_value) {
+            let update = col_update_row(cx, old_rows[start], item, start)
+            if update == EXCEPTION {
+                let error = Native.error(cx)
+                err = col_record_error(err, error)
+                prefix_failed = true
+                break
+            }
             start += 1
         } else {
             break
         }
     }
-    if !failed {
-        let i = start
-        while i < new_len {
-            let key_value = col_compute_key(cx, state, new_items[i], i, keyed, by_index)
-            if key_value == EXCEPTION {
-                failed = true
-                break
-            }
-            keys[i] = key_value
-            i += 1
-        }
-    }
-    if failed {
-        let error = Native.error(cx)
-        let keep_rows = Native.list(cx)
-        let keep_outputs = Native.list(cx)
+    if prefix_failed {
+        let kept: Vec<u32> = []
         let p: u64 = 0
-        while p < start && p < old_len {
-            let row = old_rows[p]
-            cx.push(keep_rows, row)
-            cx.push(keep_outputs, cx.get(row, "output"))
+        while p < start {
+            kept.push(old_rows[p])
             p += 1
         }
-        let j = start
-        while j < old_len {
-            col_dispose_row(cx, old_rows[j])
-            j += 1
+        let d = start
+        while d < old_len {
+            err = col_dispose_row(cx, old_rows[d], err)
+            d += 1
         }
-        cx.set(state, "rows", keep_rows)
-        cx.set(state, "outputs", keep_outputs)
-        let out = cx.get(state, "out")
-        if out != EXCEPTION {
-            let _ = col_signal_set(cx, out, keep_outputs)
-        }
-        return Native.rethrow(cx, error)
+        return col_publish_rows(cx, state, kept, err)
     }
-    let i = start
-    while i < new_len {
-        let j: u64 = 0
-        let found = COL_NONE_ROW
-        while j < old_len {
-            if !used[j] && col_same_key(cx, cx.get(old_rows[j], "key"), keys[i]) {
-                found = j.to_u32()
-                used[j] = true
-                break
+    if start == old_len && start == new_len {
+        return col_rethrow_error(cx, err)
+    }
+    if start == new_len {
+        let kept: Vec<u32> = []
+        let p: u64 = 0
+        while p < start {
+            kept.push(old_rows[p])
+            p += 1
+        }
+        let d = start
+        while d < old_len {
+            err = col_dispose_row(cx, old_rows[d], err)
+            d += 1
+        }
+        return col_publish_rows(cx, state, kept, err)
+    }
+    if start == old_len {
+        let next_rows: Vec<u32> = []
+        let p: u64 = 0
+        while p < old_len {
+            next_rows.push(old_rows[p])
+            p += 1
+        }
+        let i = start
+        while i < new_len {
+            let item = new_items[i]
+            let key_value = if keyed {
+                let key = col_compute_key(cx, state, item, i, true, false)
+                if key == EXCEPTION {
+                    let error = Native.error(cx)
+                    err = col_record_error(err, error)
+                    break
+                }
+                keys[i] = key
+                key
+            } else {
+                item
             }
-            j += 1
-        }
-        sources[i] = found
-        i += 1
-    }
-    let same = new_len == old_len
-    if same {
-        let k: u64 = 0
-        while k < new_len {
-            if sources[k] != k.to_u32() {
-                same = false
-                break
-            }
-            k += 1
-        }
-    }
-    if same {
-        return UNDEFINED
-    }
-    let next_rows = Native.list(cx)
-    let next_outputs = Native.list(cx)
-    let created: Vec<u32> = []
-    let k: u64 = 0
-    while k < new_len {
-        let item = new_items[k]
-        let source_index = sources[k]
-        if source_index == COL_NONE_ROW {
-            let row = col_create_row(cx, state, item, k, keys[k])
+            let row = col_create_row(cx, state, item, i, key_value)
             if row == EXCEPTION {
                 let error = Native.error(cx)
-                col_rollback_build(cx, state, old_rows, created)
-                return Native.rethrow(cx, error)
+                err = col_record_error(err, error)
+                break
             }
-            created.push(row)
-            cx.push(next_rows, row)
-            cx.push(next_outputs, cx.get(row, "output"))
-        } else {
-            let old_row = old_rows[source_index.to_u64()]
-            if k >= start {
-                let update = col_update_row(cx, old_row, item, k)
-                if update == EXCEPTION {
-                    let error = Native.error(cx)
-                    col_rollback_build(cx, state, old_rows, created)
-                    return Native.rethrow(cx, error)
-                }
-            }
-            cx.push(next_rows, old_row)
-            cx.push(next_outputs, cx.get(old_row, "output"))
+            next_rows.push(row)
+            i += 1
         }
-        k += 1
+        return col_publish_rows(cx, state, next_rows, err)
     }
+    let key_i = if keyed { start + 1 } else { new_len }
+    let key_failed = false
+    let ki = key_i
+    while ki < new_len {
+        let key = col_compute_key(cx, state, new_items[ki], ki, true, false)
+        if key == EXCEPTION {
+            let error = Native.error(cx)
+            err = col_record_error(err, error)
+            key_failed = true
+            break
+        }
+        keys[ki] = key
+        ki += 1
+    }
+    if key_failed {
+        let kept: Vec<u32> = []
+        let p: u64 = 0
+        while p < start {
+            kept.push(old_rows[p])
+            p += 1
+        }
+        let d = start
+        while d < old_len {
+            err = col_dispose_row(cx, old_rows[d], err)
+            d += 1
+        }
+        return col_publish_rows(cx, state, kept, err)
+    }
+    let max_end = std.num.min(old_len - start, new_len - start)
+    let end: u64 = 0
+    while end < max_end {
+        let old_idx = old_len - 1 - end
+        let new_idx = new_len - 1 - end
+        if col_same_key(cx, cx.get(old_rows[old_idx], "key"), keys[new_idx]) {
+            end += 1
+        } else {
+            break
+        }
+    }
+    let old_end = old_len - end
+    let new_end = new_len - end
+    let old_mid_len = old_end - start
+    let new_mid_len = new_end - start
+    let next_rows: Vec<u32> = []
+    let p: u64 = 0
+    while p < start {
+        next_rows.push(old_rows[p])
+        p += 1
+    }
+    let build_failed = false
+    if old_mid_len == 0 {
+        let j: u64 = 0
+        while j < new_mid_len {
+            let i = start + j
+            let row = col_create_row(cx, state, new_items[i], i, keys[i])
+            if row == EXCEPTION {
+                let error = Native.error(cx)
+                err = col_record_error(err, error)
+                build_failed = true
+                break
+            }
+            next_rows.push(row)
+            j += 1
+        }
+        if build_failed {
+            let d = old_end
+            while d < old_len {
+                err = col_dispose_row(cx, old_rows[d], err)
+                d += 1
+            }
+            return col_publish_rows(cx, state, next_rows, err)
+        }
+        let s: u64 = 0
+        while s < end {
+            let old_row = old_rows[old_end + s]
+            let i = new_end + s
+            let update = col_update_row(cx, old_row, new_items[i], i)
+            if update == EXCEPTION {
+                let error = Native.error(cx)
+                err = col_record_error(err, error)
+                let d = old_end + s
+                while d < old_len {
+                    err = col_dispose_row(cx, old_rows[d], err)
+                    d += 1
+                }
+                return col_publish_rows(cx, state, next_rows, err)
+            }
+            next_rows.push(old_row)
+            s += 1
+        }
+        return col_publish_rows(cx, state, next_rows, err)
+    }
+    if new_mid_len == 0 {
+        let d = start
+        while d < old_end {
+            err = col_dispose_row(cx, old_rows[d], err)
+            d += 1
+        }
+        let s: u64 = 0
+        while s < end {
+            let old_row = old_rows[old_end + s]
+            let i = new_end + s
+            let update = col_update_row(cx, old_row, new_items[i], i)
+            if update == EXCEPTION {
+                let error = Native.error(cx)
+                err = col_record_error(err, error)
+                let drop_i = old_end + s
+                while drop_i < old_len {
+                    err = col_dispose_row(cx, old_rows[drop_i], err)
+                    drop_i += 1
+                }
+                return col_publish_rows(cx, state, next_rows, err)
+            }
+            next_rows.push(old_row)
+            s += 1
+        }
+        return col_publish_rows(cx, state, next_rows, err)
+    }
+    let matched = col_match_middle(cx, old_rows, keys, start, old_mid_len, new_mid_len)
+    let taken_mid = Vec.filled(old_mid_len, false)
     let j: u64 = 0
-    while j < old_len {
-        if !used[j] {
-            col_dispose_row(cx, old_rows[j])
+    while j < new_mid_len {
+        let i = start + j
+        let item = new_items[i]
+        let matched_index = matched[j]
+        if matched_index != COL_NONE_ROW {
+            let local = matched_index.to_u64()
+            let old_row = old_rows[start + local]
+            let update = col_update_row(cx, old_row, item, i)
+            if update == EXCEPTION {
+                let error = Native.error(cx)
+                err = col_record_error(err, error)
+                build_failed = true
+                break
+            }
+            taken_mid[local] = true
+            next_rows.push(old_row)
+        } else {
+            let row = col_create_row(cx, state, item, i, keys[i])
+            if row == EXCEPTION {
+                let error = Native.error(cx)
+                err = col_record_error(err, error)
+                build_failed = true
+                break
+            }
+            next_rows.push(row)
         }
         j += 1
     }
-    cx.set(state, "rows", next_rows)
-    cx.set(state, "outputs", next_outputs)
-    let out = cx.get(state, "out")
-    let set_result = col_signal_set(cx, out, next_outputs)
-    if set_result == EXCEPTION {
-        return EXCEPTION
+    let u: u64 = 0
+    while u < old_mid_len {
+        if !taken_mid[u] {
+            err = col_dispose_row(cx, old_rows[start + u], err)
+        }
+        u += 1
     }
-    UNDEFINED
+    if build_failed {
+        let d = old_end
+        while d < old_len {
+            err = col_dispose_row(cx, old_rows[d], err)
+            d += 1
+        }
+        return col_publish_rows(cx, state, next_rows, err)
+    }
+    let s: u64 = 0
+    while s < end {
+        let old_row = old_rows[old_end + s]
+        let i = new_end + s
+        let update = col_update_row(cx, old_row, new_items[i], i)
+        if update == EXCEPTION {
+            let error = Native.error(cx)
+            err = col_record_error(err, error)
+            let d = old_end + s
+            while d < old_len {
+                err = col_dispose_row(cx, old_rows[d], err)
+                d += 1
+            }
+            return col_publish_rows(cx, state, next_rows, err)
+        }
+        next_rows.push(old_row)
+        s += 1
+    }
+    return col_publish_rows(cx, state, next_rows, err)
 }
 
 priv fn col_each_dispose(cx: Cx, state: u32) -> u32 needs { Native } {
@@ -397,12 +810,13 @@ priv fn col_each_dispose(cx: Cx, state: u32) -> u32 needs { Native } {
         return UNDEFINED
     }
     cx.set(state, "done", cx.flag(true))
+    let err = col_no_error()
     let rows = cx.get(state, "rows")
     let n = Native.length(cx, rows)
     let i: u32 = 0
     while i < n {
         let row = Native.at(cx, rows, i)
-        col_dispose_row(cx, row)
+        err = col_dispose_row(cx, row, err)
         i += 1
     }
     let empty = Native.list(cx)
@@ -412,7 +826,8 @@ priv fn col_each_dispose(cx: Cx, state: u32) -> u32 needs { Native } {
     if out != EXCEPTION {
         let _ = col_signal_set(cx, out, empty)
     }
-    UNDEFINED
+    let final = col_capture_pending(cx, err)
+    col_rethrow_error(cx, final)
 }
 
 priv fn col_cond(cx: Cx, args: [u32]) -> u32 needs { Native } {
@@ -441,7 +856,7 @@ priv fn col_cond(cx: Cx, args: [u32]) -> u32 needs { Native } {
     if result == EXCEPTION {
         return EXCEPTION
     }
-    out
+    cx.readonly(out)
 }
 
 priv fn col_cond_effect(cx: Cx, state: u32) -> u32 needs { Native } {

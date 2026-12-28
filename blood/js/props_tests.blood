@@ -1,0 +1,438 @@
+namespace bsh.js
+
+priv fn pt_install(cx: Cx) needs { Native } {
+    let nsh = Native.object(cx)
+    let rt = Native.object(cx)
+    let desktop = Native.object(cx)
+    cx.install_reactive(nsh)
+    cx.install_dom(nsh, rt, desktop)
+    cx.install_collection(nsh, rt)
+    Native.module(cx, c"nsh", nsh)
+    Native.module(cx, c"nsh:rt", rt)
+    Native.module(cx, c"nsh/desktop", desktop)
+}
+
+priv fn pt_global(cx: Cx, key: str) -> u32 needs { Native } {
+    cx.get(Native.global(cx), key)
+}
+
+priv fn pt_props(cx: Cx, handle: u32) -> u32 needs { Native } {
+    let id = Native.node_id(cx, handle)
+    let rec = Native.at(cx, Native.get(cx, STATE, "nodes"), id)
+    cx.get(rec, "props")
+}
+
+priv fn pt_children(cx: Cx, id: u32) -> Vec<u32> needs { Native } {
+    let rec = Native.at(cx, Native.get(cx, STATE, "nodes"), id)
+    let list = cx.get(rec, "children")
+    let len = Native.length(cx, list)
+    let out: Vec<u32> = []
+    let i: u32 = 0
+    while i < len {
+        out.push(Native.index(cx, Native.at(cx, list, i)))
+        i += 1
+    }
+    out
+}
+
+test "merge copies enumerable descriptors lazily and keeps symbols" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        pt_install(cx)
+        cx.eval(r#"
+import { merge } from "nsh:rt";
+let reads = 0;
+const sym = Symbol("s");
+const a = { get x() { reads++; return 1; }, y: 2, [sym]: 3 };
+Object.defineProperty(a, "hidden", { value: 4, enumerable: false });
+const b = { y: 5 };
+const m = merge(a, b);
+const da = Object.getOwnPropertyDescriptor(a, "x");
+const dm = Object.getOwnPropertyDescriptor(m, "x");
+const dy = Object.getOwnPropertyDescriptor(m, "y");
+globalThis.result = [
+  reads,
+  Object.keys(m).join(","),
+  "hidden" in m,
+  m[sym],
+  m.y,
+  reads,
+  m.x,
+  reads,
+  dm.get === da.get,
+  typeof dm.get,
+  dy.value,
+  dy.writable,
+  dy.enumerable,
+  dy.configurable,
+  Object.getPrototypeOf(m) === Object.prototype,
+].join("|");
+globalThis.bad = [];
+for (const source of [null, 1, "s", Symbol("x")]) {
+  try { merge(source, { ok: 1 }); bad.push("ok"); }
+  catch (e) { bad.push("threw:" + e.message); }
+}
+try {
+  merge(new Proxy({ a: 1 }, { ownKeys() { throw new Error("ownKeys boom"); } }));
+  bad.push("no");
+} catch (e) { bad.push(e.message); }
+globalThis.bad = bad.join(",");
+"#)?
+        assert cx.text(pt_global(cx, "result")) == "0|x,y|false|3|5|0|1|1|true|function|5|true|true|true|true"
+        assert cx.text(pt_global(cx, "bad")) == "ok,ok,ok,ok,ownKeys boom"
+    }
+}
+
+test "split preserves getters and throws accessor and key errors" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        pt_install(cx)
+        cx.eval(r#"
+import { split } from "nsh";
+const log = [];
+const thrower = (message) => () => { throw new Error(message); };
+const fail = (what, f) => {
+  try { f(); log.push(what + " returned"); }
+  catch (e) { log.push(what + ":" + e.message); }
+};
+fail("ownKeys", () => split(new Proxy({ a: 1 }, { ownKeys: thrower("ownKeys") }), ["a"]));
+fail("listed", () => split(
+  new Proxy({ a: 1 }, { getOwnPropertyDescriptor: thrower("listed") }),
+  ["a"],
+));
+let calls = 0;
+fail("copied", () => split(new Proxy({ a: 1, b: 2 }, {
+  getOwnPropertyDescriptor(target, key) {
+    if (++calls > 2) throw new Error("copied");
+    return Reflect.getOwnPropertyDescriptor(target, key);
+  },
+}), ["a"]));
+fail("key", () => split({ a: 1 }, ["a", { toString: thrower("key") }]));
+const keys = ["a"];
+Object.defineProperty(keys, 1, { get: thrower("item"), enumerable: true });
+fail("item", () => split({ a: 1 }, keys));
+let reads = 0;
+const sym = Symbol("s");
+const props = { get a() { reads++; return 1; }, b: 2, [sym]: 3 };
+Object.defineProperty(props, "hidden", { value: 4, enumerable: false });
+const [picked, rest] = split(props, ["a", sym]);
+log.push(reads, typeof Object.getOwnPropertyDescriptor(picked, "a").get,
+  picked[sym], Object.keys(rest).join(), "hidden" in rest, picked.a, reads);
+const [numPicked, numRest] = split({ 1: "one", two: 2 }, ["1"]);
+log.push(numPicked["1"], Object.keys(numRest).join());
+const [objPicked] = split({ "[object Object]": 7 }, [{ toString() { return "[object Object]"; } }]);
+log.push(objPicked["[object Object]"]);
+const [allPicked, allRest] = split({ a: 1 }, "not-an-array");
+log.push(Object.keys(allPicked).length, Object.keys(allRest).join());
+const [emptyPicked, emptyRest] = split(5, ["a"]);
+log.push(Object.keys(emptyPicked).length, Object.keys(emptyRest).length);
+globalThis.result = log.join("|");
+"#)?
+        assert cx.text(pt_global(cx, "result")) == "ownKeys:ownKeys|listed:listed|copied:copied|key:key|item:item|0|function|3|b|false|1|1|one|two|7|0|a|0|0"
+    }
+}
+
+test "merge and split keep function sources live" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        pt_install(cx)
+        cx.eval(r#"
+import { computed, signal, split } from "nsh";
+import { merge } from "nsh:rt";
+const log = [];
+const items = signal(0);
+const extra = signal(false);
+const props = merge(
+  { label: "base", n: -1 },
+  () => (extra() ? { n: items(), more: 1 } : { n: items() }),
+  { get last() { return items() * 10; } },
+);
+const n = computed(() => props.n);
+log.push(n(), props.label, props.last, "more" in props, Object.keys(props).join(","));
+items.set(2);
+extra.set(true);
+log.push(n(), props.last, "more" in props, Object.keys(props).join(","));
+const again = merge(props, { x: 1 });
+const [picked, rest] = split(props, ["n"]);
+items.set(3);
+log.push(again.n, again.x, picked.n, rest.more, Object.keys(rest).join(","));
+log.push(merge(() => null, { a: 1 }).a, "a" in merge(() => 5));
+globalThis.result = log.join("|");
+"#)?
+        assert cx.text(pt_global(cx, "result")) ==
+            "0|base|0|false|label,n,last|2|20|true|label,n,more,last|3|1|3|1|label,more,last|1|false"
+    }
+}
+
+test "spread follows getters and function sources, skips children and non-functions" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        pt_install(cx)
+        cx.eval(r#"
+import { mount, signal } from "nsh";
+import { bindProp, component, element, prop, spread } from "nsh:rt";
+import { Window } from "nsh/desktop";
+globalThis.setPress = (handler) => prop(globalThis.host, "onPress", handler);
+const id = signal("a");
+const shown = signal(true);
+const reads = [];
+const props = {
+  get testID() { reads.push("id:" + id()); return id(); },
+  get accessibilityLabel() { reads.push("label"); return "ignored"; },
+  get children() { reads.push("children"); return "ignored"; },
+  get onPress() { return id() === "a" ? handlerA : id() === "b" ? handlerB : undefined; },
+};
+const handlerA = () => "A";
+const handlerB = () => "B";
+function App() {
+  const host = element("view");
+  spread(host, props, { accessibilityLabel: 1 });
+  prop(host, "accessibilityLabel", "own");
+  const other = element("view");
+  spread(other, () => (shown() ? { testID: id() } : {}));
+  globalThis.host = host;
+  globalThis.other = other;
+  globalThis.idSignal = id;
+  globalThis.shown = shown;
+  globalThis.reads = reads;
+  globalThis.handlerA = handlerA;
+  globalThis.handlerB = handlerB;
+  return host;
+}
+mount(() => component(Window, { id: "main", get children() { return App; } }));
+"#)?
+        let host = pt_global(cx, "host")
+        let props = pt_props(cx, host)
+        assert cx.text(cx.get(props, "testID")) == "a"
+        assert cx.text(cx.get(props, "accessibilityLabel")) == "own"
+        assert Native.equal(cx, cx.get(props, "onPress"), pt_global(cx, "handlerA")) == 1
+        assert cx.kind(cx.get(props, "children")) == .Empty
+        let reads = pt_global(cx, "reads")
+        assert Native.length(cx, reads) == 1
+        assert cx.text(Native.at(cx, reads, 0)) == "id:a"
+        let _ = cx.eval("globalThis.idSignal.set('b')")?
+        let _ = cx.flush()
+        assert cx.text(cx.get(props, "testID")) == "b"
+        assert Native.equal(cx, cx.get(props, "onPress"), pt_global(cx, "handlerB")) == 1
+        assert Native.length(cx, reads) == 2
+        assert cx.text(Native.at(cx, reads, 1)) == "id:b"
+        let other = pt_global(cx, "other")
+        let other_props = pt_props(cx, other)
+        assert cx.text(cx.get(other_props, "testID")) == "b"
+        let _ = cx.eval("globalThis.shown.set(false)")?
+        let _ = cx.flush()
+        assert cx.kind(cx.get(other_props, "testID")) == .Empty
+        let _ = cx.eval("globalThis.setPress('not a function')")?
+        assert cx.kind(cx.get(props, "onPress")) == .Empty
+    }
+}
+
+test "ref sets signals, calls callbacks untracked and rejects consts" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        pt_install(cx)
+        cx.eval(r#"
+import { effect, signal } from "nsh";
+import { element, ref } from "nsh:rt";
+const sig = signal(null);
+const node = element("view");
+const calls = [];
+const tookSignal = ref(sig, node);
+const tookCallback = ref((n) => { calls.push(n === node); }, node);
+const assigned = ref(undefined, node);
+let error = "";
+try { ref(undefined, node, "el"); }
+catch (e) { error = e.message; }
+const s = signal(0);
+let runs = 0;
+effect(() => {
+  runs++;
+  ref(() => { s(); }, node);
+});
+s.set(1);
+globalThis.result = [
+  tookSignal, sig() === node, tookCallback, calls.join(","), assigned,
+  error.includes("ref={el}"), error.includes("cannot be assigned"),
+  runs,
+].join("|");
+"#)?
+        assert cx.text(pt_global(cx, "result")) ==
+            "true|true|true|true|false|true|true|1"
+    }
+}
+
+test "ref writes genuine accessors and treats spoofed writers as callbacks" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        pt_install(cx)
+        cx.eval(r#"
+import { computed, linkedSignal, signal } from "nsh";
+import { element, ref } from "nsh:rt";
+const sig = signal(null);
+const memo = computed(() => sig() === null ? "none" : "some");
+const linked = linkedSignal(() => 10 + (sig() === null ? 0 : 1));
+globalThis.accessors = { sig, memo, linked };
+"#)?
+        let accessors = pt_global(cx, "accessors")
+        let sig = cx.get(accessors, "sig")
+        let linked = cx.get(accessors, "linked")
+        let ro = Cx.readonly(cx, sig)
+        let lro = Cx.readonly(cx, linked)
+        Native.set(cx, Native.global(cx), "ro", ro)
+        Native.set(cx, Native.global(cx), "lro", lro)
+        cx.eval(r#"
+import { element, ref } from "nsh:rt";
+const { sig, memo, linked } = globalThis.accessors;
+const node = element("view");
+const node2 = element("view");
+const log = [];
+const tookSig = ref(sig, node);
+log.push(tookSig, sig() === node);
+const tookLinked = ref(linked, node2);
+log.push(tookLinked, linked() === node2);
+const failures = [];
+for (const [name, target] of [["memo", memo], ["readonly", globalThis.ro], ["linkedReadonly", globalThis.lro]]) {
+  try { ref(target, node); failures.push(name + ":returned"); }
+  catch (e) { failures.push(name + ":" + (e instanceof TypeError) + ":" + e.message); }
+}
+let callbackNode = null;
+const tookCallback = ref((n) => { callbackNode = n; }, node);
+log.push(tookCallback, callbackNode === node);
+let spoofSet = false;
+let spoofUpdate = false;
+let spoofArg = null;
+const spoof = Object.assign((n) => { spoofArg = n; }, {
+  set() { spoofSet = true; },
+  update() { spoofUpdate = true; },
+});
+const tookSpoof = ref(spoof, node);
+log.push(tookSpoof, spoofArg === node, spoofSet, spoofUpdate, sig() === node);
+let objSet = false;
+const spoofObject = { set() { objSet = true; }, update() { objSet = true; } };
+log.push(ref(spoofObject, node), objSet);
+globalThis.result = log.join("|");
+globalThis.failures = failures.join("|");
+globalThis.keepNodes = [node, node2];
+"#)?
+        assert cx.text(pt_global(cx, "result")) == "true|true|true|true|true|true|true|true|false|false|true|false|false"
+        let failures = cx.text(pt_global(cx, "failures"))
+        assert failures.contains("memo:true:a ref cannot be a memo, which is read-only")
+        assert failures.contains("readonly:true:a ref cannot be a memo, which is read-only")
+        assert failures.contains("linkedReadonly:true:a ref cannot be a memo, which is read-only")
+    }
+}
+
+test "spread errors propagate without leaking internal state and clean up on dispose" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        pt_install(cx)
+        cx.eval(r#"
+import { mount, signal } from "nsh";
+import { bindProp, component, element, spread } from "nsh:rt";
+import { Window } from "nsh/desktop";
+const bad = signal(false);
+const id = signal("ok");
+const log = [];
+let reads = 0;
+let getterRuns = 0;
+const props = {
+  get testID() {
+    reads++;
+    if (bad()) throw new Error("testID failed");
+    return id();
+  },
+};
+const v = element("view");
+spread(v, props);
+try { bad.set(true); } catch (e) { log.push(e instanceof Error, e.message); }
+log.push(reads);
+bad.set(false);
+log.push(reads);
+
+const proto = Object.getOwnPropertyDescriptor(Object.prototype, "testID");
+Object.defineProperty(Object.prototype, "testID", {
+  set() { throw new Error("prototype setter"); },
+  configurable: true,
+});
+try { spread(element("view"), { testID: "x" }); }
+catch (e) { log.push(e.message); }
+delete Object.prototype.testID;
+
+let getterCount = 0;
+let spreadReads = 0;
+const liveId = signal("a");
+const dispose = mount(() => () => {
+  const node = element("view");
+  bindProp(node, "testID", () => { getterCount++; return liveId(); });
+  spread(node, { get testID() { spreadReads++; return liveId(); } });
+  return node;
+});
+liveId.set("b");
+const before = getterCount + ":" + spreadReads;
+dispose();
+liveId.set("c");
+log.push(before, getterCount + ":" + spreadReads);
+globalThis.result = log.join("|");
+globalThis.keep = v;
+"#)?
+        let result = cx.text(pt_global(cx, "result"))
+        assert result == "true|testID failed|2|3|prototype setter|2:2|2:2"
+    }
+}
+
+test "host component props follow getter values and children" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        pt_install(cx)
+        cx.eval(r#"
+import { View, signal } from "nsh";
+const id = signal("a");
+const message = signal("first");
+const node = View({
+  get testID() { return id(); },
+  get children() { return () => message(); },
+});
+globalThis.node = node;
+globalThis.idSignal = id;
+globalThis.msgSignal = message;
+"#)?
+        let node = pt_global(cx, "node")
+        let props = pt_props(cx, node)
+        assert cx.text(cx.get(props, "testID")) == "a"
+        let id = Native.node_id(cx, node)
+        let children = pt_children(cx, id)
+        assert children.len() == 1
+        let text_rec = Native.at(cx, Native.get(cx, STATE, "nodes"), children[0])
+        assert cx.text(cx.get(text_rec, "text")) == "first"
+        let _ = cx.eval("globalThis.idSignal.set('b'); globalThis.msgSignal.set('second')")?
+        let _ = cx.flush()
+        assert cx.text(cx.get(props, "testID")) == "b"
+        let text_id = children[0]
+        let text_rec2 = Native.at(cx, Native.get(cx, STATE, "nodes"), text_id)
+        assert cx.text(cx.get(text_rec2, "text")) == "second"
+    }
+}

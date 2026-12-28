@@ -74,9 +74,12 @@ priv fn initialize(cx: Cx) -> () needs { Native } fails { JsError } {
     cx.install_dom(nsh, rt, desktop)
     cx.install_collection(nsh, rt)
     cx.install_services()
+    let base = Native.object(cx)
+    cx.install_base(base)
     Native.module(cx, c"nsh", nsh)
     Native.module(cx, c"nsh:rt", rt)
     Native.module(cx, c"nsh/desktop", desktop)
+    Native.module(cx, c"nsh/base", base)
     check_pending(cx)?
 }
 

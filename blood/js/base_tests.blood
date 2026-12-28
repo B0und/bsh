@@ -1,0 +1,491 @@
+/// Functional JS/component tests for `nsh/base`: module loading, exports,
+/// reactive props, state styles, press/change handlers, cleanup and accurate
+/// failures for features the Blood engine does not implement yet.
+namespace bsh.js
+
+priv fn base_test_node_id(tree: bsh.render.Tree, test_id: str) -> u32 {
+    let i = 0u64
+    while i < tree.nodes.len() {
+        if tree.nodes[i].live && tree.nodes[i].test_id == test_id {
+            return i.to_u32()
+        }
+        i += 1
+    }
+    0
+}
+
+priv fn base_test_text_in(tree: bsh.render.Tree, id: u32) -> str {
+    if id.to_u64() >= tree.nodes.len() {
+        return ""
+    }
+    let node = tree.nodes[id.to_u64()]
+    if node.kind == .Text || node.kind == .Literal {
+        if node.content.len() > 0 {
+            return node.content.clone()
+        }
+    }
+    for child in node.children {
+        let text = base_test_text_in(tree, child)
+        if text.len() > 0 {
+            return text
+        }
+    }
+    ""
+}
+
+priv fn base_test_label(engine: Engine, test_id: str) -> str {
+    let id = base_test_node_id(engine.tree, test_id)
+    if id == 0 {
+        return ""
+    }
+    base_test_text_in(engine.tree, id)
+}
+
+priv const BASE_TEST_CONTROLS: str = r#"
+import { mount, signal, View } from "nsh";
+import { append, component, element, insert, prop, setup } from "nsh:rt";
+import { Button, Checkbox, Link, Toggle, ToggleGroup, Switch, Radio, RadioGroup, Tab, Tabs, Toolbar, Progress, Input } from "nsh/base";
+setup(null, null, null, null, "{\"id\":\"test.base\",\"name\":\"Base\",\"version\":null,\"build\":null,\"development\":true}");
+
+const presses = signal(0);
+const downs = signal(0);
+const ups = signal(0);
+const selected = signal(false);
+const blocked = signal(true);
+const blockedPresses = signal(0);
+const checked = signal(false);
+const indeterminate = signal(true);
+const likes = signal(0);
+const toggled = signal(false);
+const toggleDowns = signal(0);
+const toggleUps = signal(0);
+const switched = signal(false);
+const switchChanges = signal(0);
+const linkLog = signal("");
+const linkDisabled = signal(false);
+const plan = signal("a");
+const planChanges = signal(0);
+const tabValue = signal("one");
+const progress = signal(40);
+const loose = signal(false);
+const counterTag = signal("start");
+const stylePulse = signal(false);
+const groupDisabled = signal(true);
+const groupPressed = signal(false);
+const groupChanges = signal(0);
+const barDisabled = signal(false);
+const barPresses = signal(0);
+
+globalThis.setBlocked = (v) => blocked.set(v);
+globalThis.setLinkDisabled = (v) => linkDisabled.set(v);
+globalThis.setPulse = (v) => stylePulse.set(v);
+globalThis.setTag = (v) => counterTag.set(v);
+globalThis.setGroupDisabled = (v) => groupDisabled.set(v);
+globalThis.setBarDisabled = (v) => barDisabled.set(v);
+
+function makeLabel(testID, text) {
+  const node = element("text");
+  prop(node, "testID", testID);
+  insert(node, text);
+  return node;
+}
+
+function App() {
+  const root = element("view");
+  prop(root, "style", { flexDirection: "column", gap: 4 });
+
+  const pressLabel = makeLabel("presses", () => `Presses: ${presses()} ${downs()} ${ups()}`);
+  const pressText = makeLabel("press-text", () => "Press me");
+  const button = component(Button, {
+    testID: "button",
+    style: { height: 40, backgroundColor: '#336699' },
+    children: pressText,
+    onPress: () => presses.set(presses() + 1),
+    onPressDown: () => downs.set(downs() + 1),
+    onPressUp: () => ups.set(ups() + 1),
+  });
+
+  const styleText = makeLabel("style-text", () => "Tab");
+  const styleButton = component(Button, {
+    testID: "style-button",
+    role: "tab",
+    get selected() { return selected(); },
+    get class() { return "h-[30px] bg-[#cccccc]"; },
+    get selectedStyle() { return selected() ? { height: 44, backgroundColor: '#00ff00' } : undefined; },
+    children: styleText,
+    onPress: () => selected.set(!selected()),
+  });
+
+  const disabledText = makeLabel("disabled-text", () => "Blocked");
+  const disabledButton = component(Button, {
+    testID: "disabled-button",
+    get disabled() { return blocked(); },
+    disabledStyle: { opacity: 0.5 },
+    children: disabledText,
+    onPress: () => blockedPresses.set(blockedPresses() + 1),
+  });
+  const blockedLabel = makeLabel("blocked-state", () => `Blocked: ${blockedPresses()}`);
+
+  const checkboxText = makeLabel("checkbox-text", () => checked() ? "checked" : indeterminate() ? "mixed" : "unchecked");
+  const checkbox = component(Checkbox, {
+    testID: "checkbox",
+    get checked() { return checked(); },
+    get indeterminate() { return indeterminate(); },
+    checkedStyle: { height: 30, backgroundColor: '#00ff00' },
+    indeterminateStyle: { height: 34, backgroundColor: '#ffff00' },
+    children: checkboxText,
+    onChange: ({ checked: next }) => {
+      likes.set(likes() + 1);
+      indeterminate.set(false);
+      checked.set(next);
+    },
+  });
+  const checkboxLabel = makeLabel("checkbox-state", () => `Likes: ${likes()} ${checked()} ${indeterminate()}`);
+
+  const toggleText = makeLabel("toggle-text", () => toggled() ? "on" : "off");
+  const toggle = component(Toggle, {
+    testID: "toggle",
+    get pressed() { return toggled(); },
+    pressedStyle: { height: 40, backgroundColor: '#00ff00' },
+    children: toggleText,
+    onPressDown: () => toggleDowns.set(toggleDowns() + 1),
+    onPressUp: () => toggleUps.set(toggleUps() + 1),
+    onChange: ({ pressed }) => toggled.set(pressed),
+  });
+  const toggleLabel = makeLabel("toggle-state", () => `Toggled: ${toggled()} ${toggleDowns()} ${toggleUps()}`);
+
+  const switchText = makeLabel("switch-text", () => switched() ? "on" : "off");
+  const sw = component(Switch, {
+    testID: "switch",
+    get checked() { return switched(); },
+    checkedStyle: { height: 44, backgroundColor: '#00ff00' },
+    children: switchText,
+    onChange: ({ checked: next }) => {
+      switchChanges.set(switchChanges() + 1);
+      switched.set(next);
+    },
+  });
+  const switchLabel = makeLabel("switch-state", () => `Switch: ${switched()} ${switchChanges()}`);
+
+  const linkText = makeLabel("link-text", () => "Link");
+  const link = component(Link, {
+    testID: "link",
+    href: "/orders/42",
+    openWith: "app",
+    get disabled() { return linkDisabled(); },
+    children: linkText,
+    onOpen: ({ href }) => linkLog.update((s) => `${s}open:${href}|`),
+    onPress: () => linkLog.update((s) => `${s}press|`),
+  });
+  const linkLabel = makeLabel("link-state", () => linkLog());
+
+  const radioA = component(Radio, {
+    testID: "radio-a",
+    get checked() { return plan() === "a"; },
+    onChange: ({ checked }) => { if (checked) { planChanges.set(planChanges() + 1); plan.set("a"); } },
+  });
+  const radioB = component(Radio, {
+    testID: "radio-b",
+    get checked() { return plan() === "b"; },
+    onChange: ({ checked }) => { if (checked) { planChanges.set(planChanges() + 1); plan.set("b"); } },
+  });
+  const group = component(RadioGroup, {
+    testID: "radios",
+    accessibilityLabel: "Plan",
+    children: [radioA, radioB],
+  });
+  const planLabel = makeLabel("plan-state", () => `Plan: ${plan()} ${planChanges()}`);
+
+  const makeTab = (value, selectedText) => component(Tab, {
+    testID: `tab-${value}`,
+    get selected() { return tabValue() === value; },
+    get selectedStyle() { return tabValue() === value ? { height: 28 } : undefined; },
+    children: selectedText,
+    onPress: () => tabValue.set(value),
+  });
+  const tabOne = makeTab("one", makeLabel("tab-text-one", () => "One"));
+  const tabTwo = makeTab("two", makeLabel("tab-text-two", () => "Two"));
+  const tabs = component(Tabs, {
+    testID: "tabs",
+    accessibilityLabel: "Sections",
+    children: [tabOne, tabTwo],
+  });
+  const tabLabel = makeLabel("tab-state", () => `Tab: ${tabValue()}`);
+
+  const progressNode = component(Progress, {
+    testID: "progress",
+    get value() { return progress(); },
+    accessibilityLabel: "Loading",
+    children: makeLabel("progress-text", () => `${progress()}%`),
+  });
+
+  const inputByCall = component(Input, { testID: "input-node", style: { height: 24 } });
+
+  const looseText = makeLabel("loose-text", () => "Loose");
+  const looseButton = component(Button, {
+    testID: "loose",
+    get style() { return stylePulse() ? { height: 50 } : { height: 20 }; },
+    children: looseText,
+    onPress: () => loose.set(!loose()),
+  });
+  const looseLabel = makeLabel("loose-state", () => `Loose: ${loose()} ${counterTag()}`);
+
+  const toggleGroup = component(ToggleGroup, {
+    testID: "tgroup",
+    get disabled() { return groupDisabled(); },
+    get children() {
+      return [component(Toggle, {
+        testID: "gtoggle",
+        get pressed() { return groupPressed(); },
+        onChange: ({ pressed }) => {
+          groupChanges.set(groupChanges() + 1);
+          groupPressed.set(pressed);
+        },
+      })];
+    },
+  });
+  const groupLabel = makeLabel("group-state", () => `Group: ${groupPressed()} ${groupChanges()}`);
+
+  const bar = component(Toolbar, {
+    testID: "bar",
+    get disabled() { return barDisabled(); },
+    get children() {
+      return [component(Button, {
+        testID: "barbtn",
+        accessibilityLabel: "Bar button",
+        onPress: () => barPresses.set(barPresses() + 1),
+      })];
+    },
+  });
+  const barLabel = makeLabel("bar-state", () => `Bar: ${barPresses()}`);
+
+  append(root, pressLabel);
+  append(root, button);
+  append(root, styleButton);
+  append(root, disabledButton);
+  append(root, blockedLabel);
+  append(root, checkbox);
+  append(root, checkboxLabel);
+  append(root, toggle);
+  append(root, toggleLabel);
+  append(root, sw);
+  append(root, switchLabel);
+  append(root, link);
+  append(root, linkLabel);
+  append(root, group);
+  append(root, planLabel);
+  append(root, tabs);
+  append(root, tabLabel);
+  append(root, progressNode);
+  append(root, inputByCall);
+  append(root, looseButton);
+  append(root, looseLabel);
+  append(root, toggleGroup);
+  append(root, groupLabel);
+  append(root, bar);
+  append(root, barLabel);
+  return root;
+}
+
+globalThis.mountBase = () => {
+  globalThis.baseDispose = mount(() => App());
+};
+"#
+
+test "nsh/base imports, exports real controls and renders working press controls" {
+    provide { Native } {
+        let engine = Engine.open(bsh.geometry.size(390.0, 844.0))?
+        defer Engine.close(move engine)
+        let _ = engine.eval(BASE_TEST_CONTROLS)?
+        let _ = engine.eval("globalThis.mountBase();")?
+        let button = base_test_node_id(engine.tree, "button")
+        assert button > 0
+        assert engine.tree.nodes[button.to_u64()].on_press
+        assert base_test_label(engine, "presses") == "Presses: 0 0 0"
+        let _ = engine.press(button)?
+        assert base_test_label(engine, "presses") == "Presses: 1 1 1"
+        let _ = engine.press(button)?
+        assert base_test_label(engine, "presses") == "Presses: 2 2 2"
+
+        // State styles and Tailwind class resolve into layout; selectedStyle
+        // replaces the base height.
+        let styled = base_test_node_id(engine.tree, "style-button")
+        assert styled > 0
+        assert engine.tree.nodes[styled.to_u64()].frame.size.height == 30.0
+        let _ = engine.press(styled)?
+        assert engine.tree.nodes[styled.to_u64()].frame.size.height == 44.0
+        assert base_test_label(engine, "loose-state") == "Loose: false start"
+
+        // Disabled blocks presses; clearing disabled allows them.
+        let disabled = base_test_node_id(engine.tree, "disabled-button")
+        assert disabled > 0
+        assert engine.tree.nodes[disabled.to_u64()].style.paint.opacity == 0.5
+        let _ = engine.press(disabled)?
+        assert base_test_label(engine, "blocked-state") == "Blocked: 0"
+        let _ = engine.eval("globalThis.setBlocked(false);")?
+        assert engine.tree.nodes[disabled.to_u64()].style.paint.opacity == 1.0
+        let _ = engine.press(disabled)?
+        assert base_test_label(engine, "blocked-state") == "Blocked: 1"
+
+        // Checkbox starts indeterminate and asks for checked on press.
+        let checkbox = base_test_node_id(engine.tree, "checkbox")
+        assert checkbox > 0
+        assert base_test_label(engine, "checkbox-state") == "Likes: 0 false true"
+        assert engine.tree.nodes[checkbox.to_u64()].frame.size.height == 34.0
+        let _ = engine.press(checkbox)?
+        assert base_test_label(engine, "checkbox-state") == "Likes: 1 true false"
+        assert engine.tree.nodes[checkbox.to_u64()].frame.size.height == 30.0
+        let _ = engine.press(checkbox)?
+        assert base_test_label(engine, "checkbox-state") == "Likes: 2 false false"
+        assert engine.tree.nodes[checkbox.to_u64()].frame.size.height == 17.0
+
+        // Toggle reports Change plus press down/up feedback.
+        let toggle = base_test_node_id(engine.tree, "toggle")
+        assert toggle > 0
+        let _ = engine.press(toggle)?
+        assert base_test_label(engine, "toggle-state") == "Toggled: true 1 1"
+        assert engine.tree.nodes[toggle.to_u64()].frame.size.height == 40.0
+        let _ = engine.press(toggle)?
+        assert base_test_label(engine, "toggle-state") == "Toggled: false 2 2"
+        assert engine.tree.nodes[toggle.to_u64()].frame.size.height == 17.0
+
+        // Switch reports its next checked value.
+        let sw = base_test_node_id(engine.tree, "switch")
+        assert sw > 0
+        let _ = engine.press(sw)?
+        assert base_test_label(engine, "switch-state") == "Switch: true 1"
+        assert engine.tree.nodes[sw.to_u64()].frame.size.height == 44.0
+
+        // Link reports onOpen with its href before onPress; disabled blocks.
+        let link = base_test_node_id(engine.tree, "link")
+        assert link > 0
+        let _ = engine.press(link)?
+        assert base_test_label(engine, "link-state") == "open:/orders/42|press|"
+        let _ = engine.eval("globalThis.setLinkDisabled(true);")?
+        let _ = engine.press(link)?
+        assert base_test_label(engine, "link-state") == "open:/orders/42|press|"
+
+        // Radios: an unchecked radio asks true; a checked one reports nothing.
+        let radio_b = base_test_node_id(engine.tree, "radio-b")
+        assert radio_b > 0
+        let _ = engine.press(radio_b)?
+        assert base_test_label(engine, "plan-state") == "Plan: b 1"
+        let _ = engine.press(radio_b)?
+        assert base_test_label(engine, "plan-state") == "Plan: b 1"
+
+        // Tabs report presses (the selected one included).
+        let tab_two = base_test_node_id(engine.tree, "tab-two")
+        assert tab_two > 0
+        let _ = engine.press(tab_two)?
+        assert base_test_label(engine, "tab-state") == "Tab: two"
+        let _ = engine.press(tab_two)?
+        assert base_test_label(engine, "tab-state") == "Tab: two"
+
+        // Progress renders and its indicator follows the value.
+        let progress = base_test_node_id(engine.tree, "progress")
+        assert progress > 0
+        assert base_test_label(engine, "progress-text") == "40%"
+
+        // Input exports a real native input host when called directly.
+        let input = base_test_node_id(engine.tree, "input-node")
+        assert input > 0
+        assert engine.tree.nodes[input.to_u64()].kind == .Input
+
+        // Tailwind and reactive style effects update.
+        let loose = base_test_node_id(engine.tree, "loose")
+        assert loose > 0
+        assert engine.tree.nodes[loose.to_u64()].frame.size.height == 20.0
+        let _ = engine.eval("globalThis.setPulse(true);")?
+        assert engine.tree.nodes[loose.to_u64()].frame.size.height == 50.0
+        let _ = engine.eval("globalThis.setTag(\"next\");")?
+        assert base_test_label(engine, "loose-state") == "Loose: false next"
+
+        // A disabled ToggleGroup disables its toggles, including ones built
+        // from its lazy children getter under the group scope.
+        let group_toggle = base_test_node_id(engine.tree, "gtoggle")
+        let gtoggle = base_test_node_id(engine.tree, "gtoggle")
+        assert gtoggle > 0
+        let _ = engine.press(gtoggle)?
+        assert base_test_label(engine, "group-state") == "Group: false 0"
+        let _ = engine.eval("globalThis.setGroupDisabled(false);")?
+        let _ = engine.press(gtoggle)?
+        assert base_test_label(engine, "group-state") == "Group: true 1"
+        assert group_toggle == gtoggle
+
+        // Toolbar defaults to a horizontal row and propagates its disabled
+        // state to its items.
+        let bar = base_test_node_id(engine.tree, "bar")
+        assert bar > 0
+        assert engine.tree.nodes[bar.to_u64()].style.direction == .Row
+        let bar_button = base_test_node_id(engine.tree, "barbtn")
+        assert bar_button > 0
+        let _ = engine.press(bar_button)?
+        assert base_test_label(engine, "bar-state") == "Bar: 1"
+        let _ = engine.eval("globalThis.setBarDisabled(true);")?
+        let _ = engine.press(bar_button)?
+        assert base_test_label(engine, "bar-state") == "Bar: 1"
+        let _ = engine.eval("globalThis.setBarDisabled(false);")?
+        let _ = engine.press(bar_button)?
+        assert base_test_label(engine, "bar-state") == "Bar: 2"
+    }
+}
+
+test "nsh/base disposal removes nodes and leaves disposed effects inert" {
+    provide { Native } {
+        let engine = Engine.open(bsh.geometry.size(390.0, 844.0))?
+        defer Engine.close(move engine)
+        let _ = engine.eval(BASE_TEST_CONTROLS)?
+        let _ = engine.eval("globalThis.mountBase();")?
+        assert base_test_node_id(engine.tree, "style-button") > 0
+        let _ = engine.eval("globalThis.baseDispose();")?
+        assert base_test_node_id(engine.tree, "style-button") == 0
+        let _ = engine.eval("globalThis.setTag(\"after\");")?
+        let _ = engine.eval("globalThis.setPulse(true);")?
+        assert base_test_node_id(engine.tree, "style-button") == 0
+    }
+}
+
+test "nsh/base rejects unsupported and unknown props accurately" {
+    provide { Native } {
+        let engine = Engine.open(bsh.geometry.size(390.0, 844.0))?
+        defer Engine.close(move engine)
+        let _ = engine.eval(r#"
+import { mount, View } from "nsh";
+import { component } from "nsh:rt";
+import { Button, Input } from "nsh/base";
+globalThis.tryHitSlop = () => {
+  mount(() => component(View, { get children() { return component(Button, { hitSlop: 8, children: "x" }); } }));
+};
+globalThis.tryUnknown = () => {
+  mount(() => component(View, { get children() { return component(Button, { bogus: 1, children: "x" }); } }));
+};
+globalThis.tryInput = () => {
+  mount(() => component(View, { get children() { return component(Input, { placeholder: "Search" }); } }));
+};
+"#)?
+        let hit = try { engine.eval("globalThis.tryHitSlop();")? }
+        match hit {
+            .Ok(_) => assert false
+            .Err(err) => {
+                assert err.message.contains("hitSlop")
+                assert err.message.contains("not supported")
+            }
+        }
+        let unknown = try { engine.eval("globalThis.tryUnknown();")? }
+        match unknown {
+            .Ok(_) => assert false
+            .Err(err) => {
+                assert err.message.contains("bogus")
+                assert err.message.contains("has no prop")
+            }
+        }
+        let input = try { engine.eval("globalThis.tryInput();")? }
+        match input {
+            .Ok(_) => assert false
+            .Err(err) => {
+                assert err.message.contains("placeholder")
+                assert err.message.contains("Input")
+            }
+        }
+    }
+}

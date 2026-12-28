@@ -1,0 +1,124 @@
+/// Host-facing sandbox state for one QuickJS surface: fatal stops, bounded
+/// unhandled promise rejections and native own-property descriptors.
+///
+/// QuickJS's allocator records the first refused allocation in the bridge.
+/// The VM then stops for good: its fatal error is uncatchable, no later call
+/// runs JavaScript, and `take_fatal` gives the host the reason once. Detached
+/// promise rejections wait in the bridge until the end of the turn and are
+/// exposed, bounded, by `take_rejections`; returned promises reported through
+/// `Native.jobs` are marked handled and are not reported twice.
+namespace bsh.js
+
+priv const SAND_KIND_STRING: u32 = 3
+priv const SAND_FATAL_BUFFER: u64 = 256
+priv const SAND_FALLBACK_FATAL: str = "the script was stopped"
+
+/// Whether the VM stopped for good (out of memory or a refused allocation).
+/// No JavaScript runs after this, including in later turns.
+pub fn Cx.fatal(cx: Cx) -> bool needs { Native } {
+    Native.fatal(cx) != 0
+}
+
+/// The reason the VM stopped, or `None` while it can still run.
+pub fn Cx.fatal_reason(cx: Cx) -> Option<str> needs { Native } {
+    if Native.fatal(cx) == 0 {
+        return .None
+    }
+    let buf: [u8; 256] = [0; 256]
+    let n = Native.fatal_message(cx, mut buf)
+    if n <= SAND_FATAL_BUFFER {
+        return .Some(std.text.from_utf8_lossy(buf[0..n]))
+    }
+    let bytes = Vec.filled<u8>(n, 0)
+    let written = Native.fatal_message(cx, mut bytes)
+    if written != n {
+        return .Some(SAND_FALLBACK_FATAL)
+    }
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+
+/// The fatal reason the first time the host asks; later calls return `None`
+/// while `fatal` stays true, so a stopped surface is reported once.
+pub fn Cx.take_fatal(cx: Cx) -> Option<str> needs { Native } {
+    if Native.take_fatal(cx) == 0 {
+        return .None
+    }
+    cx.fatal_reason()
+}
+
+/// Formats one rejection reason without letting a throwing `toString` leave
+/// a pending exception behind. The reason is kept as text, never as a JS
+/// reference, so callers may release their marks freely.
+priv fn sand_rejection_text(cx: Cx, value: u32) -> str needs { Native } {
+    let kind = Native.kind(cx, value)
+    if kind == SAND_KIND_STRING {
+        let text = cx.text(value)
+        if Native.failed(cx) != 0 {
+            let _ = Native.error(cx)
+            return ""
+        }
+        return text
+    }
+    let text = cx.text(value)
+    if Native.failed(cx) != 0 {
+        let _ = Native.error(cx)
+        return ""
+    }
+    text
+}
+
+/// Detached promise rejections still unhandled at the end of the turn, in
+/// rejection order, formatted as texts without the `unhandled rejection: `
+/// prefix. The bridge bounds the list (256 per VM); drained rejections are
+/// not reported again, and handled or late-handled same-turn rejections are
+/// already removed.
+pub fn Cx.take_rejections(cx: Cx) -> Vec<str> needs { Native } {
+    let mark = Native.mark(cx)
+    defer Native.release(cx, mark)
+    let out: Vec<str> = []
+    let count = Native.take_rejections(cx)
+    let i: u32 = 0
+    while i < count {
+        if cx.fatal() {
+            Native.clear_rejections(cx)
+            break
+        }
+        let reason = Native.next_rejection(cx)
+        if reason == EXCEPTION {
+            break
+        }
+        let text = sand_rejection_text(cx, reason)
+        if cx.fatal() {
+            Native.clear_rejections(cx)
+            break
+        }
+        out.push(text)
+        i += 1
+    }
+    out
+}
+
+/// Rejected promises waiting for the end of the current turn.
+pub fn Cx.pending_rejections(cx: Cx) -> u32 needs { Native } {
+    Native.pending_rejections(cx)
+}
+
+/// Rejections refused after the bounded pending list filled.
+pub fn Cx.rejections_dropped(cx: Cx) -> u32 needs { Native } {
+    Native.rejection_dropped(cx)
+}
+
+/// Drops pending and reporting rejections (tests and shutdown).
+pub fn Cx.clear_rejections(cx: Cx) needs { Native } {
+    Native.clear_rejections(cx)
+}
+
+/// Own property descriptor of `obj[key]`, shaped like
+/// `Object.getOwnPropertyDescriptor`: own getters and setters stay functions,
+/// data properties carry `value` and `writable`, and all descriptors carry
+/// `enumerable` and `configurable`. Returns `undefined` if absent or the
+/// pending exception if reading it threw (a Proxy trap). Reads QuickJS
+/// directly instead of the app-replaceable `Object.getOwnPropertyDescriptor`.
+pub fn Cx.own_descriptor(cx: Cx, obj: u32, key: u32) -> u32 needs { Native } {
+    Native.own_descriptor(cx, obj, key)
+}

@@ -1,0 +1,425 @@
+/// Builders for the `nsh/base` controls: validate real props, create host
+/// nodes, bind reactive styles/metadata and wire press/change handlers.
+namespace bsh.js
+
+const BASE_ALLOWED_BUTTON: [str; 12] = [
+    "disabled", "selected", "selectedStyle", "busy", "expanded", "hasPopup",
+    "accessibilityState", "disabledStyle", "children", "onPress",
+    "onPressDown", "onPressUp",
+]
+const BASE_ALLOWED_CHECKBOX: [str; 12] = [
+    "checked", "indeterminate", "disabled", "checkedStyle",
+    "indeterminateStyle", "invalid", "indicatorClass", "indicatorStyle",
+    "indicator", "disabledStyle", "children", "onChange",
+]
+const BASE_ALLOWED_LINK: [str; 8] = [
+    "href", "openWith", "disabled", "current", "disabledStyle", "children",
+    "onOpen", "onPress",
+]
+const BASE_ALLOWED_TOGGLE: [str; 8] = [
+    "pressed", "disabled", "pressedStyle", "disabledStyle", "children",
+    "onChange", "onPressDown", "onPressUp",
+]
+const BASE_ALLOWED_TOGGLE_GROUP: [str; 3] = ["axis", "disabled", "children"]
+const BASE_ALLOWED_SWITCH: [str; 12] = [
+    "checked", "disabled", "checkedStyle", "invalid", "trackClass",
+    "trackStyle", "thumbClass", "thumbStyle", "thumb", "disabledStyle",
+    "children", "onChange",
+]
+const BASE_ALLOWED_RADIO: [str; 7] = [
+    "checked", "disabled", "checkedStyle", "invalid", "disabledStyle",
+    "children", "onChange",
+]
+const BASE_ALLOWED_RADIO_GROUP: [str; 3] = ["axis", "invalid", "children"]
+const BASE_ALLOWED_TAB: [str; 6] = [
+    "selected", "disabled", "selectedStyle", "disabledStyle", "children",
+    "onPress",
+]
+const BASE_ALLOWED_TABS: [str; 2] = ["orientation", "children"]
+const BASE_ALLOWED_TOOLBAR: [str; 3] = ["axis", "disabled", "children"]
+const BASE_ALLOWED_TOOLBAR_GROUP: [str; 2] = ["disabled", "children"]
+const BASE_ALLOWED_TOOLBAR_SEPARATOR: [str; 0] = []
+const BASE_ALLOWED_PROGRESS: [str; 7] = [
+    "value", "indeterminate", "trackClass", "trackStyle", "indicatorClass",
+    "indicatorStyle", "children",
+]
+const BASE_ALLOWED_INPUT: [str; 0] = []
+
+priv fn base_new_view(
+    cx: Cx, control: str, props: u32, allowed: [str], kind: u32,
+) -> u32 needs { Native } {
+    if base_validate(cx, control, props, allowed) != 0 {
+        return EXCEPTION
+    }
+    let id = dom_create_element_id(cx, "view")
+    if id == 0 || Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    if base_apply_ref(cx, id, props) != 0 {
+        return EXCEPTION
+    }
+    let scope = base_scope_top(cx)
+    if base_start_bind(cx, id, kind, BASE_PART_ROOT, props, scope) != 0 {
+        return EXCEPTION
+    }
+    id
+}
+
+priv fn base_add_press(
+    cx: Cx, node: u32, kind: u32, props: u32, scope: u32,
+) -> u32 needs { Native } {
+    let handler = base_press_handler(cx, kind, props, scope)
+    if handler == EXCEPTION || Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let status = dom_store_prop(cx, node, "onPress", handler)
+    if status != 0 || Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    0
+}
+
+priv fn base_append_node(cx: Cx, parent: u32, child: u32) -> u32 needs { Native } {
+    let status = dom_insert_before(cx, parent, child, 0)
+    if status != 0 || Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    0
+}
+
+priv fn base_finish(cx: Cx, id: u32) -> u32 needs { Native } {
+    if id == 0 || id == EXCEPTION || Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let handle = dom_handle(cx, id)
+    if handle == EXCEPTION || Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    handle
+}
+
+priv fn base_slot_node(
+    cx: Cx, kind: u32, part: u32, props: u32, scope: u32,
+) -> u32 needs { Native } {
+    let id = dom_create_element_id(cx, "view")
+    if id == 0 || Native.failed(cx) != 0 {
+        return 0
+    }
+    if base_start_bind(cx, id, kind, part, props, scope) != 0 {
+        return 0
+    }
+    id
+}
+
+priv fn base_build_button(cx: Cx, props: u32) -> u32 needs { Native } {
+    let id = base_new_view(cx, "Button", props, BASE_ALLOWED_BUTTON, BASE_KIND_BUTTON)
+    if id == 0 || id == EXCEPTION {
+        return EXCEPTION
+    }
+    let scope = base_scope_top(cx)
+    if base_add_press(cx, id, BASE_KIND_BUTTON, props, scope) != 0 {
+        return EXCEPTION
+    }
+    if base_insert_children(cx, id, props, scope, "children") != 0 {
+        return EXCEPTION
+    }
+    base_finish(cx, id)
+}
+
+priv fn base_build_checkbox(cx: Cx, props: u32) -> u32 needs { Native } {
+    let id = base_new_view(cx, "Checkbox", props, BASE_ALLOWED_CHECKBOX, BASE_KIND_CHECKBOX)
+    if id == 0 || id == EXCEPTION {
+        return EXCEPTION
+    }
+    let scope = base_scope_top(cx)
+    if base_add_press(cx, id, BASE_KIND_CHECKBOX, props, scope) != 0 {
+        return EXCEPTION
+    }
+    let indicator = base_slot_node(
+        cx, BASE_KIND_CHECKBOX, BASE_PART_INDICATOR, props, scope,
+    )
+    if indicator == 0 {
+        return EXCEPTION
+    }
+    if base_insert_children(cx, indicator, props, scope, "indicator") != 0 {
+        return EXCEPTION
+    }
+    if base_append_node(cx, id, indicator) != 0 {
+        return EXCEPTION
+    }
+    if base_insert_children(cx, id, props, scope, "children") != 0 {
+        return EXCEPTION
+    }
+    base_finish(cx, id)
+}
+
+priv fn base_build_link(cx: Cx, props: u32) -> u32 needs { Native } {
+    let id = base_new_view(cx, "Link", props, BASE_ALLOWED_LINK, BASE_KIND_LINK)
+    if id == 0 || id == EXCEPTION {
+        return EXCEPTION
+    }
+    let scope = base_scope_top(cx)
+    if base_add_press(cx, id, BASE_KIND_LINK, props, scope) != 0 {
+        return EXCEPTION
+    }
+    // Validate the href shape at construction so a bad value fails before a
+    // press can silently do nothing.
+    let href = base_prop(cx, props, "href")
+    if href == EXCEPTION {
+        return EXCEPTION
+    }
+    if href != UNDEFINED && Native.kind(cx, href) != KIND_EMPTY
+        && Native.kind(cx, href) != KIND_STRING {
+        let _ = Native.raise(cx, "nsh/base: Link href must be a string or null")
+        return EXCEPTION
+    }
+    if base_insert_children(cx, id, props, scope, "children") != 0 {
+        return EXCEPTION
+    }
+    base_finish(cx, id)
+}
+
+priv fn base_build_toggle(cx: Cx, props: u32) -> u32 needs { Native } {
+    let id = base_new_view(cx, "Toggle", props, BASE_ALLOWED_TOGGLE, BASE_KIND_TOGGLE)
+    if id == 0 || id == EXCEPTION {
+        return EXCEPTION
+    }
+    let scope = base_scope_top(cx)
+    if base_add_press(cx, id, BASE_KIND_TOGGLE, props, scope) != 0 {
+        return EXCEPTION
+    }
+    if base_insert_children(cx, id, props, scope, "children") != 0 {
+        return EXCEPTION
+    }
+    base_finish(cx, id)
+}
+
+priv fn base_build_toggle_group(cx: Cx, props: u32) -> u32 needs { Native } {
+    let id = base_new_view(
+        cx, "ToggleGroup", props, BASE_ALLOWED_TOGGLE_GROUP, BASE_KIND_TOGGLE_GROUP,
+    )
+    if id == 0 || id == EXCEPTION {
+        return EXCEPTION
+    }
+    let _ = base_axis_prop(cx, props)
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let scope = base_scope_make(cx, BASE_SCOPE_TOGGLE_GROUP, props)
+    if scope == UNDEFINED {
+        return EXCEPTION
+    }
+    if base_insert_children(cx, id, props, scope, "children") != 0 {
+        return EXCEPTION
+    }
+    base_finish(cx, id)
+}
+
+priv fn base_build_switch(cx: Cx, props: u32) -> u32 needs { Native } {
+    let id = base_new_view(cx, "Switch", props, BASE_ALLOWED_SWITCH, BASE_KIND_SWITCH)
+    if id == 0 || id == EXCEPTION {
+        return EXCEPTION
+    }
+    let scope = base_scope_top(cx)
+    if base_add_press(cx, id, BASE_KIND_SWITCH, props, scope) != 0 {
+        return EXCEPTION
+    }
+    let track = base_slot_node(cx, BASE_KIND_SWITCH, BASE_PART_TRACK, props, scope)
+    if track == 0 {
+        return EXCEPTION
+    }
+    let thumb = base_slot_node(cx, BASE_KIND_SWITCH, BASE_PART_THUMB, props, scope)
+    if thumb == 0 {
+        return EXCEPTION
+    }
+    if base_insert_children(cx, thumb, props, scope, "thumb") != 0 {
+        return EXCEPTION
+    }
+    if base_append_node(cx, track, thumb) != 0 {
+        return EXCEPTION
+    }
+    if base_append_node(cx, id, track) != 0 {
+        return EXCEPTION
+    }
+    if base_insert_children(cx, id, props, scope, "children") != 0 {
+        return EXCEPTION
+    }
+    base_finish(cx, id)
+}
+
+priv fn base_build_input(cx: Cx, props: u32) -> u32 needs { Native } {
+    if base_validate(cx, "Input", props, BASE_ALLOWED_INPUT) != 0 {
+        return EXCEPTION
+    }
+    let id = dom_create_element_id(cx, "input")
+    if id == 0 || Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    if base_apply_ref(cx, id, props) != 0 {
+        return EXCEPTION
+    }
+    let scope = base_scope_top(cx)
+    if base_start_bind(cx, id, BASE_KIND_INPUT, BASE_PART_ROOT, props, scope) != 0 {
+        return EXCEPTION
+    }
+    base_finish(cx, id)
+}
+
+priv fn base_build_toolbar(cx: Cx, props: u32) -> u32 needs { Native } {
+    let id = base_new_view(cx, "Toolbar", props, BASE_ALLOWED_TOOLBAR, BASE_KIND_TOOLBAR)
+    if id == 0 || id == EXCEPTION {
+        return EXCEPTION
+    }
+    let _ = base_axis_prop(cx, props)
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let scope = base_scope_make(cx, BASE_SCOPE_TOOLBAR, props)
+    if scope == UNDEFINED {
+        return EXCEPTION
+    }
+    if base_insert_children(cx, id, props, scope, "children") != 0 {
+        return EXCEPTION
+    }
+    base_finish(cx, id)
+}
+
+priv fn base_build_toolbar_group(cx: Cx, props: u32) -> u32 needs { Native } {
+    let id = base_new_view(
+        cx, "ToolbarGroup", props, BASE_ALLOWED_TOOLBAR_GROUP, BASE_KIND_TOOLBAR_GROUP,
+    )
+    if id == 0 || id == EXCEPTION {
+        return EXCEPTION
+    }
+    let scope = base_scope_make(cx, BASE_SCOPE_TOOLBAR_GROUP, props)
+    if scope == UNDEFINED {
+        return EXCEPTION
+    }
+    if base_insert_children(cx, id, props, scope, "children") != 0 {
+        return EXCEPTION
+    }
+    base_finish(cx, id)
+}
+
+priv fn base_build_toolbar_separator(cx: Cx, props: u32) -> u32 needs { Native } {
+    let id = base_new_view(
+        cx, "ToolbarSeparator", props, BASE_ALLOWED_TOOLBAR_SEPARATOR,
+        BASE_KIND_TOOLBAR_SEPARATOR,
+    )
+    if id == 0 || id == EXCEPTION {
+        return EXCEPTION
+    }
+    base_finish(cx, id)
+}
+
+priv fn base_build_tabs(cx: Cx, props: u32) -> u32 needs { Native } {
+    let id = base_new_view(cx, "Tabs", props, BASE_ALLOWED_TABS, BASE_KIND_TABS)
+    if id == 0 || id == EXCEPTION {
+        return EXCEPTION
+    }
+    let orientation = base_prop(cx, props, "orientation")
+    if orientation == EXCEPTION {
+        return EXCEPTION
+    }
+    if orientation != UNDEFINED && Native.kind(cx, orientation) != KIND_EMPTY {
+        if Native.kind(cx, orientation) != KIND_STRING {
+            let _ = Native.raise(cx, "nsh/base: Tabs orientation must be a string")
+            return EXCEPTION
+        }
+        let text = cx.text(orientation)
+        if text != "horizontal" && text != "vertical" {
+            let message = "nsh/base: unknown Tabs orientation '$text'"
+            let _ = Native.raise(cx, message)
+            return EXCEPTION
+        }
+    }
+    let scope = base_scope_make(cx, BASE_SCOPE_TABS, props)
+    if scope == UNDEFINED {
+        return EXCEPTION
+    }
+    if base_insert_children(cx, id, props, scope, "children") != 0 {
+        return EXCEPTION
+    }
+    base_finish(cx, id)
+}
+
+priv fn base_build_tab(cx: Cx, props: u32) -> u32 needs { Native } {
+    let id = base_new_view(cx, "Tab", props, BASE_ALLOWED_TAB, BASE_KIND_TAB)
+    if id == 0 || id == EXCEPTION {
+        return EXCEPTION
+    }
+    let scope = base_scope_top(cx)
+    if base_add_press(cx, id, BASE_KIND_TAB, props, scope) != 0 {
+        return EXCEPTION
+    }
+    if base_insert_children(cx, id, props, scope, "children") != 0 {
+        return EXCEPTION
+    }
+    base_finish(cx, id)
+}
+
+priv fn base_build_radio(cx: Cx, props: u32) -> u32 needs { Native } {
+    let id = base_new_view(cx, "Radio", props, BASE_ALLOWED_RADIO, BASE_KIND_RADIO)
+    if id == 0 || id == EXCEPTION {
+        return EXCEPTION
+    }
+    let scope = base_scope_top(cx)
+    if base_add_press(cx, id, BASE_KIND_RADIO, props, scope) != 0 {
+        return EXCEPTION
+    }
+    if base_insert_children(cx, id, props, scope, "children") != 0 {
+        return EXCEPTION
+    }
+    base_finish(cx, id)
+}
+
+priv fn base_build_radio_group(cx: Cx, props: u32) -> u32 needs { Native } {
+    let id = base_new_view(
+        cx, "RadioGroup", props, BASE_ALLOWED_RADIO_GROUP, BASE_KIND_RADIO_GROUP,
+    )
+    if id == 0 || id == EXCEPTION {
+        return EXCEPTION
+    }
+    let axis = base_prop(cx, props, "axis")
+    if axis == EXCEPTION {
+        return EXCEPTION
+    }
+    let scope = base_scope_make(cx, BASE_SCOPE_RADIO_GROUP, props)
+    if scope == UNDEFINED {
+        return EXCEPTION
+    }
+    if base_insert_children(cx, id, props, scope, "children") != 0 {
+        return EXCEPTION
+    }
+    base_finish(cx, id)
+}
+
+priv fn base_build_progress(cx: Cx, props: u32) -> u32 needs { Native } {
+    let id = base_new_view(cx, "Progress", props, BASE_ALLOWED_PROGRESS, BASE_KIND_PROGRESS)
+    if id == 0 || id == EXCEPTION {
+        return EXCEPTION
+    }
+    let scope = base_scope_top(cx)
+    let track = base_slot_node(
+        cx, BASE_KIND_PROGRESS, BASE_PART_PROGRESS_TRACK, props, scope,
+    )
+    if track == 0 {
+        return EXCEPTION
+    }
+    let indicator = base_slot_node(
+        cx, BASE_KIND_PROGRESS, BASE_PART_PROGRESS_INDICATOR, props, scope,
+    )
+    if indicator == 0 {
+        return EXCEPTION
+    }
+    if base_append_node(cx, track, indicator) != 0 {
+        return EXCEPTION
+    }
+    if base_append_node(cx, id, track) != 0 {
+        return EXCEPTION
+    }
+    if base_insert_children(cx, id, props, scope, "children") != 0 {
+        return EXCEPTION
+    }
+    base_finish(cx, id)
+}

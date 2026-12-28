@@ -1,0 +1,1318 @@
+/// Property helpers between compiled JSX and the DOM runtime: `merge`, `split`,
+/// `spread`, `ref`, property descriptors and getter-preserving copies.
+namespace bsh.js
+
+priv const PROP_REF_NOT: u32 = 0
+priv const PROP_REF_TOOK: u32 = 2
+priv const PROP_REF_ERR: u32 = 3
+
+priv fn props_failed(cx: Cx, value: u32) -> bool needs { Native } {
+    Native.failed(cx) != 0 || value == EXCEPTION
+}
+
+priv fn props_intrinsics(cx: Cx) -> u32 needs { Native } {
+    let cached = Native.get(cx, STATE, "propsIntrinsics")
+    if cx.kind(cached) == .Object {
+        return cached
+    }
+    let global = Native.global(cx)
+    if props_failed(cx, global) {
+        return EXCEPTION
+    }
+    let object_ctor = cx.get(global, "Object")
+    if props_failed(cx, object_ctor) {
+        return EXCEPTION
+    }
+    let reflect = cx.get(global, "Reflect")
+    if props_failed(cx, reflect) {
+        return EXCEPTION
+    }
+    let proxy = cx.get(global, "Proxy")
+    if props_failed(cx, proxy) {
+        return EXCEPTION
+    }
+    let object_proto = cx.get(object_ctor, "prototype")
+    if props_failed(cx, object_proto) {
+        return EXCEPTION
+    }
+    let intrin = Native.object(cx)
+    if props_failed(cx, intrin) {
+        return EXCEPTION
+    }
+    let weakmap = cx.get(global, "WeakMap")
+    if props_failed(cx, weakmap) {
+        return EXCEPTION
+    }
+    let weakmap_proto = cx.get(weakmap, "prototype")
+    if props_failed(cx, weakmap_proto) {
+        return EXCEPTION
+    }
+    cx.set(intrin, "Object", object_ctor)
+    cx.set(intrin, "Reflect", reflect)
+    cx.set(intrin, "Proxy", proxy)
+    cx.set(intrin, "ObjectPrototype", object_proto)
+    cx.set(intrin, "WeakMap", weakmap)
+    cx.set(intrin, "ownKeys", cx.get(reflect, "ownKeys"))
+    cx.set(intrin, "reflectGet", cx.get(reflect, "get"))
+    cx.set(intrin, "reflectSet", cx.get(reflect, "set"))
+    cx.set(intrin, "reflectConstruct", cx.get(reflect, "construct"))
+    cx.set(intrin, "getOwnPropertyDescriptor", cx.get(object_ctor, "getOwnPropertyDescriptor"))
+    cx.set(intrin, "defineProperty", cx.get(object_ctor, "defineProperty"))
+    cx.set(intrin, "create", cx.get(object_ctor, "create"))
+    cx.set(intrin, "hasOwnProperty", cx.get(object_proto, "hasOwnProperty"))
+    cx.set(intrin, "weakMapSet", cx.get(weakmap_proto, "set"))
+    cx.set(intrin, "weakMapGet", cx.get(weakmap_proto, "get"))
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    cx.set(STATE, "propsIntrinsics", intrin)
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    intrin
+}
+
+priv fn props_intrinsic(cx: Cx, name: str) -> u32 needs { Native } {
+    let intrin = props_intrinsics(cx)
+    if props_failed(cx, intrin) {
+        return EXCEPTION
+    }
+    let value = cx.get(intrin, name)
+    if props_failed(cx, value) {
+        return EXCEPTION
+    }
+    value
+}
+
+priv fn props_own_keys(cx: Cx, obj: u32) -> u32 needs { Native } {
+    let intrin = props_intrinsics(cx)
+    if props_failed(cx, intrin) {
+        return EXCEPTION
+    }
+    let own = cx.get(intrin, "ownKeys")
+    let reflect = cx.get(intrin, "Reflect")
+    if props_failed(cx, own) || props_failed(cx, reflect) {
+        return EXCEPTION
+    }
+    let call_args: [u32] = [obj]
+    let result = Native.call(cx, own, reflect, call_args)
+    if props_failed(cx, result) {
+        return EXCEPTION
+    }
+    result
+}
+
+priv fn props_get_descriptor(cx: Cx, obj: u32, key: u32) -> u32 needs { Native } {
+    let intrin = props_intrinsics(cx)
+    if props_failed(cx, intrin) {
+        return EXCEPTION
+    }
+    let func = cx.get(intrin, "getOwnPropertyDescriptor")
+    let object_ctor = cx.get(intrin, "Object")
+    if props_failed(cx, func) || props_failed(cx, object_ctor) {
+        return EXCEPTION
+    }
+    let call_args: [u32] = [obj, key]
+    let result = Native.call(cx, func, object_ctor, call_args)
+    if props_failed(cx, result) {
+        return EXCEPTION
+    }
+    result
+}
+
+priv fn props_define_property(cx: Cx, target: u32, key: u32, desc: u32) -> u32 needs { Native } {
+    let intrin = props_intrinsics(cx)
+    if props_failed(cx, intrin) {
+        return EXCEPTION
+    }
+    let func = cx.get(intrin, "defineProperty")
+    let object_ctor = cx.get(intrin, "Object")
+    if props_failed(cx, func) || props_failed(cx, object_ctor) {
+        return EXCEPTION
+    }
+    let call_args: [u32] = [target, key, desc]
+    let result = Native.call(cx, func, object_ctor, call_args)
+    if props_failed(cx, result) {
+        return EXCEPTION
+    }
+    result
+}
+
+priv fn props_reflect_get(cx: Cx, obj: u32, key: u32) -> u32 needs { Native } {
+    let intrin = props_intrinsics(cx)
+    if props_failed(cx, intrin) {
+        return EXCEPTION
+    }
+    let func = cx.get(intrin, "reflectGet")
+    let reflect = cx.get(intrin, "Reflect")
+    if props_failed(cx, func) || props_failed(cx, reflect) {
+        return EXCEPTION
+    }
+    let call_args: [u32] = [obj, key]
+    let result = Native.call(cx, func, reflect, call_args)
+    if props_failed(cx, result) {
+        return EXCEPTION
+    }
+    result
+}
+
+priv fn props_reflect_set(cx: Cx, obj: u32, key: u32, value: u32) -> u32 needs { Native } {
+    let intrin = props_intrinsics(cx)
+    if props_failed(cx, intrin) {
+        return EXCEPTION
+    }
+    let func = cx.get(intrin, "reflectSet")
+    let reflect = cx.get(intrin, "Reflect")
+    if props_failed(cx, func) || props_failed(cx, reflect) {
+        return EXCEPTION
+    }
+    let call_args: [u32] = [obj, key, value]
+    let result = Native.call(cx, func, reflect, call_args)
+    if props_failed(cx, result) {
+        return EXCEPTION
+    }
+    result
+}
+
+priv fn props_new_plain(cx: Cx) -> u32 needs { Native } {
+    let intrin = props_intrinsics(cx)
+    if props_failed(cx, intrin) {
+        return EXCEPTION
+    }
+    let func = cx.get(intrin, "create")
+    let object_ctor = cx.get(intrin, "Object")
+    let proto = cx.get(intrin, "ObjectPrototype")
+    if props_failed(cx, func) || props_failed(cx, object_ctor) || props_failed(cx, proto) {
+        return EXCEPTION
+    }
+    let call_args: [u32] = [proto]
+    let result = Native.call(cx, func, object_ctor, call_args)
+    if props_failed(cx, result) {
+        return EXCEPTION
+    }
+    result
+}
+
+/// Whether `v` is a JS object (arrays and functions included; symbols and
+/// other primitives excluded).
+priv fn props_is_object(cx: Cx, v: u32) -> bool needs { Native } {
+    let kind = cx.kind(v)
+    if kind == .Array || kind == .Function {
+        return true
+    }
+    if kind != .Object {
+        return false
+    }
+    let intrin = props_intrinsics(cx)
+    if props_failed(cx, intrin) {
+        return false
+    }
+    let func = cx.get(intrin, "Object")
+    if props_failed(cx, func) {
+        return false
+    }
+    let call_args: [u32] = [v]
+    let boxed = Native.call(cx, func, UNDEFINED, call_args)
+    if props_failed(cx, boxed) {
+        return false
+    }
+    Native.equal(cx, boxed, v) != 0
+}
+
+/// Whether `v` is a non-null object or array, as a merge source gives
+/// (`typeof v === "object"`): a function is not one.
+priv fn props_is_source_object(cx: Cx, v: u32) -> bool needs { Native } {
+    if cx.kind(v) == .Function {
+        return false
+    }
+    props_is_object(cx, v)
+}
+
+/// `hasOwnProperty(obj, key)`: 1 yes, 0 no, -1 exception.
+priv fn props_has_own(cx: Cx, obj: u32, key: u32) -> i32 needs { Native } {
+    let intrin = props_intrinsics(cx)
+    if props_failed(cx, intrin) {
+        return -1
+    }
+    let func = cx.get(intrin, "hasOwnProperty")
+    if props_failed(cx, func) {
+        return -1
+    }
+    let call_args: [u32] = [key]
+    let result = Native.call(cx, func, obj, call_args)
+    if props_failed(cx, result) {
+        return -1
+    }
+    if Native.truthy(cx, result) != 0 {
+        1
+    } else {
+        0
+    }
+}
+
+priv fn props_has_enumerable_own(cx: Cx, obj: u32, key: u32) -> i32 needs { Native } {
+    let desc = props_get_descriptor(cx, obj, key)
+    if props_failed(cx, desc) {
+        return -1
+    }
+    if cx.kind(desc) == .Empty {
+        return 0
+    }
+    let enumerable = cx.get(desc, "enumerable")
+    if props_failed(cx, enumerable) {
+        return -1
+    }
+    if Native.truthy(cx, enumerable) != 0 {
+        1
+    } else {
+        0
+    }
+}
+
+priv fn props_proxy_map(cx: Cx) -> u32 needs { Native } {
+    let intrin = props_intrinsics(cx)
+    if props_failed(cx, intrin) {
+        return EXCEPTION
+    }
+    let cached = cx.get(intrin, "proxyMap")
+    if props_failed(cx, cached) {
+        return EXCEPTION
+    }
+    if cx.kind(cached) == .Object {
+        return cached
+    }
+    let construct = cx.get(intrin, "reflectConstruct")
+    let reflect = cx.get(intrin, "Reflect")
+    let weakmap = cx.get(intrin, "WeakMap")
+    if props_failed(cx, construct) || props_failed(cx, reflect) || props_failed(cx, weakmap) {
+        return EXCEPTION
+    }
+    let args = Native.array(cx)
+    if props_failed(cx, args) {
+        return EXCEPTION
+    }
+    let call_args: [u32] = [weakmap, args]
+    let map = Native.call(cx, construct, reflect, call_args)
+    if props_failed(cx, map) {
+        return EXCEPTION
+    }
+    cx.set(intrin, "proxyMap", map)
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    map
+}
+
+priv fn props_proxy_register(cx: Cx, proxy: u32, sources: u32) -> u32 needs { Native } {
+    let map = props_proxy_map(cx)
+    let setter = props_intrinsic(cx, "weakMapSet")
+    if props_failed(cx, map) || props_failed(cx, setter) {
+        return EXCEPTION
+    }
+    let call_args: [u32] = [proxy, sources]
+    let result = Native.call(cx, setter, map, call_args)
+    if props_failed(cx, result) {
+        return EXCEPTION
+    }
+    0
+}
+
+/// The sources of a merge proxy made here, `UNDEFINED` for other objects,
+/// `EXCEPTION` if a lookup throws.
+priv fn props_proxy_sources(cx: Cx, obj: u32) -> u32 needs { Native } {
+    let map = props_proxy_map(cx)
+    let getter = props_intrinsic(cx, "weakMapGet")
+    if props_failed(cx, map) || props_failed(cx, getter) {
+        return EXCEPTION
+    }
+    let call_args: [u32] = [obj]
+    let result = Native.call(cx, getter, map, call_args)
+    if props_failed(cx, result) {
+        return EXCEPTION
+    }
+    result
+}
+
+priv fn props_merge_descriptor(cx: Cx, sources: u32, key: u32) -> u32 needs { Native } {
+    let source = props_find_source(cx, sources, key)
+    if props_failed(cx, source) {
+        return EXCEPTION
+    }
+    if source == UNDEFINED {
+        return UNDEFINED
+    }
+    let get_capture = Native.list(cx)
+    let desc = Native.object(cx)
+    if props_failed(cx, get_capture) || props_failed(cx, desc) {
+        return EXCEPTION
+    }
+    cx.push(get_capture, sources)
+    cx.push(get_capture, key)
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let getter = Native.function(cx, DOM_OP_MERGE_DESC_GET, get_capture)
+    if props_failed(cx, getter) {
+        return EXCEPTION
+    }
+    cx.set(desc, "get", getter)
+    cx.set(desc, "enumerable", cx.flag(true))
+    cx.set(desc, "configurable", cx.flag(true))
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    desc
+}
+
+/// The own enumerable property keys of `obj`, strings (and symbols when
+/// `symbols`), as a new JS Array; `EXCEPTION` when a trap throws.
+priv fn props_enumerable_keys(cx: Cx, obj: u32, symbols: bool) -> u32 needs { Native } {
+    let sources = props_proxy_sources(cx, obj)
+    if props_failed(cx, sources) {
+        return EXCEPTION
+    }
+    if sources != UNDEFINED {
+        let merged = props_merge_keys(cx, sources)
+        if props_failed(cx, merged) {
+            return EXCEPTION
+        }
+        if symbols {
+            return merged
+        }
+        let strings = Native.array(cx)
+        if props_failed(cx, strings) {
+            return EXCEPTION
+        }
+        let mlen = Native.length(cx, merged)
+        if Native.failed(cx) != 0 {
+            return EXCEPTION
+        }
+        let mi: u32 = 0
+        while mi < mlen {
+            let key = Native.at(cx, merged, mi)
+            if props_failed(cx, key) {
+                return EXCEPTION
+            }
+            if cx.kind(key) == .String {
+                cx.push(strings, key)
+                if Native.failed(cx) != 0 {
+                    return EXCEPTION
+                }
+            }
+            mi += 1
+        }
+        return strings
+    }
+    let all = props_own_keys(cx, obj)
+    if props_failed(cx, all) {
+        return EXCEPTION
+    }
+    let out = Native.array(cx)
+    if props_failed(cx, out) {
+        return EXCEPTION
+    }
+    let count = Native.length(cx, all)
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let i: u32 = 0
+    while i < count {
+        let key = Native.at(cx, all, i)
+        if props_failed(cx, key) {
+            return EXCEPTION
+        }
+        if !symbols && cx.kind(key) != .String {
+            i += 1
+            continue
+        }
+        let enumerable = props_has_enumerable_own(cx, obj, key)
+        if enumerable < 0 {
+            return EXCEPTION
+        }
+        if enumerable > 0 {
+            cx.push(out, key)
+            if Native.failed(cx) != 0 {
+                return EXCEPTION
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Converts a JS key to its property key (`ToPropertyKey`), string or
+/// symbol, preserving whole names and throwing what `toString` throws.
+priv fn props_to_key(cx: Cx, key: u32) -> u32 needs { Native } {
+    let temp = Native.object(cx)
+    let desc = Native.object(cx)
+    if props_failed(cx, temp) || props_failed(cx, desc) {
+        return EXCEPTION
+    }
+    cx.set(desc, "value", cx.flag(true))
+    cx.set(desc, "enumerable", cx.flag(true))
+    cx.set(desc, "configurable", cx.flag(true))
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let defined = props_define_property(cx, temp, key, desc)
+    if props_failed(cx, defined) {
+        return EXCEPTION
+    }
+    let keys = props_own_keys(cx, temp)
+    if props_failed(cx, keys) {
+        return EXCEPTION
+    }
+    let count = Native.length(cx, keys)
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    if count != 1 {
+        let _ = Native.raise(cx, "nsh: a property key converted to no key")
+        return EXCEPTION
+    }
+    let normalized = Native.at(cx, keys, 0)
+    if props_failed(cx, normalized) {
+        return EXCEPTION
+    }
+    normalized
+}
+
+/// Defines `source`'s own property `key` on `target` as it is: getters stay
+/// getters, data becomes a writable enumerable configurable copy.
+priv fn props_copy_property(cx: Cx, target: u32, source: u32, key: u32) -> u32 needs { Native } {
+    let sources = props_proxy_sources(cx, source)
+    if props_failed(cx, sources) {
+        return EXCEPTION
+    }
+    if sources != UNDEFINED {
+        let merged_desc = props_merge_descriptor(cx, sources, key)
+        if props_failed(cx, merged_desc) {
+            return EXCEPTION
+        }
+        if cx.kind(merged_desc) == .Empty {
+            return 0
+        }
+        let defined = props_define_property(cx, target, key, merged_desc)
+        if props_failed(cx, defined) {
+            return EXCEPTION
+        }
+        return 0
+    }
+    let desc = props_get_descriptor(cx, source, key)
+    if props_failed(cx, desc) {
+        return EXCEPTION
+    }
+    if cx.kind(desc) == .Empty {
+        return 0
+    }
+    let get_key = Native.string(cx, "get")
+    if props_failed(cx, get_key) {
+        return EXCEPTION
+    }
+    let accessor = props_has_own(cx, desc, get_key)
+    if accessor < 0 {
+        return EXCEPTION
+    }
+    let out = Native.object(cx)
+    if props_failed(cx, out) {
+        return EXCEPTION
+    }
+    if accessor > 0 {
+        let getter = cx.get(desc, "get")
+        let setter = cx.get(desc, "set")
+        if props_failed(cx, getter) || props_failed(cx, setter) {
+            return EXCEPTION
+        }
+        cx.set(out, "get", getter)
+        cx.set(out, "set", setter)
+    } else {
+        let value = cx.get(desc, "value")
+        if props_failed(cx, value) {
+            return EXCEPTION
+        }
+        cx.set(out, "value", value)
+        cx.set(out, "writable", cx.flag(true))
+    }
+    cx.set(out, "enumerable", cx.flag(true))
+    cx.set(out, "configurable", cx.flag(true))
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let defined = props_define_property(cx, target, key, out)
+    if props_failed(cx, defined) {
+        return EXCEPTION
+    }
+    0
+}
+
+// --- merge ---------------------------------------------------------------
+
+priv fn props_op_merge(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let live = false
+    let count = args.len()
+    let i: u64 = 0
+    while i < count {
+        if cx.kind(args[i]) == .Function {
+            live = true
+            break
+        }
+        i += 1
+    }
+    if live {
+        return props_merge_live(cx, args)
+    }
+    let target = props_new_plain(cx)
+    if props_failed(cx, target) {
+        return EXCEPTION
+    }
+    let si: u64 = 0
+    while si < count {
+        let source = args[si]
+        if props_is_object(cx, source) {
+            let keys = props_enumerable_keys(cx, source, true)
+            if props_failed(cx, keys) {
+                return EXCEPTION
+            }
+            let klen = Native.length(cx, keys)
+            if Native.failed(cx) != 0 {
+                return EXCEPTION
+            }
+            let ki: u32 = 0
+            while ki < klen {
+                let key = Native.at(cx, keys, ki)
+                if props_failed(cx, key) {
+                    return EXCEPTION
+                }
+                let status = props_copy_property(cx, target, source, key)
+                if props_failed(cx, status) {
+                    return EXCEPTION
+                }
+                ki += 1
+            }
+        }
+        si += 1
+    }
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    target
+}
+
+priv fn props_merge_read(cx: Cx, source: u32) -> u32 needs { Native } {
+    let value: u32 = if cx.kind(source) == .Function {
+        let call_args: [u32] = []
+        Native.call(cx, source, UNDEFINED, call_args)
+    } else {
+        source
+    }
+    if props_failed(cx, value) {
+        return EXCEPTION
+    }
+    if props_is_source_object(cx, value) {
+        return value
+    }
+    UNDEFINED
+}
+
+priv fn props_sources_put(cx: Cx, sources: u32, value: u32) needs { Native } {
+    if props_failed(cx, sources) {
+        return
+    }
+    cx.push(sources, value)
+}
+
+priv fn props_sources_len(cx: Cx, sources: u32) -> u32 needs { Native } {
+    if props_failed(cx, sources) {
+        return 0
+    }
+    Native.length(cx, sources)
+}
+
+priv fn props_find_source(cx: Cx, sources: u32, key: u32) -> u32 needs { Native } {
+    let count = props_sources_len(cx, sources)
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let i = count
+    while i > 0 {
+        i -= 1
+        let source = Native.at(cx, sources, i)
+        if props_failed(cx, source) {
+            return EXCEPTION
+        }
+        let value = props_merge_read(cx, source)
+        if props_failed(cx, value) {
+            return EXCEPTION
+        }
+        if value != UNDEFINED {
+            let has = props_has_enumerable_own(cx, value, key)
+            if has < 0 {
+                return EXCEPTION
+            }
+            if has > 0 {
+                return value
+            }
+        }
+    }
+    UNDEFINED
+}
+
+priv fn props_merge_live(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let sources = Native.list(cx)
+    if props_failed(cx, sources) {
+        return EXCEPTION
+    }
+    let i: u64 = 0
+    let count = args.len()
+    while i < count {
+        props_sources_put(cx, sources, args[i])
+        if Native.failed(cx) != 0 {
+            return EXCEPTION
+        }
+        i += 1
+    }
+    let target = Native.object(cx)
+    let handler = Native.object(cx)
+    if props_failed(cx, target) || props_failed(cx, handler) {
+        return EXCEPTION
+    }
+    let getter = Native.function(cx, DOM_OP_MERGE_GET, sources)
+    let has = Native.function(cx, DOM_OP_MERGE_HAS, sources)
+    let own_keys = Native.function(cx, DOM_OP_MERGE_KEYS, sources)
+    let descriptor = Native.function(cx, DOM_OP_MERGE_DESC, sources)
+    if props_failed(cx, getter) || props_failed(cx, has)
+        || props_failed(cx, own_keys) || props_failed(cx, descriptor)
+    {
+        return EXCEPTION
+    }
+    cx.set(handler, "get", getter)
+    cx.set(handler, "has", has)
+    cx.set(handler, "ownKeys", own_keys)
+    cx.set(handler, "getOwnPropertyDescriptor", descriptor)
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let intrin = props_intrinsics(cx)
+    if props_failed(cx, intrin) {
+        return EXCEPTION
+    }
+    let proxy_ctor = cx.get(intrin, "Proxy")
+    let construct = cx.get(intrin, "reflectConstruct")
+    let reflect = cx.get(intrin, "Reflect")
+    if props_failed(cx, proxy_ctor) || props_failed(cx, construct) || props_failed(cx, reflect) {
+        return EXCEPTION
+    }
+    let ctor_args = Native.array(cx)
+    if props_failed(cx, ctor_args) {
+        return EXCEPTION
+    }
+    cx.push(ctor_args, target)
+    cx.push(ctor_args, handler)
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let call_args: [u32] = [proxy_ctor, ctor_args]
+    let proxy = Native.call(cx, construct, reflect, call_args)
+    if props_failed(cx, proxy) {
+        return EXCEPTION
+    }
+    let registered = props_proxy_register(cx, proxy, sources)
+    if props_failed(cx, registered) {
+        return EXCEPTION
+    }
+    proxy
+}
+
+priv fn props_merge_get(cx: Cx, capture: u32, args: [u32]) -> u32 needs { Native } {
+    let key = arg(args, 1)
+    let source = props_find_source(cx, capture, key)
+    if props_failed(cx, source) {
+        return EXCEPTION
+    }
+    if source == UNDEFINED {
+        return UNDEFINED
+    }
+    props_reflect_get(cx, source, key)
+}
+
+priv fn props_merge_has(cx: Cx, capture: u32, args: [u32]) -> u32 needs { Native } {
+    let key = arg(args, 1)
+    let source = props_find_source(cx, capture, key)
+    if props_failed(cx, source) {
+        return EXCEPTION
+    }
+    if source == UNDEFINED {
+        cx.flag(false)
+    } else {
+        cx.flag(true)
+    }
+}
+
+priv fn props_merge_keys(cx: Cx, capture: u32) -> u32 needs { Native } {
+    let out = Native.array(cx)
+    if props_failed(cx, out) {
+        return EXCEPTION
+    }
+    let count = props_sources_len(cx, capture)
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let i: u32 = 0
+    while i < count {
+        let source = Native.at(cx, capture, i)
+        if props_failed(cx, source) {
+            return EXCEPTION
+        }
+        let value = props_merge_read(cx, source)
+        if props_failed(cx, value) {
+            return EXCEPTION
+        }
+        if value != UNDEFINED {
+            let keys = props_own_keys(cx, value)
+            if props_failed(cx, keys) {
+                return EXCEPTION
+            }
+            let klen = Native.length(cx, keys)
+            if Native.failed(cx) != 0 {
+                return EXCEPTION
+            }
+            let j: u32 = 0
+            while j < klen {
+                let key = Native.at(cx, keys, j)
+                if props_failed(cx, key) {
+                    return EXCEPTION
+                }
+                let has = props_has_enumerable_own(cx, value, key)
+                if has < 0 {
+                    return EXCEPTION
+                }
+                if has > 0 {
+                    let seen = false
+                    let olen = Native.length(cx, out)
+                    if Native.failed(cx) != 0 {
+                        return EXCEPTION
+                    }
+                    let k: u32 = 0
+                    while k < olen {
+                        let existing = Native.at(cx, out, k)
+                        if props_failed(cx, existing) {
+                            return EXCEPTION
+                        }
+                        if Native.equal(cx, existing, key) != 0 {
+                            seen = true
+                            break
+                        }
+                        k += 1
+                    }
+                    if !seen {
+                        cx.push(out, key)
+                        if Native.failed(cx) != 0 {
+                            return EXCEPTION
+                        }
+                    }
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn props_merge_desc(cx: Cx, capture: u32, args: [u32]) -> u32 needs { Native } {
+    props_merge_descriptor(cx, capture, arg(args, 1))
+}
+
+priv fn props_merge_desc_get(cx: Cx, capture: u32) -> u32 needs { Native } {
+    let sources = Native.at(cx, capture, 0)
+    let key = Native.at(cx, capture, 1)
+    if props_failed(cx, sources) || props_failed(cx, key) {
+        return EXCEPTION
+    }
+    let source = props_find_source(cx, sources, key)
+    if props_failed(cx, source) {
+        return EXCEPTION
+    }
+    if source == UNDEFINED {
+        return UNDEFINED
+    }
+    props_reflect_get(cx, source, key)
+}
+
+// --- split ---------------------------------------------------------------
+
+priv fn props_op_split(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let source = arg(args, 0)
+    let keys = arg(args, 1)
+    let names: Vec<u32> = []
+    if cx.kind(keys) == .Array {
+        let key_budget = DomBudget { left: DOM_MAX_ITEMS }
+        let .Some(count) = dom_take_len(cx, keys, mut key_budget) else {
+            return EXCEPTION
+        }
+        let i: u32 = 0
+        while i < count {
+            let raw = Native.at(cx, keys, i)
+            if props_failed(cx, raw) {
+                return EXCEPTION
+            }
+            let key = props_to_key(cx, raw)
+            if props_failed(cx, key) {
+                return EXCEPTION
+            }
+            names.push(key)
+            i += 1
+        }
+    }
+    let picked = props_new_plain(cx)
+    let rest = props_new_plain(cx)
+    if props_failed(cx, picked) || props_failed(cx, rest) {
+        return EXCEPTION
+    }
+    if props_is_object(cx, source) {
+        let keys_all = props_enumerable_keys(cx, source, true)
+        if props_failed(cx, keys_all) {
+            return EXCEPTION
+        }
+        let count = Native.length(cx, keys_all)
+        if Native.failed(cx) != 0 {
+            return EXCEPTION
+        }
+        let i: u32 = 0
+        while i < count {
+            let key = Native.at(cx, keys_all, i)
+            if props_failed(cx, key) {
+                return EXCEPTION
+            }
+            let matched = false
+            let j: u64 = 0
+            while j < names.len() {
+                if Native.equal(cx, key, names[j]) != 0 {
+                    if Native.failed(cx) != 0 {
+                        return EXCEPTION
+                    }
+                    matched = true
+                    break
+                }
+                j += 1
+            }
+            let target = if matched { picked } else { rest }
+            let status = props_copy_property(cx, target, source, key)
+            if props_failed(cx, status) {
+                return EXCEPTION
+            }
+            i += 1
+        }
+    }
+    let out = Native.array(cx)
+    if props_failed(cx, out) {
+        return EXCEPTION
+    }
+    cx.push(out, picked)
+    cx.push(out, rest)
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    out
+}
+
+// --- spread --------------------------------------------------------------
+
+/// Runs a spread effect for node `id`; 0 on success, non-zero (with the
+/// exception pending) on failure.
+priv fn props_spread_effect(cx: Cx, id: u32, source: u32, skip: u32) -> u32 needs { Native } {
+    let capture = Native.list(cx)
+    if props_failed(cx, capture) {
+        return EXCEPTION
+    }
+    let handle = dom_handle(cx, id)
+    if handle == UNDEFINED || handle == EXCEPTION {
+        return EXCEPTION
+    }
+    cx.push(capture, handle)
+    cx.push(capture, source)
+    cx.push(capture, skip)
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let run = Native.function(cx, DOM_OP_SPREAD_RUN, capture)
+    if props_failed(cx, run) {
+        return EXCEPTION
+    }
+    let result = cx.render_effect(run)
+    if props_failed(cx, result) {
+        return EXCEPTION
+    }
+    0
+}
+
+priv fn props_op_spread(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let id = dom_expect_node(cx, arg(args, 0))
+    if id == 0 {
+        return Native.raise(cx, "nsh: not a node")
+    }
+    let source = arg(args, 1)
+    let skip = arg(args, 2)
+    let status = props_spread_effect(cx, id, source, skip)
+    if status != 0 || Native.failed(cx) != 0 {
+        EXCEPTION
+    } else {
+        UNDEFINED
+    }
+}
+
+priv fn props_spread_empty_state(cx: Cx) -> u32 needs { Native } {
+    let next = props_new_plain(cx)
+    let keys = Native.list(cx)
+    let values = Native.list(cx)
+    let state = Native.object(cx)
+    if props_failed(cx, next) || props_failed(cx, keys)
+        || props_failed(cx, values) || props_failed(cx, state)
+    {
+        return EXCEPTION
+    }
+    cx.set(state, "o", next)
+    cx.set(state, "k", keys)
+    cx.set(state, "v", values)
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    state
+}
+
+priv fn props_state_field(cx: Cx, state: u32, name: str) -> u32 needs { Native } {
+    if state == UNDEFINED || cx.kind(state) != .Object {
+        return UNDEFINED
+    }
+    let value = cx.get(state, name)
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    value
+}
+
+priv fn props_spread_unset_gone(cx: Cx, id: u32, prev: u32, next: u32) -> u32 needs { Native } {
+    let old_keys = props_state_field(cx, prev, "k")
+    if props_failed(cx, old_keys) {
+        return EXCEPTION
+    }
+    if old_keys == UNDEFINED || cx.kind(old_keys) != .Array {
+        return 0
+    }
+    let count = Native.length(cx, old_keys)
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let i: u32 = 0
+    while i < count {
+        let key = Native.at(cx, old_keys, i)
+        if props_failed(cx, key) {
+            return EXCEPTION
+        }
+        let has = props_has_own(cx, next, key)
+        if has < 0 {
+            return EXCEPTION
+        }
+        if has == 0 {
+            let key_str = cx.text(key)
+            if Native.failed(cx) != 0 {
+                return EXCEPTION
+            }
+            let status = dom_store_prop(cx, id, key_str, UNDEFINED)
+            if status != 0 {
+                return EXCEPTION
+            }
+        }
+        i += 1
+    }
+    0
+}
+
+priv fn props_spread_run(cx: Cx, capture: u32, args: [u32]) -> u32 needs { Native } {
+    let prev = arg(args, 0)
+    let id_value = Native.at(cx, capture, 0)
+    if props_failed(cx, id_value) {
+        return EXCEPTION
+    }
+    let id = dom_node_id(cx, id_value)
+    let source = Native.at(cx, capture, 1)
+    let skip = Native.at(cx, capture, 2)
+    if props_failed(cx, source) || props_failed(cx, skip) {
+        return EXCEPTION
+    }
+    if id == 0 || !dom_has_node(cx, id) {
+        if prev != UNDEFINED {
+            return prev
+        }
+        return props_spread_empty_state(cx)
+    }
+    let called = cx.kind(source) == .Function
+    let props: u32 = if called {
+        let call_args: [u32] = []
+        Native.call(cx, source, UNDEFINED, call_args)
+    } else {
+        source
+    }
+    if props_failed(cx, props) {
+        return EXCEPTION
+    }
+    let next = props_new_plain(cx)
+    let new_keys = Native.list(cx)
+    let new_values = Native.list(cx)
+    let state = Native.object(cx)
+    if props_failed(cx, next) || props_failed(cx, new_keys)
+        || props_failed(cx, new_values) || props_failed(cx, state)
+    {
+        return EXCEPTION
+    }
+    if props_is_object(cx, props) {
+        let keys = props_enumerable_keys(cx, props, false)
+        if props_failed(cx, keys) {
+            return EXCEPTION
+        }
+        let count = Native.length(cx, keys)
+        if Native.failed(cx) != 0 {
+            return EXCEPTION
+        }
+        let skip_is_object = props_is_object(cx, skip)
+        let prev_keys = props_state_field(cx, prev, "k")
+        let prev_values = props_state_field(cx, prev, "v")
+        if props_failed(cx, prev_keys) || props_failed(cx, prev_values) {
+            return EXCEPTION
+        }
+        let i: u32 = 0
+        while i < count {
+            let key = Native.at(cx, keys, i)
+            if props_failed(cx, key) {
+                return EXCEPTION
+            }
+            let key_str = cx.text(key)
+            if Native.failed(cx) != 0 {
+                return EXCEPTION
+            }
+            if key_str == "children" {
+                i += 1
+                continue
+            }
+            if skip_is_object {
+                let skipped = props_has_own(cx, skip, key)
+                if skipped < 0 {
+                    return EXCEPTION
+                }
+                if skipped > 0 {
+                    i += 1
+                    continue
+                }
+            }
+            let value = props_reflect_get(cx, props, key)
+            if props_failed(cx, value) {
+                return EXCEPTION
+            }
+            let old = UNDEFINED
+            if prev_keys != UNDEFINED && cx.kind(prev_keys) == .Array
+                && prev_values != UNDEFINED && cx.kind(prev_values) == .Array
+            {
+                let plen = Native.length(cx, prev_keys)
+                if Native.failed(cx) != 0 {
+                    return EXCEPTION
+                }
+                let p: u32 = 0
+                while p < plen {
+                    let pkey = Native.at(cx, prev_keys, p)
+                    if props_failed(cx, pkey) {
+                        return EXCEPTION
+                    }
+                    if Native.equal(cx, pkey, key) != 0 {
+                        if Native.failed(cx) != 0 {
+                            return EXCEPTION
+                        }
+                        old = Native.at(cx, prev_values, p)
+                        if props_failed(cx, old) {
+                            return EXCEPTION
+                        }
+                        break
+                    }
+                    p += 1
+                }
+            }
+            let same = Native.equal(cx, old, value) != 0
+            if Native.failed(cx) != 0 {
+                return EXCEPTION
+            }
+            if !same {
+                let status = dom_store_prop(cx, id, key_str, value)
+                if status != 0 {
+                    return EXCEPTION
+                }
+            }
+            cx.push(new_keys, key)
+            cx.push(new_values, value)
+            if Native.failed(cx) != 0 {
+                return EXCEPTION
+            }
+            // Store into a plain object as spread_props keeps its previous
+            // values; inherited setters on Object.prototype can throw.
+            let kept = props_reflect_set(cx, next, key, value)
+            if props_failed(cx, kept) {
+                return EXCEPTION
+            }
+            i += 1
+        }
+    }
+    let unset = props_spread_unset_gone(cx, id, prev, next)
+    if props_failed(cx, unset) {
+        return EXCEPTION
+    }
+    cx.set(state, "o", next)
+    cx.set(state, "k", new_keys)
+    cx.set(state, "v", new_values)
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    state
+}
+
+// --- ref -----------------------------------------------------------------
+
+priv fn props_call1(cx: Cx, capture: u32) -> u32 needs { Native } {
+    let func = Native.at(cx, capture, 0)
+    let argument = Native.at(cx, capture, 1)
+    if props_failed(cx, func) || props_failed(cx, argument) {
+        return EXCEPTION
+    }
+    if cx.kind(func) != .Function {
+        return Native.raise(cx, "nsh: not a function")
+    }
+    let call_args: [u32] = [argument]
+    let result = Native.call(cx, func, UNDEFINED, call_args)
+    if props_failed(cx, result) {
+        return EXCEPTION
+    }
+    result
+}
+
+priv fn props_untracked_call(cx: Cx, func: u32, argument: u32) -> u32 needs { Native } {
+    let capture = Native.list(cx)
+    if props_failed(cx, capture) {
+        return EXCEPTION
+    }
+    cx.push(capture, func)
+    cx.push(capture, argument)
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let wrapper = Native.function(cx, DOM_OP_CALL1, capture)
+    if props_failed(cx, wrapper) {
+        return EXCEPTION
+    }
+    let args: [u32] = [wrapper]
+    let result = cx.reactive(RX_OP_EXPORT_UNTRACKED, UNDEFINED, args)
+    if props_failed(cx, result) {
+        return EXCEPTION
+    }
+    result
+}
+
+priv fn props_ref_apply(cx: Cx, target: u32, node: u32, name: u32) -> u32 needs { Native } {
+    let (is_accessor, is_writable) = Cx.signal_kind(cx, target)
+    if is_accessor {
+        if !is_writable {
+            let _ = Native.raise(cx, "a ref cannot be a memo, which is read-only: give a signal, a function or a variable")
+            return PROP_REF_ERR
+        }
+        let setter = cx.get(target, "set")
+        if props_failed(cx, setter) {
+            return PROP_REF_ERR
+        }
+        if cx.kind(setter) != .Function {
+            let _ = Native.raise(cx, "nsh: a signal cannot be set")
+            return PROP_REF_ERR
+        }
+        let set_args: [u32] = [node]
+        let result = Native.call(cx, setter, target, set_args)
+        if props_failed(cx, result) {
+            return PROP_REF_ERR
+        }
+        return PROP_REF_TOOK
+    }
+    if cx.kind(target) == .Function {
+        let called = props_untracked_call(cx, target, node)
+        if props_failed(cx, called) {
+            return PROP_REF_ERR
+        }
+        return PROP_REF_TOOK
+    }
+    if cx.kind(name) == .String {
+        let label = cx.text(name)
+        if Native.failed(cx) != 0 {
+            return PROP_REF_ERR
+        }
+        let message = "ref={"
+        message.push(label)
+        message.push("}: `")
+        message.push(label)
+        message.push("` cannot be assigned (a const or an import) and is neither a signal nor a function: declare it with `let`, or give a signal or a function")
+        let _ = Native.raise(cx, message)
+        return PROP_REF_ERR
+    }
+    PROP_REF_NOT
+}
+
+priv fn props_op_ref(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let target = arg(args, 0)
+    let node = arg(args, 1)
+    let name = arg(args, 2)
+    let outcome = props_ref_apply(cx, target, node, name)
+    if outcome == PROP_REF_ERR {
+        return EXCEPTION
+    }
+    if outcome == PROP_REF_TOOK {
+        cx.flag(true)
+    } else {
+        cx.flag(false)
+    }
+}
+
+// --- host prop reader ----------------------------------------------------
+
+priv fn props_read_prop(cx: Cx, capture: u32) -> u32 needs { Native } {
+    let props = Native.at(cx, capture, 0)
+    let key = Native.at(cx, capture, 1)
+    if props_failed(cx, props) || props_failed(cx, key) {
+        return EXCEPTION
+    }
+    let value: u32 = if cx.kind(props) == .Function {
+        let call_args: [u32] = []
+        Native.call(cx, props, UNDEFINED, call_args)
+    } else {
+        props
+    }
+    if props_failed(cx, value) {
+        return EXCEPTION
+    }
+    if !props_is_object(cx, value) {
+        return UNDEFINED
+    }
+    props_reflect_get(cx, value, key)
+}
+
+priv fn props_make_reader(cx: Cx, props: u32, key: str) -> u32 needs { Native } {
+    let capture = Native.list(cx)
+    if props_failed(cx, capture) {
+        return EXCEPTION
+    }
+    cx.push(capture, props)
+    cx.push(capture, Native.string(cx, key))
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    Native.function(cx, DOM_OP_READ_PROP, capture)
+}
+
+priv fn props_install(cx: Cx, nsh: u32, rt: u32) needs { Native } {
+    let _ = props_intrinsics(cx)
+    cx.set(rt, "merge", Native.function(cx, DOM_OP_MERGE, UNDEFINED))
+    cx.set(rt, "spread", Native.function(cx, DOM_OP_SPREAD, UNDEFINED))
+    cx.set(rt, "ref", Native.function(cx, DOM_OP_REF, UNDEFINED))
+    cx.set(nsh, "split", Native.function(cx, DOM_OP_SPLIT, UNDEFINED))
+}

@@ -4,16 +4,35 @@
 #include "quickjs.h"
 #include <limits.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
+#include <malloc.h>
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <malloc/malloc.h>
+#include <time.h>
 #else
+#include <malloc.h>
 #include <time.h>
 #endif
 
 typedef uint32_t Ref;
-enum { UNDEFINED, EXCEPTION, STATE, RESERVED };
+enum { UNDEFINED, EXCEPTION, STATE, FATAL_ERROR, FATAL_TEXT, RESERVED };
+
+/// Unhandled rejections are bounded per VM: the heap limit bounds everything
+/// else, but promises and reasons held across a turn must not grow without
+/// bound when an app rejects inside a loop.
+enum { REJECTION_LIMIT = 256 };
+
+/// The longest fatal reason exposed to the host (UTF-8 bytes).
+enum { FATAL_MESSAGE_MAX = 512 };
+
+typedef struct {
+    JSValue promise;
+    JSValue reason;
+} PendingRejection;
 
 typedef struct {
     JSRuntime *rt;
@@ -22,6 +41,20 @@ typedef struct {
     size_t count, capacity;
     uint64_t deadline;
     JSClassID node;
+    /// Accounting for the per-VM heap limit. QuickJS's own limit does not
+    /// expose a refused allocation, so the allocator enforces it here and
+    /// records the first refusal as fatal.
+    size_t heap_limit, heap_used;
+    int exhausted, fatal, fatal_taken;
+    char fatal_message[FATAL_MESSAGE_MAX];
+    PendingRejection rejections[REJECTION_LIMIT];
+    size_t rejection_count;
+    size_t rejection_dropped;
+    /// Snapshot taken for the host at the end of a turn; new rejections wait
+    /// in `rejections` for the next turn.
+    JSValue report_reasons[REJECTION_LIMIT];
+    size_t report_count, report_index;
+    int closing;
 } VM;
 
 extern Ref bsh_js_dispatch(VM *, uint32_t, Ref, const Ref *, size_t);
@@ -39,8 +72,119 @@ static uint64_t clock_ms(void) {
 static int interrupted(JSContext *cx, void *opaque) {
     (void)cx;
     VM *vm = opaque;
+    if (vm->fatal || vm->exhausted) return 1;
     return vm->deadline && clock_ms() >= vm->deadline;
 }
+
+static size_t block_size(void *ptr) {
+#ifdef _WIN32
+    return _msize(ptr);
+#elif defined(__APPLE__)
+    return malloc_size(ptr);
+#else
+    return malloc_usable_size(ptr);
+#endif
+}
+
+static void format_fatal_message(VM *vm) {
+    if (vm->fatal_message[0] != '\0') return;
+    if (vm->heap_limit == 0) {
+        snprintf(vm->fatal_message, sizeof(vm->fatal_message),
+            "the script ran out of memory and was stopped. Keep large data out "
+            "of JS: load it in pages, or keep it on the native side (a server, "
+            "a native module) and hand JS only what it shows.");
+    } else if (vm->heap_limit >= (size_t)1024 * 1024) {
+        snprintf(vm->fatal_message, sizeof(vm->fatal_message),
+            "the script ran out of memory (the JS heap is limited to %zu MB) and "
+            "was stopped. Keep large data out of JS: load it in pages, or keep "
+            "it on the native side (a server, a native module) and hand JS only "
+            "what it shows.", vm->heap_limit >> 20);
+    } else {
+        snprintf(vm->fatal_message, sizeof(vm->fatal_message),
+            "the script ran out of memory (the JS heap is limited to %zu bytes) "
+            "and was stopped. Keep large data out of JS: load it in pages, or "
+            "keep it on the native side (a server, a native module) and hand JS "
+            "only what it shows.", vm->heap_limit);
+    }
+}
+
+static void mark_exhausted(VM *vm) {
+    vm->exhausted = 1;
+    format_fatal_message(vm);
+    vm->fatal = 1;
+}
+
+static int allocation_fits(VM *vm, size_t bytes) {
+    if (vm->heap_limit == 0) return 1;
+    if (bytes > vm->heap_limit || vm->heap_used > vm->heap_limit - bytes) {
+        mark_exhausted(vm);
+        return 0;
+    }
+    return 1;
+}
+
+static void *vm_malloc(void *opaque, size_t size) {
+    VM *vm = opaque;
+    if (!allocation_fits(vm, size)) return NULL;
+    void *ptr = malloc(size);
+    if (!ptr) {
+        mark_exhausted(vm);
+        return NULL;
+    }
+    vm->heap_used += block_size(ptr);
+    return ptr;
+}
+
+static void *vm_calloc(void *opaque, size_t count, size_t size) {
+    VM *vm = opaque;
+    if (count != 0 && size > SIZE_MAX / count) {
+        mark_exhausted(vm);
+        return NULL;
+    }
+    size_t total = count * size;
+    if (!allocation_fits(vm, total)) return NULL;
+    void *ptr = calloc(count, size);
+    if (!ptr) {
+        mark_exhausted(vm);
+        return NULL;
+    }
+    vm->heap_used += block_size(ptr);
+    return ptr;
+}
+
+static void vm_free(void *opaque, void *ptr) {
+    VM *vm = opaque;
+    if (!ptr) return;
+    size_t size = block_size(ptr);
+    vm->heap_used = size <= vm->heap_used ? vm->heap_used - size : 0;
+    free(ptr);
+}
+
+static void *vm_realloc(void *opaque, void *ptr, size_t size) {
+    VM *vm = opaque;
+    if (!ptr) return vm_malloc(vm, size);
+    if (size == 0) {
+        vm_free(vm, ptr);
+        return NULL;
+    }
+    size_t old = block_size(ptr);
+    if (size > old && !allocation_fits(vm, size - old)) return NULL;
+    void *next = realloc(ptr, size);
+    if (!next) {
+        mark_exhausted(vm);
+        return NULL;
+    }
+    vm->heap_used = vm->heap_used - old + block_size(next);
+    return next;
+}
+
+static size_t vm_usable_size(const void *ptr) {
+    return ptr ? block_size((void *)ptr) : 0;
+}
+
+static const JSMallocFunctions vm_allocator = {
+    vm_calloc, vm_malloc, vm_free, vm_realloc, vm_usable_size,
+};
 
 static JSValue get(VM *vm, Ref id) {
     return id < vm->count && id != EXCEPTION ? vm->refs[id] : JS_UNDEFINED;
@@ -50,13 +194,91 @@ static void ensure_exception(VM *vm) {
     if (!JS_HasException(vm->cx)) JS_ThrowOutOfMemory(vm->cx);
 }
 
+/// Installs the VM's preallocated uncatchable fatal error as the pending
+/// exception. It needs no allocation, so it still works when the heap limit
+/// is exhausted (QuickJS's own out-of-memory error can be a null value then).
+static void throw_fatal(VM *vm) {
+    if (!vm || !vm->cx) return;
+    if (vm->refs && !JS_IsUndefined(vm->refs[FATAL_ERROR])) {
+        JS_Throw(vm->cx, JS_DupValue(vm->cx, vm->refs[FATAL_ERROR]));
+    } else {
+        ensure_exception(vm);
+    }
+}
+
 static Ref fail(VM *vm) {
-    ensure_exception(vm);
+    if (vm->fatal || vm->exhausted) throw_fatal(vm);
+    else ensure_exception(vm);
     return EXCEPTION;
+}
+
+/// Whether no more JavaScript may run, setting the fatal exception.
+static int fatal_blocked(VM *vm) {
+    if (!vm->fatal && !vm->exhausted) return 0;
+    if (!vm->fatal) mark_exhausted(vm);
+    throw_fatal(vm);
+    return 1;
 }
 
 static void clear_exception(VM *vm) {
     if (JS_HasException(vm->cx)) JS_FreeValue(vm->cx, JS_GetException(vm->cx));
+}
+
+static void clear_pending_rejections(VM *vm) {
+    if (!vm || !vm->cx) return;
+    for (size_t i = 0; i < vm->rejection_count; i++) {
+        JS_FreeValue(vm->cx, vm->rejections[i].promise);
+        JS_FreeValue(vm->cx, vm->rejections[i].reason);
+    }
+    vm->rejection_count = 0;
+}
+
+static void clear_report_reasons(VM *vm) {
+    if (!vm || !vm->cx) return;
+    for (size_t i = 0; i < vm->report_count; i++) {
+        JS_FreeValue(vm->cx, vm->report_reasons[i]);
+        vm->report_reasons[i] = JS_UNDEFINED;
+    }
+    vm->report_count = 0;
+    vm->report_index = 0;
+}
+
+static void clear_rejections(VM *vm) {
+    clear_pending_rejections(vm);
+    clear_report_reasons(vm);
+}
+
+static void track_rejection(JSContext *ctx, JSValueConst promise,
+                            JSValueConst reason, bool is_handled, void *opaque) {
+    VM *vm = opaque;
+    if (!vm || vm->closing) return;
+    void *key = JS_VALUE_GET_PTR(promise);
+    if (is_handled) {
+        for (size_t i = 0; i < vm->rejection_count; i++) {
+            if (JS_VALUE_GET_PTR(vm->rejections[i].promise) == key) {
+                JS_FreeValue(ctx, vm->rejections[i].promise);
+                JS_FreeValue(ctx, vm->rejections[i].reason);
+                for (size_t j = i + 1; j < vm->rejection_count; j++)
+                    vm->rejections[j - 1] = vm->rejections[j];
+                vm->rejection_count--;
+                return;
+            }
+        }
+        return;
+    }
+    // OOM and interrupts are the host's fatal stop, not app rejections.
+    if (vm->fatal || vm->exhausted) return;
+    if (JS_IsUncatchableError(reason)) return;
+    for (size_t i = 0; i < vm->rejection_count; i++) {
+        if (JS_VALUE_GET_PTR(vm->rejections[i].promise) == key) return;
+    }
+    if (vm->rejection_count >= REJECTION_LIMIT) {
+        if (vm->rejection_dropped < UINT32_MAX) vm->rejection_dropped++;
+        return;
+    }
+    vm->rejections[vm->rejection_count].promise = JS_DupValue(ctx, promise);
+    vm->rejections[vm->rejection_count].reason = JS_DupValue(ctx, reason);
+    vm->rejection_count++;
 }
 
 static JSValue dup_ref(VM *vm, Ref id) {
@@ -69,7 +291,10 @@ static JSAtom new_atom(VM *vm, const char *s, size_t n) {
         return JS_ATOM_NULL;
     }
     JSAtom atom = JS_NewAtomLen(vm->cx, s, n);
-    if (atom == JS_ATOM_NULL) ensure_exception(vm);
+    if (atom == JS_ATOM_NULL) {
+        if (vm->fatal || vm->exhausted) throw_fatal(vm);
+        else ensure_exception(vm);
+    }
     return atom;
 }
 
@@ -82,7 +307,8 @@ static Ref hold(VM *vm, JSValue value) {
             ? js_realloc(vm->cx, vm->refs, next * sizeof(JSValue)) : NULL;
         if (!p) {
             JS_FreeValue(vm->cx, value);
-            ensure_exception(vm);
+            if (vm->fatal || vm->exhausted) throw_fatal(vm);
+            else ensure_exception(vm);
             return EXCEPTION;
         }
         vm->refs = p;
@@ -98,9 +324,12 @@ static void release(VM *vm, size_t mark) {
 
 void bsh_js_close(VM *vm) {
     if (!vm) return;
+    vm->closing = 1;
+    if (vm->rt) JS_SetHostPromiseRejectionTracker(vm->rt, NULL, NULL);
     if (vm->cx) {
         clear_exception(vm);
         release(vm, 0);
+        clear_rejections(vm);
         js_free(vm->cx, vm->refs);
         JS_FreeContext(vm->cx);
     }
@@ -111,13 +340,13 @@ void bsh_js_close(VM *vm) {
 VM *bsh_js_open(uint64_t bytes, uint64_t stack) {
     VM *vm = calloc(1, sizeof(*vm));
     if (!vm) return NULL;
-    vm->rt = JS_NewRuntime();
+    vm->heap_limit = bytes > (uint64_t)SIZE_MAX ? SIZE_MAX : (size_t)bytes;
+    format_fatal_message(vm);
+    vm->rt = JS_NewRuntime2(&vm_allocator, vm);
     if (!vm->rt) goto fail;
-    if (bytes != 0) {
-        JS_SetMemoryLimit(vm->rt, bytes > (uint64_t)SIZE_MAX ? SIZE_MAX : (size_t)bytes);
-    }
     JS_SetMaxStackSize(vm->rt, stack > (uint64_t)SIZE_MAX ? SIZE_MAX : (size_t)stack);
     JS_SetInterruptHandler(vm->rt, interrupted, vm);
+    JS_SetHostPromiseRejectionTracker(vm->rt, track_rejection, vm);
     vm->cx = JS_NewContext(vm->rt);
     if (!vm->cx) goto fail;
     JS_SetContextOpaque(vm->cx, vm);
@@ -127,10 +356,17 @@ VM *bsh_js_open(uint64_t bytes, uint64_t stack) {
     vm->capacity = 64;
     vm->refs = js_malloc(vm->cx, vm->capacity * sizeof(JSValue));
     if (!vm->refs) goto fail;
-    vm->refs[UNDEFINED] = vm->refs[EXCEPTION] = JS_UNDEFINED;
+    for (size_t i = 0; i < RESERVED; i++) vm->refs[i] = JS_UNDEFINED;
+    vm->count = RESERVED;
     vm->refs[STATE] = JS_NewObjectProto(vm->cx, JS_NULL);
     if (JS_IsException(vm->refs[STATE])) goto fail;
-    vm->count = RESERVED;
+    JSValue fatal_text = JS_NewStringLen(vm->cx, vm->fatal_message, strlen(vm->fatal_message));
+    if (JS_IsException(fatal_text)) goto fail;
+    vm->refs[FATAL_TEXT] = fatal_text;
+    JSValue fatal_error = JS_NewInternalError(vm->cx, "%s", vm->fatal_message);
+    if (JS_IsException(fatal_error)) goto fail;
+    vm->refs[FATAL_ERROR] = fatal_error;
+    if (vm->fatal || vm->exhausted) goto fail;
     return vm;
 fail:
     bsh_js_close(vm);
@@ -138,7 +374,8 @@ fail:
 }
 
 void bsh_js_begin(VM *vm, uint64_t budget_ms) {
-    clear_exception(vm);
+    if (vm->fatal || vm->exhausted) throw_fatal(vm);
+    else clear_exception(vm);
     uint64_t now = clock_ms();
     if (budget_ms == 0) {
         vm->deadline = 0;
@@ -166,6 +403,7 @@ static JSValue dispatch(JSContext *cx, JSValueConst self, int argc,
                         JSValueConst *argv, int op, JSValueConst *data) {
     (void)self;
     VM *vm = JS_GetContextOpaque(cx);
+    if (fatal_blocked(vm)) return JS_EXCEPTION;
     size_t mark = vm->count;
     Ref small[8];
     size_t count = argc > 0 ? (size_t)argc : 0;
@@ -175,7 +413,8 @@ static JSValue dispatch(JSContext *cx, JSValueConst self, int argc,
     }
     Ref *args = count <= 8 ? small : js_malloc(cx, sizeof(Ref) * count);
     if (!args) {
-        ensure_exception(vm);
+        if (vm->fatal || vm->exhausted) throw_fatal(vm);
+        else ensure_exception(vm);
         return JS_EXCEPTION;
     }
     int failed = 0;
@@ -206,12 +445,17 @@ static JSValue dispatch(JSContext *cx, JSValueConst self, int argc,
         }
     }
     if (args != small) js_free(cx, args);
+    if (vm->fatal || vm->exhausted) {
+        throw_fatal(vm);
+        out = EXCEPTION;
+    }
     JSValue result = out == EXCEPTION || JS_HasException(cx) ? JS_EXCEPTION : dup_ref(vm, out);
     release(vm, mark);
     return result;
 }
 
 Ref bsh_js_function(VM *vm, uint32_t op, Ref capture) {
+    if (fatal_blocked(vm)) return EXCEPTION;
     if (JS_HasException(vm->cx)) return EXCEPTION;
     if (op > (uint32_t)INT_MAX) {
         JS_ThrowRangeError(vm->cx, "invalid native operation");
@@ -226,6 +470,7 @@ Ref bsh_js_function(VM *vm, uint32_t op, Ref capture) {
 }
 
 Ref bsh_js_call(VM *vm, Ref fn, Ref receiver, const Ref *args, size_t count) {
+    if (fatal_blocked(vm)) return EXCEPTION;
     if (JS_HasException(vm->cx)) return EXCEPTION;
     if (count > INT32_MAX || count > SIZE_MAX / sizeof(JSValue)) {
         JS_ThrowRangeError(vm->cx, "too many arguments");
@@ -241,14 +486,21 @@ Ref bsh_js_call(VM *vm, Ref fn, Ref receiver, const Ref *args, size_t count) {
     for (size_t i = 0; i < count; i++) values[i] = get(vm, args[i]);
     JSValue result = JS_Call(vm->cx, get(vm, fn), get(vm, receiver), (int)count, values);
     if (values != small) js_free(vm->cx, values);
+    if (vm->fatal || vm->exhausted) {
+        if (!JS_IsException(result)) JS_FreeValue(vm->cx, result);
+        throw_fatal(vm);
+        return EXCEPTION;
+    }
     return hold(vm, result);
 }
 
 Ref bsh_js_object(VM *vm) {
+    if (fatal_blocked(vm)) return EXCEPTION;
     if (JS_HasException(vm->cx)) return EXCEPTION;
     return hold(vm, JS_NewObjectProto(vm->cx, JS_NULL));
 }
 Ref bsh_js_array(VM *vm) {
+    if (fatal_blocked(vm)) return EXCEPTION;
     if (JS_HasException(vm->cx)) return EXCEPTION;
     return hold(vm, JS_NewArray(vm->cx));
 }
@@ -256,6 +508,7 @@ Ref bsh_js_array(VM *vm) {
 // An app can replace Array.prototype methods and install indexed getters.
 // The private graph and operation log must never run these during a commit.
 Ref bsh_js_list(VM *vm) {
+    if (fatal_blocked(vm)) return EXCEPTION;
     if (JS_HasException(vm->cx)) return EXCEPTION;
     JSValue list = JS_NewArray(vm->cx);
     if (!JS_IsException(list) && JS_SetPrototype(vm->cx, list, JS_NULL) <= 0) {
@@ -265,22 +518,30 @@ Ref bsh_js_list(VM *vm) {
     return hold(vm, list);
 }
 void bsh_js_truncate(VM *vm, Ref list, uint32_t length) {
+    if (fatal_blocked(vm)) return;
     if (JS_HasException(vm->cx)) return;
-    if (JS_SetLength(vm->cx, get(vm, list), (int64_t)length) <= 0) ensure_exception(vm);
+    if (JS_SetLength(vm->cx, get(vm, list), (int64_t)length) <= 0) {
+        if (vm->fatal || vm->exhausted) throw_fatal(vm);
+        else ensure_exception(vm);
+    }
 }
 Ref bsh_js_global(VM *vm) {
+    if (fatal_blocked(vm)) return EXCEPTION;
     if (JS_HasException(vm->cx)) return EXCEPTION;
     return hold(vm, JS_GetGlobalObject(vm->cx));
 }
 Ref bsh_js_number(VM *vm, double n) {
+    if (fatal_blocked(vm)) return EXCEPTION;
     if (JS_HasException(vm->cx)) return EXCEPTION;
     return hold(vm, JS_NewFloat64(vm->cx, n));
 }
 Ref bsh_js_bool(VM *vm, uint32_t b) {
+    if (fatal_blocked(vm)) return EXCEPTION;
     if (JS_HasException(vm->cx)) return EXCEPTION;
     return hold(vm, JS_NewBool(vm->cx, b != 0));
 }
 Ref bsh_js_string(VM *vm, const char *s, size_t n) {
+    if (fatal_blocked(vm)) return EXCEPTION;
     if (JS_HasException(vm->cx)) return EXCEPTION;
     if (n != 0 && !s) {
         JS_ThrowTypeError(vm->cx, "missing string");
@@ -290,6 +551,7 @@ Ref bsh_js_string(VM *vm, const char *s, size_t n) {
 }
 
 Ref bsh_js_node(VM *vm, uint32_t id) {
+    if (fatal_blocked(vm)) return EXCEPTION;
     if (JS_HasException(vm->cx)) return EXCEPTION;
     JSValue v = JS_NewObjectClass(vm->cx, vm->node);
     if (!JS_IsException(v)) {
@@ -298,17 +560,32 @@ Ref bsh_js_node(VM *vm, uint32_t id) {
     return hold(vm, v);
 }
 uint32_t bsh_js_node_id(VM *vm, Ref v) {
+    if (fatal_blocked(vm)) return 0;
     if (JS_HasException(vm->cx)) return 0;
     return (uint32_t)(uintptr_t)JS_GetOpaque(get(vm, v), vm->node);
 }
 
 Ref bsh_js_to_string(VM *vm, Ref v) {
+    if (vm->fatal || vm->exhausted) return FATAL_TEXT;
     if (JS_HasException(vm->cx)) return EXCEPTION;
-    return hold(vm, JS_ToString(vm->cx, get(vm, v)));
+    JSValue string = JS_ToString(vm->cx, get(vm, v));
+    if (vm->fatal || vm->exhausted) {
+        if (!JS_IsException(string)) JS_FreeValue(vm->cx, string);
+        throw_fatal(vm);
+        return EXCEPTION;
+    }
+    return hold(vm, string);
 }
 
 // A short string fits the caller's inline buffer. Longer strings report their size.
 size_t bsh_js_utf8(VM *vm, Ref v, char *out, size_t n) {
+    if (vm->fatal || vm->exhausted) {
+        if (v == FATAL_TEXT || (vm->refs && v < vm->count && !JS_IsString(get(vm, v)))) {
+            size_t len = strlen(vm->fatal_message);
+            if (len <= n && len && out) memcpy(out, vm->fatal_message, len);
+            return len;
+        }
+    }
     if (JS_HasException(vm->cx)) return 0;
     size_t len = 0;
     const char *s = JS_ToCStringLen(vm->cx, &len, get(vm, v));
@@ -319,15 +596,31 @@ size_t bsh_js_utf8(VM *vm, Ref v, char *out, size_t n) {
 }
 
 double bsh_js_numeric(VM *vm, Ref id) {
+    if (fatal_blocked(vm)) return 0;
     if (JS_HasException(vm->cx)) return 0;
     double n = 0;
-    if (JS_ToFloat64(vm->cx, &n, get(vm, id)) < 0) return 0;
+    if (JS_ToFloat64(vm->cx, &n, get(vm, id)) < 0) {
+        if (vm->fatal || vm->exhausted) throw_fatal(vm);
+        return 0;
+    }
+    if (vm->fatal || vm->exhausted) {
+        throw_fatal(vm);
+        return 0;
+    }
     return n;
 }
 uint32_t bsh_js_index(VM *vm, Ref id) {
+    if (fatal_blocked(vm)) return 0;
     if (JS_HasException(vm->cx)) return 0;
     double n = 0;
-    if (JS_ToFloat64(vm->cx, &n, get(vm, id)) < 0) return 0;
+    if (JS_ToFloat64(vm->cx, &n, get(vm, id)) < 0) {
+        if (vm->fatal || vm->exhausted) throw_fatal(vm);
+        return 0;
+    }
+    if (vm->fatal || vm->exhausted) {
+        throw_fatal(vm);
+        return 0;
+    }
     if (!(n >= 0.0 && n <= (double)UINT32_MAX)) {
         JS_ThrowTypeError(vm->cx, "index is out of range");
         return 0;
@@ -335,16 +628,19 @@ uint32_t bsh_js_index(VM *vm, Ref id) {
     return (uint32_t)n;
 }
 int32_t bsh_js_truthy(VM *vm, Ref id) {
+    if (fatal_blocked(vm)) return 0;
     if (JS_HasException(vm->cx)) return 0;
     int r = JS_ToBool(vm->cx, get(vm, id));
     return r < 0 ? 0 : r;
 }
 uint32_t bsh_js_equal(VM *vm, Ref a, Ref b) {
+    if (fatal_blocked(vm)) return 0;
     if (JS_HasException(vm->cx)) return 0;
     return JS_IsStrictEqual(vm->cx, get(vm, a), get(vm, b));
 }
 uint32_t bsh_js_kind(VM *vm, Ref id) {
-    if (JS_HasException(vm->cx)) return 0;
+    // Value inspection is pure and remains available to read the fatal error.
+    if (JS_HasException(vm->cx) && !vm->fatal && !vm->exhausted) return 0;
     JSValue v = get(vm, id);
     if (JS_IsUndefined(v) || JS_IsNull(v)) return 0;
     if (JS_IsBool(v)) return 1;
@@ -356,35 +652,53 @@ uint32_t bsh_js_kind(VM *vm, Ref id) {
 }
 
 Ref bsh_js_get(VM *vm, Ref obj, const char *s, size_t n) {
+    if (fatal_blocked(vm)) return EXCEPTION;
     if (JS_HasException(vm->cx)) return EXCEPTION;
     JSAtom key = new_atom(vm, s, n);
     if (!key) return fail(vm);
     JSValue result = JS_GetProperty(vm->cx, get(vm, obj), key);
     JS_FreeAtom(vm->cx, key);
+    if (vm->fatal || vm->exhausted) {
+        if (!JS_IsException(result)) JS_FreeValue(vm->cx, result);
+        throw_fatal(vm);
+        return EXCEPTION;
+    }
     return hold(vm, result);
 }
 
 void bsh_js_set(VM *vm, Ref obj, const char *s, size_t n, Ref v) {
+    if (fatal_blocked(vm)) return;
     if (JS_HasException(vm->cx)) return;
     JSAtom key = new_atom(vm, s, n);
     if (!key) return;
     int r = JS_DefinePropertyValue(vm->cx, get(vm, obj), key, dup_ref(vm, v),
                                    JS_PROP_C_W_E | JS_PROP_THROW);
     JS_FreeAtom(vm->cx, key);
-    if (r <= 0) ensure_exception(vm);
+    if (vm->fatal || vm->exhausted) throw_fatal(vm);
+    else if (r <= 0) ensure_exception(vm);
 }
 
 Ref bsh_js_at(VM *vm, Ref obj, uint32_t i) {
+    if (fatal_blocked(vm)) return EXCEPTION;
     if (JS_HasException(vm->cx)) return EXCEPTION;
-    return hold(vm, JS_GetPropertyUint32(vm->cx, get(vm, obj), i));
+    JSValue result = JS_GetPropertyUint32(vm->cx, get(vm, obj), i);
+    if (vm->fatal || vm->exhausted) {
+        if (!JS_IsException(result)) JS_FreeValue(vm->cx, result);
+        throw_fatal(vm);
+        return EXCEPTION;
+    }
+    return hold(vm, result);
 }
 void bsh_js_put(VM *vm, Ref obj, uint32_t i, Ref v) {
+    if (fatal_blocked(vm)) return;
     if (JS_HasException(vm->cx)) return;
     int r = JS_DefinePropertyValueUint32(vm->cx, get(vm, obj), i, dup_ref(vm, v),
                                          JS_PROP_C_W_E | JS_PROP_THROW);
-    if (r <= 0) ensure_exception(vm);
+    if (vm->fatal || vm->exhausted) throw_fatal(vm);
+    else if (r <= 0) ensure_exception(vm);
 }
 Ref bsh_js_keys(VM *vm, Ref obj) {
+    if (fatal_blocked(vm)) return EXCEPTION;
     if (JS_HasException(vm->cx)) return EXCEPTION;
     JSPropertyEnum *names = NULL;
     uint32_t count = 0;
@@ -403,17 +717,23 @@ Ref bsh_js_keys(VM *vm, Ref obj) {
         }
     }
     JS_FreePropertyEnum(vm->cx, names, count);
-    if (!ok) {
+    if (!ok || vm->fatal || vm->exhausted) {
         if (!JS_IsException(keys)) JS_FreeValue(vm->cx, keys);
         return fail(vm);
     }
     return hold(vm, keys);
 }
 uint32_t bsh_js_length(VM *vm, Ref arr) {
+    if (fatal_blocked(vm)) return 0;
     if (JS_HasException(vm->cx)) return 0;
     int64_t n = 0;
     if (JS_GetLength(vm->cx, get(vm, arr), &n) < 0) {
-        ensure_exception(vm);
+        if (vm->fatal || vm->exhausted) throw_fatal(vm);
+        else ensure_exception(vm);
+        return 0;
+    }
+    if (vm->fatal || vm->exhausted) {
+        throw_fatal(vm);
         return 0;
     }
     if (n < 0 || n > UINT32_MAX) {
@@ -425,6 +745,7 @@ uint32_t bsh_js_length(VM *vm, Ref arr) {
 
 static int init_module(JSContext *cx, JSModuleDef *m) {
     VM *vm = JS_GetContextOpaque(cx);
+    if (fatal_blocked(vm)) return -1;
     JSValue exports = JS_GetModulePrivateValue(cx, m);
     if (JS_IsException(exports)) return -1;
     JSPropertyEnum *names = NULL;
@@ -451,12 +772,17 @@ static int init_module(JSContext *cx, JSModuleDef *m) {
         JS_FreePropertyEnum(cx, names, count);
     }
     JS_FreeValue(cx, exports);
+    if (vm->fatal || vm->exhausted) {
+        throw_fatal(vm);
+        return -1;
+    }
     if (status < 0 && !JS_HasException(cx)) JS_ThrowOutOfMemory(cx);
     return status;
 }
 
 void bsh_js_module(VM *vm, const char *name, Ref exports) {
     JSContext *cx = vm->cx;
+    if (fatal_blocked(vm)) return;
     if (JS_HasException(cx)) return;
     if (!name) {
         JS_ThrowTypeError(cx, "module name is missing");
@@ -475,13 +801,15 @@ void bsh_js_module(VM *vm, const char *name, Ref exports) {
     uint32_t count = 0;
     if (JS_GetOwnPropertyNames(cx, &names, &count, value,
                                JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) < 0) {
-        ensure_exception(vm);
+        if (vm->fatal || vm->exhausted) throw_fatal(vm);
+        else ensure_exception(vm);
         return;
     }
     JSModuleDef *m = JS_NewCModule(cx, name, init_module);
     if (!m) {
         JS_FreePropertyEnum(cx, names, count);
-        ensure_exception(vm);
+        if (vm->fatal || vm->exhausted) throw_fatal(vm);
+        else ensure_exception(vm);
         return;
     }
     JS_SetModulePrivateValue(cx, m, JS_DupValue(cx, value));
@@ -497,10 +825,15 @@ void bsh_js_module(VM *vm, const char *name, Ref exports) {
         if (status < 0) break;
     }
     JS_FreePropertyEnum(cx, names, count);
+    if (vm->fatal || vm->exhausted) {
+        throw_fatal(vm);
+        return;
+    }
     if (status < 0 && !JS_HasException(cx)) JS_ThrowOutOfMemory(cx);
 }
 
 Ref bsh_js_eval(VM *vm, const char *s, size_t len) {
+    if (fatal_blocked(vm)) return EXCEPTION;
     if (JS_HasException(vm->cx)) return EXCEPTION;
     if (len == SIZE_MAX) {
         JS_ThrowRangeError(vm->cx, "source is too large");
@@ -517,26 +850,48 @@ Ref bsh_js_eval(VM *vm, const char *s, size_t len) {
     source[len] = 0;
     JSValue result = JS_Eval(vm->cx, source, len, "bundle.js", JS_EVAL_TYPE_MODULE);
     js_free(vm->cx, source);
+    if (vm->fatal || vm->exhausted) {
+        if (!JS_IsException(result)) JS_FreeValue(vm->cx, result);
+        throw_fatal(vm);
+        return EXCEPTION;
+    }
     return hold(vm, result);
 }
 
 int32_t bsh_js_jobs(VM *vm, Ref result) {
     JSContext *cx = NULL;
+    if (fatal_blocked(vm)) return -1;
     if (JS_HasException(vm->cx)) return -1;
     while (JS_IsJobPending(vm->rt)) {
+        if (vm->fatal || vm->exhausted) {
+            throw_fatal(vm);
+            return -1;
+        }
         if (interrupted(vm->cx, vm)) {
             JS_ThrowInternalError(vm->cx, "job deadline exceeded");
             return -1;
         }
         int r = JS_ExecutePendingJob(vm->rt, &cx);
         if (r < 0) {
-            ensure_exception(vm);
+            if (vm->fatal || vm->exhausted) throw_fatal(vm);
+            else ensure_exception(vm);
             return -1;
         }
         if (r == 0) break;
+        if (vm->fatal || vm->exhausted) {
+            throw_fatal(vm);
+            return -1;
+        }
+    }
+    if (vm->fatal || vm->exhausted) {
+        throw_fatal(vm);
+        return -1;
     }
     JSValue v = get(vm, result);
     if (JS_IsPromise(v) && JS_PromiseState(vm->cx, v) == JS_PROMISE_REJECTED) {
+        // The caller reports a returned promise's rejection as this turn's
+        // exception; marking it handled keeps it out of detached reports.
+        JS_PromiseMarkAsHandled(vm->cx, v);
         JS_Throw(vm->cx, JS_PromiseResult(vm->cx, v));
         return -1;
     }
@@ -544,21 +899,27 @@ int32_t bsh_js_jobs(VM *vm, Ref result) {
 }
 
 Ref bsh_js_raise(VM *vm, const char *s, size_t n) {
+    if (fatal_blocked(vm)) return EXCEPTION;
     if (!JS_HasException(vm->cx)) {
         if (n != 0 && !s) {
             JS_ThrowTypeError(vm->cx, "missing error message");
             return EXCEPTION;
         }
         JSValue msg = JS_NewStringLen(vm->cx, s, n);
-        if (JS_IsException(msg)) return EXCEPTION;
+        if (JS_IsException(msg)) {
+            if (vm->fatal || vm->exhausted) throw_fatal(vm);
+            return EXCEPTION;
+        }
         JSValue err = JS_NewTypeError(vm->cx, "%s", "");
         if (JS_IsException(err)) {
             JS_FreeValue(vm->cx, msg);
+            if (vm->fatal || vm->exhausted) throw_fatal(vm);
             return EXCEPTION;
         }
         if (JS_SetPropertyStr(vm->cx, err, "message", msg) <= 0) {
             JS_FreeValue(vm->cx, err);
-            ensure_exception(vm);
+            if (vm->fatal || vm->exhausted) throw_fatal(vm);
+            else ensure_exception(vm);
             return EXCEPTION;
         }
         JS_Throw(vm->cx, err);
@@ -566,6 +927,7 @@ Ref bsh_js_raise(VM *vm, const char *s, size_t n) {
     return EXCEPTION;
 }
 Ref bsh_js_throw(VM *vm, Ref error) {
+    if (fatal_blocked(vm)) return EXCEPTION;
     if (error == EXCEPTION || error >= vm->count) {
         JS_ThrowTypeError(vm->cx, "invalid exception value");
         return EXCEPTION;
@@ -573,8 +935,149 @@ Ref bsh_js_throw(VM *vm, Ref error) {
     JS_Throw(vm->cx, dup_ref(vm, error));
     return EXCEPTION;
 }
-uint32_t bsh_js_failed(VM *vm) { return JS_HasException(vm->cx); }
+uint32_t bsh_js_failed(VM *vm) {
+    return JS_HasException(vm->cx);
+}
 Ref bsh_js_error(VM *vm) {
+    if (vm->fatal || vm->exhausted) {
+        if (JS_HasException(vm->cx)) JS_FreeValue(vm->cx, JS_GetException(vm->cx));
+        return FATAL_ERROR;
+    }
     if (!JS_HasException(vm->cx)) return UNDEFINED;
     return hold(vm, JS_GetException(vm->cx));
+}
+
+uint32_t bsh_js_fatal(VM *vm) {
+    return vm && (vm->fatal || vm->exhausted) ? 1 : 0;
+}
+
+uint32_t bsh_js_take_fatal(VM *vm) {
+    if (!vm || (!vm->fatal && !vm->exhausted) || vm->fatal_taken) return 0;
+    vm->fatal_taken = 1;
+    return 1;
+}
+
+size_t bsh_js_fatal_message(VM *vm, char *out, size_t n) {
+    if (!vm || (!vm->fatal && !vm->exhausted)) return 0;
+    size_t len = strlen(vm->fatal_message);
+    if (len <= n && len && out) memcpy(out, vm->fatal_message, len);
+    return len;
+}
+
+uint32_t bsh_js_pending_rejections(VM *vm) {
+    return vm ? (uint32_t)vm->rejection_count : 0;
+}
+
+uint32_t bsh_js_rejection_dropped(VM *vm) {
+    return vm ? (uint32_t)vm->rejection_dropped : 0;
+}
+
+void bsh_js_clear_rejections(VM *vm) {
+    if (!vm || !vm->cx) return;
+    clear_rejections(vm);
+}
+
+uint32_t bsh_js_take_rejections(VM *vm) {
+    if (!vm || !vm->cx) return 0;
+    clear_report_reasons(vm);
+    if (vm->fatal || vm->exhausted) {
+        clear_pending_rejections(vm);
+        return 0;
+    }
+    uint32_t count = 0;
+    for (size_t i = 0; i < vm->rejection_count; i++) {
+        JS_FreeValue(vm->cx, vm->rejections[i].promise);
+        vm->report_reasons[count++] = vm->rejections[i].reason;
+    }
+    vm->rejection_count = 0;
+    vm->report_count = count;
+    vm->report_index = 0;
+    return count;
+}
+
+Ref bsh_js_next_rejection(VM *vm) {
+    if (!vm || !vm->cx) return UNDEFINED;
+    if (vm->fatal || vm->exhausted) {
+        clear_rejections(vm);
+        return UNDEFINED;
+    }
+    if (vm->report_index >= vm->report_count) {
+        vm->report_count = 0;
+        vm->report_index = 0;
+        return UNDEFINED;
+    }
+    JSValue reason = vm->report_reasons[vm->report_index];
+    vm->report_reasons[vm->report_index] = JS_UNDEFINED;
+    vm->report_index++;
+    if (vm->report_index == vm->report_count) {
+        vm->report_count = 0;
+        vm->report_index = 0;
+    }
+    return hold(vm, reason);
+}
+
+static void free_descriptor(VM *vm, JSPropertyDescriptor *desc) {
+    JS_FreeValue(vm->cx, desc->value);
+    JS_FreeValue(vm->cx, desc->getter);
+    JS_FreeValue(vm->cx, desc->setter);
+    desc->value = desc->getter = desc->setter = JS_UNDEFINED;
+}
+
+/// Own property descriptor shaped like `Object.getOwnPropertyDescriptor`, but
+/// read through QuickJS directly instead of an app-replaceable global. A
+/// Proxy's trap still runs, and a missing property returns `undefined`.
+Ref bsh_js_own_descriptor(VM *vm, Ref obj, Ref key) {
+    if (fatal_blocked(vm)) return EXCEPTION;
+    if (JS_HasException(vm->cx)) return EXCEPTION;
+    JSAtom atom = JS_ValueToAtom(vm->cx, get(vm, key));
+    if (!atom) return fail(vm);
+    JSPropertyDescriptor desc;
+    desc.flags = 0;
+    desc.value = desc.getter = desc.setter = JS_UNDEFINED;
+    int found = JS_GetOwnProperty(vm->cx, &desc, get(vm, obj), atom);
+    JS_FreeAtom(vm->cx, atom);
+    if (found < 0) return fail(vm);
+    if (found == 0) return UNDEFINED;
+    if (fatal_blocked(vm)) {
+        free_descriptor(vm, &desc);
+        return EXCEPTION;
+    }
+    JSValue out = JS_NewObject(vm->cx);
+    if (JS_IsException(out)) {
+        free_descriptor(vm, &desc);
+        return fail(vm);
+    }
+    int accessor = (desc.flags & (JS_PROP_GETSET | JS_PROP_HAS_GET | JS_PROP_HAS_SET)) != 0;
+    int ok = 1;
+    if (accessor) {
+        JSValue getter = desc.getter;
+        desc.getter = JS_UNDEFINED;
+        if (JS_DefinePropertyValueStr(vm->cx, out, "get", getter, JS_PROP_C_W_E) <= 0) ok = 0;
+        if (ok) {
+            JSValue setter = desc.setter;
+            desc.setter = JS_UNDEFINED;
+            if (JS_DefinePropertyValueStr(vm->cx, out, "set", setter, JS_PROP_C_W_E) <= 0) ok = 0;
+        }
+    } else if (ok) {
+        JSValue value = desc.value;
+        desc.value = JS_UNDEFINED;
+        if (JS_DefinePropertyValueStr(vm->cx, out, "value", value, JS_PROP_C_W_E) <= 0) ok = 0;
+        if (ok && JS_DefinePropertyValueStr(vm->cx, out, "writable",
+                JS_NewBool(vm->cx, (desc.flags & JS_PROP_WRITABLE) != 0), JS_PROP_C_W_E) <= 0) ok = 0;
+    }
+    if (ok && JS_DefinePropertyValueStr(vm->cx, out, "enumerable",
+            JS_NewBool(vm->cx, (desc.flags & JS_PROP_ENUMERABLE) != 0), JS_PROP_C_W_E) <= 0) ok = 0;
+    if (ok && JS_DefinePropertyValueStr(vm->cx, out, "configurable",
+            JS_NewBool(vm->cx, (desc.flags & JS_PROP_CONFIGURABLE) != 0), JS_PROP_C_W_E) <= 0) ok = 0;
+    free_descriptor(vm, &desc);
+    if (vm->fatal || vm->exhausted) {
+        JS_FreeValue(vm->cx, out);
+        throw_fatal(vm);
+        return EXCEPTION;
+    }
+    if (!ok) {
+        JS_FreeValue(vm->cx, out);
+        return fail(vm);
+    }
+    return hold(vm, out);
 }
