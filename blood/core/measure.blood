@@ -548,8 +548,11 @@ priv fn flow(value: Prepared, max_width: Option<f32>) -> FlowResult {
 }
 
 /// One line of laid-out text, in the content box with y down.
-@derive(Copy, Eq, Show, std.Default)
+@derive(Eq, Show, std.Default)
 pub struct Line {
+    /// Its characters (empty in the engine's layout until `Geometry.lines`
+    /// fills them).
+    pub text: str = ""
     /// Start offset in the text (UTF-16 units, inclusive).
     pub start: u32 = 0
     /// End offset (UTF-16 units, exclusive).
@@ -604,10 +607,11 @@ pub fn TextPosition.line(value: TextPosition, lines: [Line]) -> Option<u64> {
     let count = lines.len()
     let i: u64 = 0
     while i < count {
-        let line = lines[i]
+        let start = lines[i].start
+        let end = lines[i].end
         let holds = match value.affinity {
-            .Upstream => line.start < offset && offset <= line.end,
-            .Downstream => line.start <= offset && offset < line.end,
+            .Upstream => start < offset && offset <= end,
+            .Downstream => start <= offset && offset < end,
         }
         if holds { return .Some(i) }
         i += 1
@@ -708,7 +712,7 @@ pub fn Prepared.layout(value: Prepared, frame: bsh.geometry.Size) -> Layout {
 
 /// The layout's lines: the headless engine reports the whole text as one line.
 pub fn Layout.lines(value: Layout) -> Vec<Line> {
-    let out: Vec<Line> = [value.line]
+    let out: Vec<Line> = [value.line.clone()]
     out
 }
 
@@ -850,73 +854,52 @@ priv fn is_mandatory(c: u32) -> bool {
         || c == 0x2028 || c == 0x2029
 }
 
-/// UTF-16 units of a mandatory separator ending at `end` in `text`.
-priv fn ending_units(text: str, end: u32) -> u32 {
-    if end == 0 {
-        return 0
+/// Whether `text` ends in a mandatory line separator.
+priv fn ends_with_mandatory(text: str) -> bool {
+    if text.is_empty() {
+        return false
     }
-    let units: u32 = 0
-    let prev: u32 = 0
-    let last: u32 = 0
-    let reached = false
-    for c: u32 in text.chars() {
-        let width: u32 = if c > 0xffff { 2 } else { 1 }
-        if width > end - units {
-            break
-        }
-        prev = last
-        last = c
-        units += width
-        if units == end {
-            reached = true
-            break
-        }
-    }
-    if !reached {
-        return 0
-    }
-    if last == '\n' && prev == '\r' {
-        return 2
-    }
-    if is_mandatory(last) { 1 } else { 0 }
+    let at = std.text.floor_char_boundary(text, text.len() - 1)
+    let decoded = std.text.decode_char(text, at)
+    let c: u32 = decoded.c
+    is_mandatory(c)
 }
 
-/// The caret edges of `lines[index]` and what ends it, reading source text
-/// for mandatory separators at the line's end.
-pub fn line_boundary(lines: [Line], index: u64, text: str) -> Option<LineBoundary> {
+/// The caret edges of `lines[index]` and what ends it, using each line's
+/// own text for a mandatory separator at its end.
+pub fn line_boundary(lines: [Line], index: u64) -> Option<LineBoundary> {
     if index >= lines.len() {
         return .None
     }
-    let line = lines[index]
-    let next: Option<Line> =
-        if index + 1 < lines.len() { .Some(lines[index + 1]) } else { .None }
-    let included = ending_units(text, line.end)
-    let after: u32 = match next {
-        .Some(n) => n.start,
-        .None => line.end,
+    let line_start = lines[index].start
+    let line_end = lines[index].end
+    let has_next = index + 1 < lines.len()
+    let after = if has_next { lines[index + 1].start } else { line_end }
+    let included = if lines[index].text.ends_with("\r\n") {
+        2
+    } else if ends_with_mandatory(lines[index].text) {
+        1
+    } else {
+        0
     }
-    let fallback = if line.end > line.start { line.end } else { line.start }
-    let end = fallback
+    let end = if line_end > line_start { line_end } else { line_start }
     let kind = LineBreak.End
-    if line.end >= included {
-        let candidate = line.end - included
-        if candidate >= line.start && after >= line.end {
+    if line_end >= included {
+        let candidate = line_end - included
+        if candidate >= line_start && after >= line_end {
             let diff = after - candidate
             if diff == 0 {
                 end = candidate
-                kind = match next {
-                    .Some(_) => LineBreak.Soft,
-                    .None => LineBreak.End,
-                }
+                kind = if has_next { LineBreak.Soft } else { LineBreak.End }
             } else if diff == 1 || diff == 2 {
                 end = candidate
                 kind = LineBreak.Hard(diff)
             }
         }
     }
-    let affinity = if end == line.start { Affinity.Downstream } else { Affinity.Upstream }
+    let affinity = if end == line_start { Affinity.Downstream } else { Affinity.Upstream }
     .Some(LineBoundary {
-        start: TextPosition.new(line.start, Affinity.Downstream),
+        start: TextPosition.new(line_start, Affinity.Downstream),
         end: TextPosition.new(end, affinity),
         kind: kind,
     })
@@ -936,16 +919,78 @@ priv fn sort_u32(mut values: Vec<u32>) {
     }
 }
 
+/// The index of the first sorted spacer at or after `offset`.
+priv fn spacer_lower_bound(spacers: [u32], offset: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = spacers.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if spacers[mid] < offset {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// The source offset of laid-out offset `offset` (synthetic spacers removed).
+priv fn source_offset(spacers: [u32], offset: u32) -> u32 {
+    let before = spacer_lower_bound(spacers, offset).to_u32()
+    if offset > before { offset - before } else { 0 }
+}
+
+/// The line's characters from laid-out `text`: drop only characters at
+/// synthetic spacer offsets that are padding placeholders or their glue,
+/// preserving real attachment placeholders, word joiners and astral text.
+priv fn laid_line_text(text: str, spacers: [u32], start: u32, end: u32) -> str {
+    let out: str = ""
+    if start >= end {
+        return out
+    }
+    let units = std.utf16.utf8_to_utf16(text)
+    let from = std.num.min(start.to_u64(), units.len())
+    let to = std.num.min(end.to_u64(), units.len())
+    if from >= to {
+        return out
+    }
+    let raw = units.view_of()
+    let decoded = std.utf16.utf16_to_utf8_lossy(raw[from..to])
+    let first = spacer_lower_bound(spacers, start)
+    if first >= spacers.len() || spacers[first] >= end {
+        return decoded
+    }
+    let next_spacer = first
+    let at = start
+    for c: u32 in decoded.chars() {
+        while next_spacer < spacers.len() && spacers[next_spacer] < at {
+            next_spacer += 1
+        }
+        let spacer_here =
+            next_spacer < spacers.len() && spacers[next_spacer] == at
+        let synthetic = spacer_here && (c == ATTACHMENT_CHAR || c == PADDING_GLUE)
+        if synthetic {
+            next_spacer += 1
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+        at += if c > 0xffff { 2 } else { 1 }
+    }
+    out
+}
+
 /// The geometry of a laid-out text with synthetic padding placeholders
 /// removed from its offsets.
 pub struct Geometry {
-    priv text: str
     priv layout: Layout
     priv spacers: Vec<u32>
+    priv lines: Vec<Line>
 }
 
-/// Wraps a layout with the source text and its synthetic spacer offsets
-/// (laid-out UTF-16 offsets of span-padding placeholders).
+/// Wraps a layout with its laid-out text and synthetic spacer offsets
+/// (laid-out UTF-16 offsets of span-padding placeholders and their glue).
+/// The text may contain those synthetic characters; lines strip only the
+/// characters at spacer offsets that are placeholders or padding glue.
 pub fn Geometry.new(text: str, layout: Layout, spacers: Vec<u32>) -> Geometry {
     let sorted = spacers.clone()
     sort_u32(mut sorted)
@@ -955,19 +1000,26 @@ pub fn Geometry.new(text: str, layout: Layout, spacers: Vec<u32>) -> Geometry {
             unique.push(s)
         }
     }
+    let lines: Vec<Line> = []
+    let engine_lines = layout.lines()
+    for original in move engine_lines {
+        let start = original.start
+        let end = original.end
+        let line = original
+        line.text = laid_line_text(text, unique, start, end)
+        line.start = source_offset(unique, start)
+        line.end = source_offset(unique, end)
+        lines.push(line)
+    }
     Geometry {
-        text: text.clone(),
         layout: layout.clone(),
         spacers: unique,
+        lines: lines,
     }
 }
 
 priv fn Geometry.to_source(value: Geometry, offset: u32) -> u32 {
-    let before: u32 = 0
-    for s in value.spacers {
-        if s < offset { before += 1 } else { break }
-    }
-    if offset > before { offset - before } else { 0 }
+    source_offset(value.spacers, offset)
 }
 
 priv fn Geometry.to_laid(value: Geometry, offset: u32, upstream: bool) -> u32 {
@@ -982,22 +1034,15 @@ priv fn Geometry.to_laid(value: Geometry, offset: u32, upstream: bool) -> u32 {
     out
 }
 
-/// Its lines in source offsets (synthetic spacers removed).
+/// Its lines in source offsets (synthetic spacers removed), with their
+/// actual text.
 pub fn Geometry.lines(value: Geometry) -> Vec<Line> {
-    let out: Vec<Line> = []
-    for original in value.layout.lines() {
-        let line = original
-        line.start = value.to_source(line.start)
-        line.end = value.to_source(line.end)
-        out.push(line)
-    }
-    out
+    value.lines.clone()
 }
 
 /// The caret edges of line `index` and what ends it, in source offsets.
 pub fn Geometry.line_boundary(value: Geometry, index: u64) -> Option<LineBoundary> {
-    let lines = value.lines()
-    line_boundary(lines, index, value.text)
+    line_boundary(value.lines, index)
 }
 
 /// The caret position nearest `point`, in source offsets.
@@ -1048,6 +1093,12 @@ priv fn test_line(start: u32, end: u32, y: f32) -> Line {
         cap_height: 0.0,
         x_height: 0.0,
     }
+}
+
+priv fn text_line(start: u32, end: u32, text: str, y: f32) -> Line {
+    let out = test_line(start, end, y)
+    out.text = text.clone()
+    out
 }
 
 test "plain text measures with approximate advance and default line height" {
@@ -1205,8 +1256,11 @@ test "attachments keep their widths, wrap, align and report positions" {
 }
 
 test "line boundaries classify soft, hard and end breaks" {
-    let lines = [test_line(0, 2, 0.0), test_line(2, 4, 20.0)]
-    let hard = line_boundary(lines, 0, "a\nbc")
+    let lines = [
+        text_line(0, 2, "a\n", 0.0),
+        text_line(2, 4, "bc", 20.0),
+    ]
+    let hard = line_boundary(lines, 0)
     match hard {
         .Some(boundary) => {
             assert boundary.start.offset == 0
@@ -1215,7 +1269,7 @@ test "line boundaries classify soft, hard and end breaks" {
         }
         .None => assert false,
     }
-    match line_boundary(lines, 1, "a\nbc") {
+    match line_boundary(lines, 1) {
         .Some(boundary) => {
             assert boundary.start.offset == 2
             assert boundary.end.offset == 4
@@ -1224,15 +1278,80 @@ test "line boundaries classify soft, hard and end breaks" {
         .None => assert false,
     }
 
-    let soft_lines = [test_line(0, 2, 0.0), test_line(2, 4, 20.0)]
-    match line_boundary(soft_lines, 0, "abcd") {
+    let soft_lines = [
+        text_line(0, 2, "ab", 0.0),
+        text_line(2, 4, "cd", 20.0),
+    ]
+    match line_boundary(soft_lines, 0) {
         .Some(boundary) => {
             assert boundary.end.offset == 2
             assert boundary.kind == LineBreak.Soft
         }
         .None => assert false,
     }
-    assert line_boundary(soft_lines, 2, "abcd").is_none()
+    assert line_boundary(soft_lines, 2).is_none()
+
+    let gap_crlf = [
+        text_line(0, 1, "a", 0.0),
+        text_line(3, 4, "b", 20.0),
+    ]
+    match line_boundary(gap_crlf, 0) {
+        .Some(boundary) => {
+            assert boundary.start.offset == 0
+            assert boundary.end.offset == 1
+            assert boundary.end.affinity == Affinity.Upstream
+            assert boundary.kind == LineBreak.Hard(2)
+        }
+        .None => assert false,
+    }
+    let included_crlf = [
+        text_line(0, 3, "a\r\n", 0.0),
+        text_line(3, 4, "b", 20.0),
+    ]
+    match line_boundary(included_crlf, 0) {
+        .Some(boundary) => {
+            assert boundary.end.offset == 1
+            assert boundary.kind == LineBreak.Hard(2)
+        }
+        .None => assert false,
+    }
+    let unicode_line = [text_line(0, 2, "a\u{2028}", 0.0)]
+    match line_boundary(unicode_line, 0) {
+        .Some(boundary) => {
+            assert boundary.end.offset == 1
+            assert boundary.kind == LineBreak.Hard(1)
+        }
+        .None => assert false,
+    }
+    let empty = [text_line(0, 0, "", 0.0)]
+    match line_boundary(empty, 0) {
+        .Some(boundary) => {
+            assert boundary.start.offset == 0
+            assert boundary.start.affinity == Affinity.Downstream
+            assert boundary.end.offset == 0
+            assert boundary.end.affinity == Affinity.Downstream
+            assert boundary.kind == LineBreak.End
+        }
+        .None => assert false,
+    }
+    let only_separator = [text_line(0, 1, "\n", 0.0)]
+    match line_boundary(only_separator, 0) {
+        .Some(boundary) => {
+            assert boundary.end.offset == 0
+            assert boundary.end.affinity == Affinity.Downstream
+            assert boundary.kind == LineBreak.Hard(1)
+        }
+        .None => assert false,
+    }
+    let short = [text_line(2, 3, "\r\n", 0.0)]
+    match line_boundary(short, 0) {
+        .Some(boundary) => {
+            assert boundary.start.offset == 2
+            assert boundary.end.offset == 3
+            assert boundary.kind == LineBreak.End
+        }
+        .None => assert false,
+    }
 
     let positions = [test_line(0, 2, 0.0), test_line(2, 4, 20.0)]
     let upstream = TextPosition.new(2, Affinity.Upstream)
@@ -1248,11 +1367,21 @@ test "geometry maps source offsets around synthetic padding spacers" {
     let prepared = prepare(laid, 10.0, 12.0, TextOptions.new())
     let layout = prepared.layout(bsh.geometry.size(100.0, 12.0))
     let spacers: Vec<u32> = [1, 4]
-    let geometry = Geometry.new("abcd", layout, spacers)
+    let geometry = Geometry.new(laid, layout, spacers)
     let lines = geometry.lines()
     assert lines.len() == 1
     assert lines[0].start == 0
     assert lines[0].end == 4
+    assert lines[0].text == "abcd"
+    match geometry.line_boundary(0) {
+        .Some(boundary) => {
+            assert boundary.start.offset == 0
+            assert boundary.end.offset == 4
+            assert boundary.kind == LineBreak.End
+        }
+        .None => assert false,
+    }
+    assert geometry.line_boundary(1).is_none()
 
     let caret = geometry.caret_rect(TextPosition.new(1, Affinity.Downstream))
     match caret {
@@ -1263,4 +1392,105 @@ test "geometry maps source offsets around synthetic padding spacers" {
     assert rects.len() == 1
     assert close(rects[0].origin.x, 11.0)
     assert close(rects[0].size.width, 11.0)
+}
+
+test "geometry strips synthetic padding placeholders and glue from line text" {
+    let laid = "a\u{FFFC}\u{2060}b\u{2060}\u{FFFC}c"
+    let prepared = prepare(laid, 10.0, 12.0, TextOptions.new())
+    let layout = prepared.layout(bsh.geometry.size(100.0, 12.0))
+    let spacers: Vec<u32> = [1, 2, 4, 5]
+    let geometry = Geometry.new(laid, layout, spacers)
+    let lines = geometry.lines()
+    assert lines.len() == 1
+    assert lines[0].start == 0
+    assert lines[0].end == 3
+    assert lines[0].text == "abc"
+    match geometry.line_boundary(0) {
+        .Some(boundary) => {
+            assert boundary.end.offset == 3
+            assert boundary.kind == LineBreak.End
+        }
+        .None => assert false,
+    }
+}
+
+test "geometry preserves real attachments, joiners and astral source offsets" {
+    let laid = "😀\u{FFFC}\u{2060}a\u{2060}\u{FFFC}b"
+    let runs: Vec<TextRun> = [TextRun.new(laid, 10.0, 12.0)]
+    let attachments: Vec<TextAttachment> = [
+        TextAttachment.new(2, 4.0, 0.0),
+        TextAttachment.new(6, 8.0, 6.0),
+    ]
+    let prepared = prepare_runs(runs, attachments, TextOptions.new())
+    let layout = prepared.layout(bsh.geometry.size(100.0, 12.0))
+    let spacers: Vec<u32> = [2, 3]
+    let geometry = Geometry.new(laid, layout, spacers)
+    let lines = geometry.lines()
+    assert lines.len() == 1
+    assert lines[0].start == 0
+    assert lines[0].end == 6
+    assert lines[0].text == "😀a\u{2060}\u{FFFC}b"
+    let rects = geometry.range_rects(4, 5)
+    assert rects.len() == 1
+    assert close(rects[0].size.width, 8.0)
+}
+
+test "geometry keeps empty, newline and CRLF lines and boundaries" {
+    let empty_layout = prepare("", 10.0, 12.0, TextOptions.new())
+        .layout(bsh.geometry.size(100.0, 12.0))
+    let empty = Geometry.new("", empty_layout, [])
+    let empty_lines = empty.lines()
+    assert empty_lines.len() == 1
+    assert empty_lines[0].start == 0
+    assert empty_lines[0].end == 0
+    assert empty_lines[0].text == ""
+    match empty.line_boundary(0) {
+        .Some(boundary) => {
+            assert boundary.start.offset == 0
+            assert boundary.end.offset == 0
+            assert boundary.kind == LineBreak.End
+        }
+        .None => assert false,
+    }
+
+    let crlf = "a\r\nb"
+    let crlf_layout = prepare(crlf, 10.0, 12.0, TextOptions.new())
+        .layout(bsh.geometry.size(100.0, 12.0))
+    let crlf_geometry = Geometry.new(crlf, crlf_layout, [])
+    let crlf_lines = crlf_geometry.lines()
+    assert crlf_lines[0].start == 0
+    assert crlf_lines[0].end == 4
+    assert crlf_lines[0].text == "a\r\nb"
+
+    let trailing = "a\n"
+    let trailing_layout = prepare(trailing, 10.0, 12.0, TextOptions.new())
+        .layout(bsh.geometry.size(100.0, 12.0))
+    let trailing_geometry = Geometry.new(trailing, trailing_layout, [])
+    let trailing_lines = trailing_geometry.lines()
+    assert trailing_lines[0].end == 2
+    assert trailing_lines[0].text == "a\n"
+    match trailing_geometry.line_boundary(0) {
+        .Some(boundary) => {
+            assert boundary.end.offset == 1
+            assert boundary.kind == LineBreak.Hard(1)
+        }
+        .None => assert false,
+    }
+}
+
+test "zero-height user attachments stay in source offsets" {
+    let value = "a\u{FFFC}b"
+    let runs: Vec<TextRun> = [TextRun.new(value, 10.0, 12.0)]
+    let attachments: Vec<TextAttachment> = [TextAttachment.new(1, 40.0, 0.0)]
+    let prepared = prepare_runs(runs, attachments, TextOptions.new())
+    let layout = prepared.layout(bsh.geometry.size(100.0, 12.0))
+    let geometry = Geometry.new(value, layout, [])
+    let lines = geometry.lines()
+    assert lines.len() == 1
+    assert lines[0].start == 0
+    assert lines[0].end == 3
+    assert lines[0].text == value
+    let rects = geometry.range_rects(1, 2)
+    assert rects.len() == 1
+    assert close(rects[0].size.width, 40.0)
 }

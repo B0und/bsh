@@ -1,15 +1,17 @@
+#define _GNU_SOURCE
 /* Thin GTK4 ABI bridge for the Blood Linux host adapter.
  *
- * All tree application, style calculation, span resolution and press
+ * All incremental tree state, style calculation, span resolution and press
  * hit-testing live in Blood. This file only owns per-surface GTK objects,
- * translates Blood handles to GtkWidget pointers, applies the CSS/Pango
- * values Blood computed, and keeps a bounded queue of GTK events.
+ * translates Blood handles to GtkWidget pointers, applies cached CSS/Pango
+ * values Blood computed, and keeps bounded queues of GTK events and commands.
  */
 #include <gtk/gtk.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define BSH_EVENT_CAPACITY 256u
 #define BSH_COMMAND_CAPACITY 64u
@@ -21,6 +23,11 @@
 #define BSH_CMD_PRESS 1u
 #define BSH_CMD_RESIZE 2u
 #define BSH_CMD_SHUTDOWN 3u
+
+#define BSH_WIDGET_CONTAINER 0u
+#define BSH_WIDGET_LABEL 1u
+#define BSH_WIDGET_SCROLL 2u
+#define BSH_WIDGET_INPUT 3u
 
 typedef struct {
     uint32_t kind;
@@ -116,6 +123,12 @@ static gboolean bsh_wake_idle(gpointer data) {
     return G_SOURCE_REMOVE;
 }
 
+uint64_t bsh_linux_monotonic_us(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+
 static void bsh_push_event(BshSurface *s, uint32_t kind, uint32_t code,
                            float a, float b, float c, float d) {
     if (s == NULL) return;
@@ -175,7 +188,11 @@ uint64_t bsh_linux_surface_open(const uint8_t *title, size_t title_len,
         return 0u;
     }
     pthread_mutex_init(&s->worker_mu, NULL);
-    pthread_cond_init(&s->worker_cv, NULL);
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&s->worker_cv, &attr);
+    pthread_condattr_destroy(&attr);
     s->window = GTK_WINDOW(window);
     s->last_width = width > 0 ? width : 420;
     s->last_height = height > 0 ? height : 600;
@@ -245,6 +262,32 @@ static void bsh_attach_click(BshSurface *s, GtkWidget *w) {
     s->click = gesture;
 }
 
+/* The widget that directly owns child widgets: a scrolled window's inner
+ * GtkFixed, or the widget itself when it is already a container. */
+static GtkWidget *bsh_content_widget(GtkWidget *w) {
+    if (w != NULL && GTK_IS_SCROLLED_WINDOW(w)) {
+        GtkWidget *child = gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(w));
+        if (child != NULL && GTK_IS_VIEWPORT(child)) {
+            child = gtk_viewport_get_child(GTK_VIEWPORT(child));
+        }
+        return child;
+    }
+    return w;
+}
+
+static void bsh_detach(GtkWidget *w) {
+    if (w == NULL) return;
+    GtkWidget *parent = gtk_widget_get_parent(w);
+    if (parent == NULL) return;
+    if (GTK_IS_FIXED(parent)) {
+        gtk_fixed_remove(GTK_FIXED(parent), w);
+    } else if (GTK_IS_WINDOW(parent)) {
+        gtk_window_set_child(GTK_WINDOW(parent), NULL);
+    } else {
+        gtk_widget_unparent(w);
+    }
+}
+
 void bsh_linux_surface_set_root(uint64_t handle, uint64_t widget) {
     BshSurface *s = bsh_surface(handle);
     if (s == NULL || s->window == NULL) return;
@@ -259,7 +302,10 @@ void bsh_linux_surface_set_root(uint64_t handle, uint64_t widget) {
     gtk_widget_set_vexpand(w, TRUE);
     gtk_widget_set_halign(w, GTK_ALIGN_FILL);
     gtk_widget_set_valign(w, GTK_ALIGN_FILL);
-    gtk_window_set_child(s->window, w);
+    if (s->root != w) {
+        if (gtk_widget_get_parent(w) != GTK_WIDGET(s->window)) bsh_detach(w);
+        gtk_window_set_child(s->window, w);
+    }
     s->root = w;
     if (s->click == NULL) bsh_attach_click(s, w);
     bsh_check_size(s);
@@ -348,13 +394,34 @@ int32_t bsh_linux_worker_post(uint64_t handle, uint32_t kind, uint32_t code,
     return 1;
 }
 
-/* Waits for at least one worker command, then drains up to out_len commands. */
-uint64_t bsh_linux_worker_wait(uint64_t handle, BshEvent *out, size_t out_len) {
+/* Waits for at least one worker command or the optional monotonic timeout,
+ * then drains up to out_len commands. */
+uint64_t bsh_linux_worker_wait(uint64_t handle, BshEvent *out, size_t out_len,
+                               uint32_t timeout_ms) {
     BshSurface *s = bsh_surface(handle);
     if (s == NULL || out == NULL || out_len == 0u) return 0u;
     pthread_mutex_lock(&s->worker_mu);
-    while (s->cmd_len == 0u) {
-        pthread_cond_wait(&s->worker_cv, &s->worker_mu);
+    if (timeout_ms == 0u) {
+        while (s->cmd_len == 0u) {
+            pthread_cond_wait(&s->worker_cv, &s->worker_mu);
+        }
+    } else if (s->cmd_len == 0u) {
+        struct timespec until;
+        clock_gettime(CLOCK_MONOTONIC, &until);
+        until.tv_sec += (time_t)(timeout_ms / 1000u);
+        until.tv_nsec += (long)(timeout_ms % 1000u) * 1000000L;
+        if (until.tv_nsec >= 1000000000L) {
+            until.tv_sec += 1;
+            until.tv_nsec -= 1000000000L;
+        }
+        while (s->cmd_len == 0u) {
+            int rc = pthread_cond_timedwait(&s->worker_cv, &s->worker_mu, &until);
+            if (rc != 0) break;
+        }
+    }
+    if (s->cmd_len == 0u) {
+        pthread_mutex_unlock(&s->worker_mu);
+        return 0u;
     }
     uint64_t n = 0u;
     while (s->cmd_len > 0u && n < (uint64_t)out_len) {
@@ -387,7 +454,7 @@ uint64_t bsh_linux_widget_new(uint64_t surface, uint32_t kind) {
     BshSurface *s = bsh_surface(surface);
     if (s == NULL || s->closed) return 0u;
     GtkWidget *w = NULL;
-    if (kind == 1u) {
+    if (kind == BSH_WIDGET_LABEL) {
         w = gtk_label_new("");
         if (w != NULL) {
             GtkLabel *label = GTK_LABEL(w);
@@ -398,10 +465,34 @@ uint64_t bsh_linux_widget_new(uint64_t surface, uint32_t kind) {
             gtk_label_set_xalign(label, 0.0f);
             gtk_label_set_justify(label, GTK_JUSTIFY_LEFT);
         }
+    } else if (kind == BSH_WIDGET_SCROLL) {
+        GtkWidget *scroll = gtk_scrolled_window_new();
+        if (scroll != NULL) {
+            gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
+                                           GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+            GtkWidget *viewport = gtk_viewport_new(NULL, NULL);
+            GtkWidget *content = gtk_fixed_new();
+            if (viewport != NULL && content != NULL) {
+                gtk_widget_set_halign(viewport, GTK_ALIGN_FILL);
+                gtk_widget_set_valign(viewport, GTK_ALIGN_FILL);
+                gtk_widget_set_hexpand(viewport, TRUE);
+                gtk_widget_set_vexpand(viewport, TRUE);
+                gtk_widget_set_halign(content, GTK_ALIGN_START);
+                gtk_widget_set_valign(content, GTK_ALIGN_START);
+                gtk_widget_set_hexpand(content, FALSE);
+                gtk_widget_set_vexpand(content, FALSE);
+                gtk_viewport_set_child(GTK_VIEWPORT(viewport), content);
+                gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), viewport);
+            }
+        }
+        w = scroll;
+    } else if (kind == BSH_WIDGET_INPUT) {
+        w = gtk_entry_new();
     } else {
         w = gtk_fixed_new();
     }
     if (w == NULL) return 0u;
+    g_object_ref_sink(w);
     gtk_widget_set_halign(w, GTK_ALIGN_START);
     gtk_widget_set_valign(w, GTK_ALIGN_START);
     gtk_widget_set_hexpand(w, FALSE);
@@ -412,21 +503,12 @@ uint64_t bsh_linux_widget_new(uint64_t surface, uint32_t kind) {
 void bsh_linux_widget_free(uint64_t handle) {
     GtkWidget *w = bsh_widget(handle);
     if (w == NULL) return;
-    GtkWidget *parent = gtk_widget_get_parent(w);
-    if (parent != NULL) {
-        if (GTK_IS_FIXED(parent)) {
-            gtk_fixed_remove(GTK_FIXED(parent), w);
-        } else if (GTK_IS_WINDOW(parent)) {
-            gtk_window_set_child(GTK_WINDOW(parent), NULL);
-        } else {
-            g_object_ref(w);
-            gtk_widget_unparent(w);
-            g_object_unref(w);
-        }
-    } else {
-        g_object_ref_sink(w);
-        g_object_unref(w);
-    }
+    bsh_detach(w);
+    g_object_unref(w);
+}
+
+void bsh_linux_widget_detach(uint64_t handle) {
+    bsh_detach(bsh_widget(handle));
 }
 
 void bsh_linux_widget_add_class(uint64_t handle, const uint8_t *name, size_t len) {
@@ -445,62 +527,49 @@ void bsh_linux_surface_set_css(uint64_t handle, const uint8_t *css, size_t len) 
     g_free(text);
 }
 
+void bsh_linux_widget_insert_before(uint64_t parent_handle, uint64_t child_handle,
+                                    uint64_t before_handle) {
+    GtkWidget *parent = bsh_content_widget(bsh_widget(parent_handle));
+    GtkWidget *child = bsh_widget(child_handle);
+    GtkWidget *before = bsh_widget(before_handle);
+    if (parent == NULL || child == NULL || parent == child) return;
+    GtkWidget *old = gtk_widget_get_parent(child);
+    if (old != parent) {
+        bsh_detach(child);
+        if (GTK_IS_FIXED(parent)) {
+            gtk_fixed_put(GTK_FIXED(parent), child, 0.0, 0.0);
+        } else if (GTK_IS_WINDOW(parent)) {
+            gtk_window_set_child(GTK_WINDOW(parent), child);
+        } else {
+            return;
+        }
+    }
+    if (GTK_IS_FIXED(parent)) {
+        GtkWidget *next = NULL;
+        if (before != NULL && gtk_widget_get_parent(before) == parent) next = before;
+        if (gtk_widget_get_next_sibling(child) != next) {
+            gtk_widget_insert_before(child, parent, next);
+        }
+    }
+}
+
 void bsh_linux_widget_place(uint64_t parent_handle, uint64_t child_handle,
                             float x, float y, float width, float height) {
-    GtkWidget *parent = bsh_widget(parent_handle);
+    GtkWidget *parent = bsh_content_widget(bsh_widget(parent_handle));
     GtkWidget *child = bsh_widget(child_handle);
     if (parent == NULL || child == NULL || parent == child) return;
     if (!GTK_IS_FIXED(parent) && !GTK_IS_WINDOW(parent)) return;
-    GtkWidget *old = gtk_widget_get_parent(child);
-    if (old != parent) {
-        if (old != NULL) g_object_ref(child);
-        if (old != NULL) {
-            if (GTK_IS_FIXED(old)) {
-                gtk_fixed_remove(GTK_FIXED(old), child);
-            } else if (GTK_IS_WINDOW(old)) {
-                gtk_window_set_child(GTK_WINDOW(old), NULL);
-            } else {
-                gtk_widget_unparent(child);
-            }
-        }
+    if (gtk_widget_get_parent(child) != parent) {
+        bsh_detach(child);
         if (GTK_IS_FIXED(parent)) {
             gtk_fixed_put(GTK_FIXED(parent), child, (double)x, (double)y);
-        } else if (GTK_IS_WINDOW(parent)) {
+        } else {
             gtk_window_set_child(GTK_WINDOW(parent), child);
-        } else if (old != NULL) {
-            g_object_unref(child);
-            return;
         }
-        if (old != NULL) g_object_unref(child);
     }
     gtk_widget_set_size_request(child, bsh_dim(width), bsh_dim(height));
     if (GTK_IS_FIXED(parent) && gtk_widget_get_parent(child) == parent) {
         gtk_fixed_move(GTK_FIXED(parent), child, (double)x, (double)y);
-    }
-}
-
-void bsh_linux_widget_sync_children(uint64_t parent_handle, const uint64_t *children,
-                                    size_t count) {
-    GtkWidget *parent = bsh_widget(parent_handle);
-    if (parent == NULL || !GTK_IS_FIXED(parent)) return;
-    int matches = 1;
-    GtkWidget *cur = gtk_widget_get_first_child(parent);
-    size_t i = 0u;
-    while (i < count) {
-        GtkWidget *w = bsh_widget(children[i]);
-        if (cur != w || w == NULL) {
-            matches = 0;
-            break;
-        }
-        cur = gtk_widget_get_next_sibling(cur);
-        i += 1u;
-    }
-    if (matches && cur != NULL) matches = 0;
-    if (matches) return;
-    for (size_t k = 0u; k < count; k += 1u) {
-        GtkWidget *w = bsh_widget(children[k]);
-        if (w == NULL || gtk_widget_get_parent(w) != parent) continue;
-        gtk_widget_insert_before(w, parent, NULL);
     }
 }
 
@@ -513,7 +582,30 @@ void bsh_linux_widget_set_visible(uint64_t handle, uint32_t visible) {
 void bsh_linux_widget_set_clip(uint64_t handle, uint32_t clip) {
     GtkWidget *w = bsh_widget(handle);
     if (w == NULL) return;
+    if (GTK_IS_SCROLLED_WINDOW(w)) return;
     gtk_widget_set_overflow(w, clip != 0u ? GTK_OVERFLOW_HIDDEN : GTK_OVERFLOW_VISIBLE);
+}
+
+void bsh_linux_widget_set_scroll_extent(uint64_t handle, float width, float height) {
+    GtkWidget *w = bsh_widget(handle);
+    if (w == NULL || !GTK_IS_SCROLLED_WINDOW(w)) return;
+    GtkWidget *content = bsh_content_widget(w);
+    if (content == NULL || !GTK_IS_FIXED(content)) return;
+    gtk_widget_set_size_request(content, bsh_dim(width), bsh_dim(height));
+}
+
+float bsh_linux_widget_scroll_offset_x(uint64_t handle) {
+    GtkWidget *w = bsh_widget(handle);
+    if (w == NULL || !GTK_IS_SCROLLED_WINDOW(w)) return 0.0f;
+    GtkAdjustment *adj = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(w));
+    return adj == NULL ? 0.0f : (float)gtk_adjustment_get_value(adj);
+}
+
+float bsh_linux_widget_scroll_offset_y(uint64_t handle) {
+    GtkWidget *w = bsh_widget(handle);
+    if (w == NULL || !GTK_IS_SCROLLED_WINDOW(w)) return 0.0f;
+    GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(w));
+    return adj == NULL ? 0.0f : (float)gtk_adjustment_get_value(adj);
 }
 
 void bsh_linux_label_set_content(uint64_t handle, const uint8_t *text, size_t len,

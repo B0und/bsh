@@ -2,5 +2,6 @@ Package {
     name: "bsh.tui"
     deps: [
         Dep { name: "bsh" }
+        Dep { name: "bsh.js", allow_ffi: true }
     ]
 }

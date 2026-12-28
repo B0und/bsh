@@ -1,0 +1,267 @@
+namespace bsh.package
+
+// The format-1 compatibility fixture from
+// `crates/nsh-package/tests/fixtures/format-1.nshpkg` (base64, 2239 bytes).
+priv fn vf_fixture() -> Vec<u8> fails { std.Malformed } {
+    let s: str = ""
+    s.push("TlNIUAEAAAC9AwAAeyJhcHAiOnsiaWQiOiJjb20uZXhhbXBsZS5mb3JtYXQxIiwibmFtZSI6IkZvcm1hdCAxIiwidmVyc2lvbiI6IjEuMC4wIiwiYnVpbGQi")
+    s.push("OjF9LCJjYXBhYmlsaXRpZXMiOm51bGwsImJ5dGVjb2RlVmVyc2lvbiI6InF1aWNranMtbmctMC4xNi4yKzBmZGVhMjEvYmMyOC9sZSIsIm1pblJ1bnRpbWUi")
+    s.push("OiIwLjguMCIsImNyZWF0ZWRBdCI6MTc5Nzc1Mzc1MywiY2VydGlmaWNhdGUiOnsiYm9keSI6ImV5Sm1iM0p0WVhRaU9qRXNJbXRsZVNJNklrWndVMk5PSzFo")
+    s.push("b09IVkhLemxCTkRWb1YyWXpPRXMwVEdGa1YzbEZRamR3UTBkcGRWVmtWVWhFZFRnOUlpd2libTkwUW1WbWIzSmxJam94TnprM056VXpOelV6TENKdWIzUkJa")
+    s.push("blJsY2lJNk5EazFNVE0xTXpjMU15d2lZWEJ3Y3lJNld5SmpiMjB1WlhoaGJYQnNaUzRxSWwxOSIsInNpZ25lciI6IjQ3MWQyZWZjMGQ5NjY2ZDYiLCJzaWdu")
+    s.push("YXR1cmUiOiJHL2kzdHRmaS8zUlJWYjdkV3NrYktXU1JDMUxCd3ozd2tsQnI4cUVaVzREYzk3S2JvTjZwSjBiNGc5eEdpU3N1NG10QWZpTlVkNmxMYjBGQW5m")
+    s.push("RFhCUT09In0sImZpbGVzIjpbeyJwYXRoIjoiYnVuZGxlLmpzIiwia2luZCI6InNvdXJjZSIsIm9mZnNldCI6MCwic2l6ZSI6NDQzLCJzaGEyNTYiOiJmODMw")
+    s.push("MmNlZWM3NzQ0MjllZDZmZDg4YmVjMjg2ZDY1Y2NiZWQ1ZGQ4MWNjYWVhNzYzMjgwMmFlNTQzZjEyN2UwIn0seyJwYXRoIjoiYnVuZGxlLm5zaGMiLCJraW5k")
+    s.push("IjoiYnl0ZWNvZGUiLCJvZmZzZXQiOjQ0Mywic2l6ZSI6Njk1LCJzaGEyNTYiOiJiNWYyOTFjMTYzYWRiMTY5MmJhZGVkOWM2ZGRmZjE1MjE3MWM5Mzc0YjQx")
+    s.push("Mzk3YzQ4OTAyZDdhMDg1MmI3YmJlIn0seyJwYXRoIjoiZG90LnBuZyIsImtpbmQiOiJhc3NldCIsIm9mZnNldCI6MTEzOCwic2l6ZSI6NjgsInNoYTI1NiI6")
+    s.push("IjYzZWYzMThkOTZiNWQwZDBjZWJhNmUwNGE0ZTYyMmIxMTU4MzM1Y2RjNjdjNDllMjc4MzkxMzJjNmY2NTUwNTgifV19aW1wb3J0KmFzIGUgZnJvbSJuc2g6")
+    s.push("cnQiO2ltcG9ydHthcHBlbmQgYXMgdCxlbGVtZW50IGFzIG4scHJvcCBhcyByLHRleHQgYXMgaX1mcm9tIm5zaDpydCI7ZS50YXJnZXQ/LihgMC44LjBgKSxl")
+    s.push("LnNldHVwKG51bGwsbnVsbCxudWxsLG51bGwsYHsiaWQiOiJjb20uZXhhbXBsZS5mb3JtYXQxIiwibmFtZSI6IkZvcm1hdCAxIiwidmVyc2lvbiI6IjEuMC4w")
+    s.push("IiwiYnVpbGQiOjEsImRldmVsb3BtZW50IjpmYWxzZX1gKTt2YXIgYT17dXJsOmBhc3NldDovZG90LnBuZ2Asc2l6ZTp7d2lkdGg6MSxoZWlnaHQ6MX19O2Z1")
+    s.push("bmN0aW9uIG8oKXtyZXR1cm4oKCk9PntsZXQgZT1uKGB2aWV3YCksbz1uKGB0ZXh0YCkscz1pKGBmb3JtYXQgMWApO3QobyxzKTtsZXQgYz1uKGBpbWFnZWAp")
+    s.push("O3JldHVybiByKGMsYHNyY2AsYSksdChlLG8pLHQoZSxjKSxlfSkoKX1leHBvcnR7byBhcyBkZWZhdWx0fTscs5TbLxoBEmJ1bmRsZS5qcwEMbnNoOnJ0AQxh")
+    s.push("cHBlbmQBDmVsZW1lbnQBCHByb3ABCHRleHQBAmUBAnQBAm4BAnIBAmkBAmEBAm8BAnMBAmMBCHZpZXcBEGZvcm1hdCAxAQppbWFnZQEGc3JjAQowLjguMAEK")
+    s.push("c2V0dXABvAF7ImlkIjoiY29tLmV4YW1wbGUuZm9ybWF0MSIsIm5hbWUiOiJGb3JtYXQgMSIsInZlcnNpb24iOiIxLjAuMCIsImJ1aWxkIjoxLCJkZXZlbG9w")
+    s.push("bWVudCI6ZmFsc2V9ARxhc3NldDovZG90LnBuZwEGdXJsAQp3aWR0aAEMaGVpZ2h0DeQDAeYDAQAGLAAFAI4CAAHoAwAC6gMAA+wDAATuAwAADCAKAagBAAAA")
+    s.push("BwAHAVoA8AMAHvIDAR/0AwIf9gMDH/gDBB/6AwAG/AMBBgxDCgH8AwAAAAEABQEFAPQDAhr4AwQa8gMBGvYDAxr6AwUCDEIKAQAABAAEAAUAaQTwAwEAIPwD")
+    s.push("AQEg/gMBAiCABAEDIPQDABr4AwEa8gMCGvYDAxr6AwQCYAMAYAIAYAEAYAAAZAAABAEBAAD1z2QAAAT3AAAA9dBkAQAEAgEAAPXRZAIAYQEAYQIA9g5kAAAE")
+    s.push("AwEAAPXSZAMAYQMABAQBAABdBAD3DmQCAGEAAGEBAPYOZAIAYQAAYQMA9g5hAAAo5AMBrgIqPiYRASUaEQElGhEBJR4RBBEEGxIRASUmEQQqEBsGEQQRBBsG")
+    s.push("EQQRBBsGAMUAIwAA5AMBoQIDDP4BAAjwB8UAXgYAKWQAAEFeAAAAEa/wBg4OBvIJBAUBAAAkAQAOZAAAQQYBAAAHBwcHBAcBAAAkBQAOCwQIAQAASwkBAAAL")
+    s.push("u0sKAQAAu0sLAQAASzIAAABeBQAGL+QDAQEJL7QBKgJcJioOAIlQTkcNChoKAAAADUlIRFIAAAABAAAAAQgEAAAAtRwMAgAAAAtJREFUeNpjZGAAAAAGAAIw")
+    s.push("gdAvAAAAAElFTkSuQmCC/Cq+MaprMIOL0Gp6Qi4q2lTVUfmRd5xh8y6xec/jLZhpQlWkBe2mfsWgc5xIj3+PVsehoLEvwk44lc6GeB2CBA==")
+    std.enc.base64_decode_vec(s, .Standard)?
+}
+
+priv fn vf_verify_result(
+    store: TrustStore,
+    bytes: [u8],
+    bytecode_version: str,
+) -> Result<VerifiedPackage, TrustError> needs { Sodium } {
+    try {
+        let package = TrustStore.verify_format1(store, bytes, bytecode_version)?
+        .Ok(package)
+    } catch {
+        error => .Err(error)
+    }
+}
+
+priv fn vf_verifies(store: TrustStore, bytes: [u8], bytecode_version: str) -> bool needs { Sodium } {
+    match vf_verify_result(store, bytes, bytecode_version) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn vf_find(bytes: [u8], needle: [u8], from: u64, to: u64) -> Option<u64> {
+    if needle.len() == 0u64 || to < needle.len() || from > to - needle.len() {
+        return .None
+    }
+    let i: u64 = from
+    while i <= to - needle.len() {
+        let same: bool = true
+        for j in 0..needle.len() {
+            if bytes[i + j] != needle[j] {
+                same = false
+                break
+            }
+        }
+        if same {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+test "the released format 1 fixture verifies with authenticated content and identity" {
+    provide { Sodium } {
+        let raw: Vec<u8> = vf_fixture()?
+        let root: PublicKey = PublicKey.from_base64("gVHdradyitRHnmkHO7nw46Me9nU6zdN9C+ZD6a31OQg=")?
+        let store: TrustStore = TrustStore.new()
+        store.add_root(root)
+        let verified: VerifiedPackage = store.verify_format1(raw.view_of(), "another runtime's")?
+        assert verified.app.id == "com.example.format1"
+        assert verified.app.name == "Format 1"
+        assert verified.app.version == "1.0.0"
+        assert verified.app.build == 1u64
+        assert verified.created_at == 1797753753u64
+        assert verified.key_id == "43cb51d20fa83311"
+        assert verified.root_id == "471d2efc0d9666d6"
+        assert verified.source.len() > 0u64
+        assert verified.source.contains("format 1")
+        assert verified.source.contains("com.example.format1")
+        assert verified.bytecode is .None
+        assert verified.assets.len() == 1u64
+        assert verified.assets[0].0 == "dot.png"
+        assert verified.assets[0].1.len() == 68u64
+        assert verified.assets[0].1[0] == 0x89u8
+        assert verified.ignored.len() == 0u64
+        assert verified.extension is .None
+        assert verified.requirements.min_runtime is .Some("0.8.0")
+        assert verified.sha256 == std.enc.hex_32(std.crypto.sha256(raw.view_of()))
+        let receipt: PackageReceipt = verified.receipt()
+        assert receipt.app.id == "com.example.format1"
+        assert receipt.sha256 == verified.sha256
+        assert receipt.key_id == verified.key_id
+        assert receipt.root_id == verified.root_id
+
+        // Matching bytecode version selects the fixture's bytecode.
+        let matched: VerifiedPackage = store.verify_format1(
+            raw.view_of(), "quickjs-ng-0.16.2+0fdea21/bc28/le",
+        )?
+        match matched.bytecode {
+            .Some(code) => {
+                assert code.len() == 695u64
+                assert code[0] == 0x1cu8
+            }
+            .None => assert false
+        }
+        assert matched.source.contains("format 1")
+        assert matched.sha256 == verified.sha256
+
+        // The receipt is accepted under the trusted root.
+        let accepting: TrustStore = TrustStore.new()
+        accepting.add_root(root)
+        accepting.accept(accepting.verify_format1(raw.view_of(), "bc-1")?)?
+        assert tr_some_u64(accepting.accepted_build("com.example.format1"), 1u64)
+    }
+}
+
+test "the format 1 fixture rejects every tampered byte and wrong signature context" {
+    provide { Sodium } {
+        let raw: Vec<u8> = vf_fixture()?
+        let root: PublicKey = PublicKey.from_base64("gVHdradyitRHnmkHO7nw46Me9nU6zdN9C+ZD6a31OQg=")?
+        let store: TrustStore = TrustStore.new()
+        store.add_root(root)
+        assert vf_verifies(store, raw.view_of(), "bc-1")
+
+        // Flipping sampled bytes across header, payload and signature is refused.
+        let i: u64 = 0u64
+        while i < raw.len() {
+            let tampered: Vec<u8> = raw.clone()
+            tampered[i] = tampered[i] ^ 0x40u8
+            assert !vf_verifies(store, tampered.view_of(), "bc-1")
+            i += 37u64
+        }
+
+        // Trailing data is refused.
+        let longer: Vec<u8> = raw.clone()
+        longer.push(0u8)
+        assert !vf_verifies(store, longer.view_of(), "bc-1")
+
+        // Header tampering that stays valid JSON fails the package signature.
+        let header_len: u64 = std.bytes.load_u32_le(raw.view_of(), 8u64).to_u64()
+        let header_end: u64 = 12u64 + header_len
+        let needle: [u8] = "Format 1"
+        let found: Option<u64> = vf_find(raw.view_of(), needle, 12u64, header_end)
+        assert found is .Some(_)
+        let .Some(at) = found else { return }
+        let header_tampered: Vec<u8> = raw.clone()
+        header_tampered[at + 7u64] = '2'
+        let header_result = vf_verify_result(store, header_tampered.view_of(), "bc-1")
+        assert header_result.is_err()
+        let .Err(header_error) = header_result else { return }
+        assert header_error is .BadSignature
+
+        // Signature tampering fails the package signature.
+        let sig_tampered: Vec<u8> = raw.clone()
+        let last: u64 = raw.len() - 1u64
+        sig_tampered[last] = sig_tampered[last] ^ 1u8
+        let sig_result = vf_verify_result(store, sig_tampered.view_of(), "bc-1")
+        assert sig_result.is_err()
+        let .Err(sig_error) = sig_result else { return }
+        assert sig_error is .BadSignature
+
+        // Certificate tampering fails the certificate signature first.
+        let cert_needle: [u8] = "G/i3ttfi"
+        let cert_at: Option<u64> = vf_find(raw.view_of(), cert_needle, 12u64, header_end)
+        assert cert_at is .Some(_)
+        let .Some(cert_pos) = cert_at else { return }
+        let cert_tampered: Vec<u8> = raw.clone()
+        cert_tampered[cert_pos] = 'H'
+        let cert_result = vf_verify_result(store, cert_tampered.view_of(), "bc-1")
+        assert cert_result.is_err()
+        let .Err(cert_error) = cert_result else { return }
+        assert cert_error is .BadSignature
+
+        // Payload tampering fails the file hash check.
+        let payload_tampered: Vec<u8> = raw.clone()
+        payload_tampered[header_end + 1u64] = payload_tampered[header_end + 1u64] ^ 0xffu8
+        let payload_result = vf_verify_result(store, payload_tampered.view_of(), "bc-1")
+        assert payload_result.is_err()
+        let .Err(payload_error) = payload_result else { return }
+        assert payload_error is .Integrity { path, .. } && path == "bundle.js"
+
+        // Real signing contexts: an otherwise valid package signed in the
+        // format-2 or certificate context is refused.
+        let owner = tr_seed_key(21u8)?
+        let release = tr_seed_key(22u8)?
+        let apps: Vec<str> = ["*"]
+        let cert = tr_cert(owner, release, apps, 0u64, std.u64.MAX)
+        let own_store = tr_store(owner.public())
+        let spec = tr_spec("com.example.demo", 1u64)
+        let correct = tr_package_with_context(spec, release, cert, PACKAGE_CONTEXT_V1)
+        assert vf_verifies(own_store, correct.view_of(), "bc-1")
+        let format2_context = tr_package_with_context(spec, release, cert, "nsh-package-v2")
+        assert !vf_verifies(own_store, format2_context.view_of(), "bc-1")
+        let wrong_context = tr_package_with_context(spec, release, cert, CERTIFICATE_CONTEXT)
+        assert !vf_verifies(own_store, wrong_context.view_of(), "bc-1")
+        let revocations_context = tr_package_with_context(spec, release, cert, REVOCATIONS_CONTEXT)
+        assert !vf_verifies(own_store, revocations_context.view_of(), "bc-1")
+    }
+}
+
+test "verification handles critical fields, ignored fields and extensions" {
+    provide { Sodium } {
+        let root = tr_seed_key(31u8)?
+        let release = tr_seed_key(32u8)?
+        let apps: Vec<str> = ["*"]
+        let cert = tr_cert(root, release, apps, 0u64, std.u64.MAX)
+        let store = tr_store(root.public())
+
+        let unknown = tr_package(
+            TrSpec {
+                extra_json: ",\"future\":{\"x\":1}",
+                ..tr_spec("com.example.demo", 1u64)
+            },
+            release,
+            cert,
+        )
+        let verified: VerifiedPackage = store.verify_format1(unknown.view_of(), "bc-1")?
+        assert verified.ignored == ["header field `future`"]
+
+        let critical = tr_package(
+            TrSpec {
+                extra_json: ",\"future\":1,\"critical\":[\"future\"]",
+                ..tr_spec("com.example.demo", 1u64)
+            },
+            release,
+            cert,
+        )
+        let critical_result = vf_verify_result(store, critical.view_of(), "bc-1")
+        assert critical_result.is_err()
+        let .Err(critical_error) = critical_result else { return }
+        assert critical_error is .Format { message, .. }
+            && message.contains("`future`")
+
+        let extension = tr_package(
+            TrSpec {
+                extra_json: ",\"extension\":{\"host\":\"com.example.app\",\"api\":\"1.2\"},\"critical\":[\"extension\"]",
+                ..tr_spec("com.example.app.tools", 1u64)
+            },
+            release,
+            cert,
+        )
+        let ext_pkg: VerifiedPackage = store.verify_format1(extension.view_of(), "bc-1")?
+        assert ext_pkg.extension is .Some(_)
+        match ext_pkg.extension {
+            .Some(value) => {
+                assert value.host == "com.example.app"
+                assert value.api.major == 1u32
+                assert value.api.minor == 2u32
+            }
+            .None => assert false
+        }
+        assert ext_pkg.source == "console.log('hi')"
+    }
+}

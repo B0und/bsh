@@ -412,3 +412,192 @@ test "remove keeps the view alive and reinsert reuses its stable id" {
     assert tree.nodes[2u64].parent == 1u32
     assert tree.nodes[4u64].content == "x"
 }
+
+test "view style emits only for paint and changes with its full style" {
+    let tree = Tree.new()
+    let viewport = bsh.geometry.size(200.0, 100.0)
+    let red = bsh.color.red()
+    let blue = bsh.color.blue()
+    let init: [Op] = [
+        .Create(2u32, .View),
+        .Style(2u32, Style { direction: .Row, row_gap: pt(8.0) }),
+        .Create(4u32, .View),
+        .Style(4u32, Style {
+            paint: Paint { background: .Some(red) },
+        }),
+        .Create(6u32, .Text),
+        .Style(6u32, Style {
+            font: Font { size: .Some(18.0), color: .Some(blue) },
+        }),
+        .Text(6u32, "hi"),
+        .Insert(2u32, 4u32, 0u32),
+        .Insert(2u32, 6u32, 0u32),
+        .Insert(1u32, 2u32, 0u32),
+    ]
+    let first = tree.commit(init, viewport)?
+    let fc = test_counts(first)
+    assert fc.style == 1
+    assert fc.text == 1
+    let saw_style = false
+    for item in first.items {
+        match item {
+            .Style { id, .. } => {
+                assert id == 4u32
+                saw_style = true
+            }
+            _ => ()
+        }
+    }
+    assert saw_style
+    let non_paint: [Op] = [
+        .Style(2u32, Style { direction: .Column, row_gap: pt(12.0) }),
+        .Style(4u32, Style {
+            direction: .Row
+            paint: Paint { background: .Some(red) },
+        }),
+        .Style(6u32, Style {
+            font: Font { size: .Some(20.0), color: .Some(blue) },
+        }),
+    ]
+    let second = tree.commit(non_paint, viewport)?
+    let sc = test_counts(second)
+    assert sc.style == 0
+    assert sc.text == 1
+    let reset: [Op] = [.Style(4u32, Style {})]
+    let third = tree.commit(reset, viewport)?
+    let tc = test_counts(third)
+    assert tc.style == 1
+    let default_paint: Paint = Paint {}
+    let reset_seen = false
+    for item in third.items {
+        match item {
+            .Style { id, style } => {
+                assert id == 4u32
+                assert style.paint == default_paint
+                reset_seen = true
+            }
+            _ => ()
+        }
+    }
+    assert reset_seen
+}
+
+test "detached props reset while detached and reattach does not replay them" {
+    let tree = Tree.new()
+    let viewport = bsh.geometry.size(200.0, 100.0)
+    let red = bsh.color.red()
+    let init: [Op] = [
+        .Create(2u32, .View),
+        .Style(2u32, Style {
+            paint: Paint { background: .Some(red) },
+        }),
+        .Press(2u32, true),
+        .TestId(2u32, "a"),
+        .Label(2u32, "A"),
+        .MaxLines(2u32, 2u32),
+        .Pointer(2u32, .BoxNone),
+        .Insert(1u32, 2u32, 0u32),
+    ]
+    let _ = tree.commit(init, viewport)?
+    let detached = tree.commit([.Remove(1u32, 2u32)], viewport)?
+    assert detached.items.len() == 1
+    let reattached = tree.commit([.Insert(1u32, 2u32, 0u32)], viewport)?
+    let rc = test_counts(reattached)
+    assert reattached.items.len() == 1
+    assert rc.insert == 1
+    assert rc.create == 0
+    assert rc.style == 0
+    assert rc.press == 0
+    let _ = tree.commit([.Remove(1u32, 2u32)], viewport)?
+    let reset: [Op] = [
+        .Style(2u32, Style {}),
+        .Press(2u32, false),
+        .TestId(2u32, ""),
+        .Label(2u32, ""),
+        .MaxLines(2u32, 0u32),
+        .Pointer(2u32, .Auto),
+    ]
+    let cleared = tree.commit(reset, viewport)?
+    let cc = test_counts(cleared)
+    assert cc.style == 1
+    assert cc.press == 1
+    assert cc.test_id == 1
+    assert cc.label == 1
+    assert cc.max_lines == 1
+    assert cc.pointer == 1
+    let default_style: Style = Style {}
+    assert tree.nodes[2u64].style == default_style
+    let again = tree.commit([.Insert(1u32, 2u32, 0u32)], viewport)?
+    let ac = test_counts(again)
+    assert again.items.len() == 1
+    assert ac.insert == 1
+    assert ac.style == 0
+    assert ac.press == 0
+    assert ac.test_id == 0
+}
+
+test "direct text with nested text keeps both through child and direct updates" {
+    let tree = Tree.new()
+    let viewport = bsh.geometry.size(200.0, 100.0)
+    let red = bsh.color.red()
+    let blue = bsh.color.blue()
+    let init: [Op] = [
+        .Create(2u32, .Text),
+        .Style(2u32, Style {
+            font: Font { size: .Some(16.0), color: .Some(red) },
+        }),
+        .Text(2u32, "direct"),
+        .Create(4u32, .Text),
+        .Style(4u32, Style {
+            font: Font { weight: .Some(700u32), color: .Some(blue) },
+        }),
+        .Text(4u32, "child"),
+        .Insert(2u32, 4u32, 0u32),
+        .Insert(1u32, 2u32, 0u32),
+    ]
+    let _ = tree.commit(init, viewport)?
+    assert tree.nodes[2u64].content == "directchild"
+    assert tree.nodes[2u64].spans.len() == 2
+    let child_update = tree.commit([.Text(4u32, "next")], viewport)?
+    assert test_counts(child_update).text == 1
+    assert tree.nodes[2u64].content == "directnext"
+    assert tree.nodes[2u64].spans[0u64].text == "direct"
+    assert tree.nodes[2u64].spans[0u64].font.color == .Some(red)
+    assert tree.nodes[2u64].spans[1u64].text == "next"
+    assert tree.nodes[2u64].spans[1u64].font.weight == .Some(700u32)
+    let direct_update = tree.commit([.Text(2u32, "own")], viewport)?
+    assert test_counts(direct_update).text == 1
+    assert tree.nodes[2u64].content == "ownnext"
+    assert tree.nodes[2u64].spans[0u64].text == "own"
+    assert tree.nodes[2u64].spans[0u64].font.color == .Some(red)
+    assert tree.nodes[2u64].spans[1u64].text == "next"
+}
+
+test "new text mounts before changed existing text in one batch" {
+    let tree = Tree.new()
+    let viewport = bsh.geometry.size(200.0, 100.0)
+    let init: [Op] = [
+        .Create(2u32, .Text),
+        .Text(2u32, "first"),
+        .Create(4u32, .Text),
+        .Text(4u32, "second"),
+        .Insert(1u32, 2u32, 0u32),
+        .Insert(1u32, 4u32, 0u32),
+    ]
+    let _ = tree.commit(init, viewport)?
+    let update: [Op] = [
+        .Text(2u32, "changed"),
+        .Create(6u32, .Text),
+        .Text(6u32, "new"),
+        .Insert(1u32, 6u32, 0u32),
+    ]
+    let batch = tree.commit(update, viewport)?
+    let texts: Vec<u32> = []
+    for item in batch.items {
+        match item {
+            .Text { id, .. } => texts.push(id),
+            _ => ()
+        }
+    }
+    assert texts == [6u32, 2u32]
+}

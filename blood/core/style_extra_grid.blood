@@ -1,0 +1,354 @@
+/// CSS grid syntax decoding for `gridTemplate*`, `gridAuto*` and placements.
+namespace bsh.render
+
+priv fn grid_ident_char(b: u8, first: bool) -> bool {
+    if b >= 128u8 { return true }
+    let alpha = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+    if first {
+        alpha || b == '_' || b == '-'
+    } else {
+        alpha || (b >= '0' && b <= '9') || b == '_' || b == '-'
+    }
+}
+
+priv fn grid_ident(raw: str) -> Option<str> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    if s == "span" || s == "auto" { return .None }
+    let bytes: [u8] = s
+    let i: u64 = 0
+    while i < bytes.len() {
+        if !grid_ident_char(bytes[i], i == 0u64) { return .None }
+        i += 1u64
+    }
+    // A leading dash may not precede a digit.
+    if bytes.len() > 1u64 && bytes[0] == '-' && bytes[1] >= '0' && bytes[1] <= '9' {
+        return .None
+    }
+    .Some(s.clone())
+}
+
+priv fn grid_line_names(raw: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    for w in std.text.split_whitespace(raw) {
+        let name = match grid_ident(w) {
+            .Some(n) => n
+            .None => return .None
+        }
+        out.push(name)
+    }
+    .Some(out)
+}
+
+priv fn grid_all_empty(names: Vec<Vec<str>>) -> bool {
+    for group in names {
+        if group.len() > 0u64 { return false }
+    }
+    true
+}
+
+priv fn grid_length_or_percent(raw: str) -> Option<bsh.geometry.DefiniteLength> {
+    let t = raw.trim()
+    if t.ends_with("%") {
+        let n = match style_number_f32(t[0..t.len() - 1u64]) {
+            .Some(v) => v
+            .None => return .None
+        }
+        if n < 0.0 { return .None }
+        return .Some(bsh.geometry.DefiniteLength.from_percentage(bsh.geometry.percentage(n / 100.0)))
+    }
+    let v = match style_css_length(t) {
+        .Some(x) => x
+        .None => return .None
+    }
+    if v < 0.0 { return .None }
+    .Some(bsh.geometry.DefiniteLength.from_points(bsh.geometry.px(v)))
+}
+
+priv fn grid_min_track(raw: str) -> Option<TrackMin> {
+    let s = raw.trim()
+    if s == "auto" { return .Some(TrackMin.Auto) }
+    if s == "min-content" { return .Some(TrackMin.MinContent) }
+    if s == "max-content" { return .Some(TrackMin.MaxContent) }
+    let l = match grid_length_or_percent(s) {
+        .Some(v) => v
+        .None => return .None
+    }
+    .Some(TrackMin.Length(l))
+}
+
+priv fn grid_max_track(raw: str) -> Option<TrackMax> {
+    let s = raw.trim()
+    if s.ends_with("fr") {
+        let n = match style_number_f32(s[0..s.len() - 2u64]) {
+            .Some(v) => v
+            .None => return .None
+        }
+        if n < 0.0 || !std.f32.is_finite(n) { return .None }
+        return .Some(TrackMax.Fraction(n))
+    }
+    if s == "auto" { return .Some(TrackMax.Auto) }
+    if s == "min-content" { return .Some(TrackMax.MinContent) }
+    if s == "max-content" { return .Some(TrackMax.MaxContent) }
+    let l = match grid_length_or_percent(s) {
+        .Some(v) => v
+        .None => return .None
+    }
+    .Some(TrackMax.Length(l))
+}
+
+priv fn grid_track(raw: str) -> Option<TrackSizing> {
+    let s = raw.trim()
+    if s.starts_with("minmax(") && s.ends_with(")") {
+        let inner = s[7u64..s.len() - 1u64].clone()
+        let parts = style_split_top(inner, ',')
+        if parts.len() != 2u64 { return .None }
+        let min = match grid_min_track(parts[0].clone()) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let max = match grid_max_track(parts[1].clone()) {
+            .Some(v) => v
+            .None => return .None
+        }
+        return .Some(TrackSizing { min: min, max: max })
+    }
+    if s.starts_with("fit-content(") && s.ends_with(")") {
+        let inner = s[12u64..s.len() - 1u64].clone()
+        let l = match grid_length_or_percent(inner) {
+            .Some(v) => v
+            .None => return .None
+        }
+        return .Some(TrackSizing { min: TrackMin.Auto, max: TrackMax.FitContent(l) })
+    }
+    let max = match grid_max_track(s) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let min: TrackMin = if s.ends_with("fr") {
+        TrackMin.Auto
+    } else {
+        match grid_min_track(s) {
+            .Some(v) => v
+            .None => return .None
+        }
+    }
+    .Some(TrackSizing { min: min, max: max })
+}
+
+priv fn grid_named_track_list(raw: str) -> Option<(Vec<TrackSizing>, Vec<Vec<str>>)> {
+    let tracks: Vec<TrackSizing> = []
+    let names: Vec<Vec<str>> = [[]]
+    for w in style_words(raw) {
+        let word = w.trim()
+        if word.starts_with("[") {
+            if !word.ends_with("]") { return .None }
+            let inner = word[1u64..word.len() - 1u64].clone()
+            let group = match grid_line_names(inner) {
+                .Some(v) => v
+                .None => return .None
+            }
+            let last = names.len() - 1u64
+            for name in group { names[last].push(name.clone()) }
+        } else {
+            let track = match grid_track(word) {
+                .Some(v) => v
+                .None => return .None
+            }
+            tracks.push(track)
+            let empty: Vec<str> = []
+            names.push(empty)
+        }
+    }
+    if tracks.len() == 0u64 { return .None }
+    let line_names: Vec<Vec<str>> = if grid_all_empty(names) { [] } else { names }
+    .Some((tracks, line_names))
+}
+
+priv fn grid_template_parse(raw: str) -> Option<GridTemplate> {
+    let s = raw.trim()
+    if s == "none" || s.is_empty() {
+        return .Some(GridTemplate {})
+    }
+    let components: Vec<GridTemplateComponent> = []
+    let names: Vec<Vec<str>> = [[]]
+    for w in style_words(s) {
+        let word = w.trim()
+        if word.starts_with("[") {
+            if !word.ends_with("]") { return .None }
+            let inner = word[1u64..word.len() - 1u64].clone()
+            let group = match grid_line_names(inner) {
+                .Some(v) => v
+                .None => return .None
+            }
+            let last = names.len() - 1u64
+            for name in group { names[last].push(name.clone()) }
+        } else if word.starts_with("repeat(") && word.ends_with(")") {
+            let inner = word[7u64..word.len() - 1u64].clone()
+            let parts = style_split_top(inner, ',')
+            if parts.len() != 2u64 { return .None }
+            let count_text = parts[0].trim()
+            let count: RepeatCount = if count_text == "auto-fill" {
+                .AutoFill
+            } else if count_text == "auto-fit" {
+                .AutoFit
+            } else {
+                let n: u64 = std.num.parse_u64(count_text) ?? return .None
+                if n == 0u64 || n > 65535u64 { return .None }
+                .Count(n.to_u16())
+            }
+            let parsed = match grid_named_track_list(parts[1].clone()) {
+                .Some(v) => v
+                .None => return .None
+            }
+            components.push(GridTemplateComponent.Repeat(GridTemplateRepetition {
+                count: count,
+                tracks: parsed.0,
+                line_names: parsed.1,
+            }))
+            let empty: Vec<str> = []
+            names.push(empty)
+        } else {
+            let track = match grid_track(word) {
+                .Some(v) => v
+                .None => return .None
+            }
+            components.push(GridTemplateComponent.Single(track))
+            let empty: Vec<str> = []
+            names.push(empty)
+        }
+    }
+    let line_names: Vec<Vec<str>> = if grid_all_empty(names) { [] } else { names }
+    .Some(GridTemplate { components: components, line_names: line_names })
+}
+
+priv fn grid_auto_tracks_parse(raw: str) -> Option<Vec<TrackSizing>> {
+    let out: Vec<TrackSizing> = []
+    for w in style_words(raw) {
+        let track = match grid_track(w) {
+            .Some(v) => v
+            .None => return .None
+        }
+        out.push(track)
+    }
+    .Some(out)
+}
+
+priv fn grid_auto_flow_parse(raw: str) -> Option<GridAutoFlow> {
+    let words: Vec<str> = []
+    for w in std.text.split_whitespace(raw) { words.push(w.clone()) }
+    if words.len() == 1u64 {
+        return match words[0] {
+            "row" => .Some(GridAutoFlow.Row)
+            "column" => .Some(GridAutoFlow.Column)
+            "dense" => .Some(GridAutoFlow.RowDense)
+            _ => .None
+        }
+    }
+    if words.len() == 2u64 {
+        return match (words[0].clone(), words[1].clone()) {
+            ("row", "dense") => .Some(GridAutoFlow.RowDense)
+            ("dense", "row") => .Some(GridAutoFlow.RowDense)
+            ("column", "dense") => .Some(GridAutoFlow.ColumnDense)
+            ("dense", "column") => .Some(GridAutoFlow.ColumnDense)
+            _ => .None
+        }
+    }
+    .None
+}
+
+priv fn grid_parse_i64(raw: str) -> Option<i64> {
+    let n: i64 = std.num.parse_i64(raw.trim()) ?? return .None
+    .Some(n)
+}
+
+priv fn grid_placement_parse(raw: str) -> Option<GridPlacement> {
+    let s = raw.trim()
+    if s == "auto" { return .Some(GridPlacement.Auto) }
+    let span = false
+    let number: Option<i64> = .None
+    let name: Option<str> = .None
+    let total = 0u64
+    for w in std.text.split_whitespace(s) {
+        total += 1u64
+        if w == "span" && !span {
+            span = true
+        } else {
+            match grid_parse_i64(w) {
+                .Some(n) => {
+                    if number is .Some(_) || n == 0i64 || n < -32768i64 || n > 32767i64 {
+                        return .None
+                    }
+                    number = .Some(n)
+                }
+                .None => {
+                    if name is .Some(_) { return .None }
+                    let ident = match grid_ident(w) {
+                        .Some(v) => v
+                        .None => return .None
+                    }
+                    name = .Some(ident)
+                }
+            }
+        }
+    }
+    if total == 0u64 { return .None }
+    match (span, number, name) {
+        (true, .Some(n), .None) => {
+            if n <= 0i64 { return .None }
+            .Some(GridPlacement.Span(n.to_u16()))
+        }
+        (true, .None, .Some(n)) => .Some(GridPlacement.NamedSpan(n, 1u16))
+        (true, .Some(n), .Some(nm)) => {
+            if n <= 0i64 { return .None }
+            .Some(GridPlacement.NamedSpan(nm, n.to_u16()))
+        }
+        (false, .Some(n), .None) => .Some(GridPlacement.Line(n.to_i16()))
+        (false, .None, .Some(n)) => .Some(GridPlacement.NamedLine(n, 0i16))
+        (false, .Some(n), .Some(nm)) => .Some(GridPlacement.NamedLine(nm, n.to_i16()))
+        _ => .None,
+    }
+}
+
+priv fn grid_line_from(move start: GridPlacement) -> GridLine {
+    let end: GridPlacement = match start {
+        .NamedLine(name, 0i16) => .NamedLine(name.clone(), 0i16)
+        _ => .Auto
+    }
+    GridLine { start: start, end: end }
+}
+
+priv fn grid_line_parse(raw: str) -> Option<GridLine> {
+    let s = raw.trim()
+    let slash = style_find_byte(s, '/')
+    match slash {
+        .Some(at) => {
+            let a = match grid_placement_parse(s[0..at].clone()) {
+                .Some(v) => v
+                .None => return .None
+            }
+            let b = match grid_placement_parse(s[at + 1u64..].clone()) {
+                .Some(v) => v
+                .None => return .None
+            }
+            .Some(GridLine { start: a, end: b })
+        }
+        .None => {
+            let start = match grid_placement_parse(s) {
+                .Some(v) => v
+                .None => return .None
+            }
+            .Some(grid_line_from(move start))
+        }
+    }
+}
+
+priv fn grid_line_index(n: f64) -> Option<GridPlacement> {
+    if !std.f64.is_finite(n) { return .None }
+    let raw = n.to_i64()
+    let clamped = if raw < -32768i64 { -32768i64 }
+        else if raw > 32767i64 { 32767i64 }
+        else { raw }
+    if clamped == 0i64 { return .None }
+    .Some(GridPlacement.Line(clamped.to_i16()))
+}

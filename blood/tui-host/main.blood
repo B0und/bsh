@@ -1,0 +1,318 @@
+/// `bsh-tui`: standalone terminal host for a Native Shell JavaScript bundle.
+///
+/// `bsh.tui.host.main` reads one bundle file, enters raw mode and the alternate
+/// screen, drives a `Surface` engine from decoded terminal input, resizes and
+/// a monotonic frame clock, writes incremental ANSI diffs, and restores the
+/// terminal on normal exit, signals, I/O errors and JavaScript failures.
+namespace bsh.tui.host
+
+const FRAME_NANOS: u64 = 16_000_000u64
+const INPUT_POLL_NANOS: u64 = 16_000_000u64
+const MAX_INPUT_BYTES: u64 = 4096u64
+
+/// A fatal host error reported after the terminal has been restored.
+pub struct HostError {
+    pub message: str
+}
+
+priv fn host_environment() -> bsh.tui.Environment needs { std.sys.Env } {
+    let env = bsh.tui.Environment.new()
+    let keys = [
+        "TERM",
+        "TERM_PROGRAM",
+        "TERM_PROGRAM_VERSION",
+        "COLORTERM",
+        "NO_COLOR",
+        "NSH_TUI_COLORS",
+        "TMUX",
+        "KITTY_WINDOW_ID",
+        "ALACRITTY_WINDOW_ID",
+        "WEZTERM_EXECUTABLE",
+        "GHOSTTY_RESOURCES_DIR",
+        "WT_SESSION",
+        "VTE_VERSION",
+    ]
+    for key in keys {
+        match std.sys.Env.var(key) {
+            .Some(value) => {
+                env = env.with(key, value)
+            }
+            .None => {}
+        }
+    }
+    env
+}
+
+priv fn terminal_grid(fd: std.os.Fd) -> Option<(u64, u64)> needs { std.sys.Tty } {
+    let queried = try std.sys.Tty.winsize(fd)
+    match queried {
+        .Ok(size) => .Some(bsh.tui.clamp_grid(size.cols.to_u64(), size.rows.to_u64()))
+        .Err(_) => .None
+    }
+}
+
+priv fn write_terminal(bytes: str) -> bool needs { std.sys.Stdio } {
+    if bytes.len() == 0u64 {
+        return true
+    }
+    let written = try std.sys.Stdio.write_out(bytes)
+    match written {
+        .Ok(_) => true
+        .Err(_) => false,
+    }
+}
+
+priv fn close_watcher(move watcher: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let closed = try std.sys.Signals.close(move watcher)
+    match closed {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn close_poller(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    let closed = try std.sys.Poll.close(mut poller)
+    match closed {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn signal_requested(watcher: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    loop {
+        let received = try std.sys.Signals.try_recv(watcher)
+        match received {
+            .Ok(.Some(_)) => return true
+            .Ok(.None) => return false
+            .Err(_) => return true
+        }
+    }
+    false
+}
+
+/// Runs one terminal session to completion. Every path after `Session.enter`
+/// restores the terminal through defers before this function returns.
+pub fn run_bundle(
+    source: str,
+    options: bsh.tui.SurfaceOptions,
+) -> () needs {
+    std.sys.Env,
+    std.os.Libc,
+    std.sys.Stdio,
+    std.sys.Tty,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Signals,
+    bsh.js.Native,
+} fails { HostError } {
+    let caps = bsh.tui.capabilities(bsh.tui.Replies {}, host_environment())
+    let stdin = std.os.from_raw(0)
+    defer std.os.close_quiet(move stdin)
+    let stdout = std.os.from_raw(1)
+    defer std.os.close_quiet(move stdout)
+
+    let entered = try bsh.tui.Session.enter(stdin, caps, true)
+    let session = match entered {
+        .Ok(value) => value
+        .Err(err) => fail HostError { message: "cannot prepare terminal ${err.path}: ${err.kind}" },
+    }
+    defer session.restore(stdin)
+
+    let initial_grid = terminal_grid(stdout)
+    let cols = match initial_grid {
+        .Some(grid) => grid.0
+        .None => bsh.tui.DEFAULT_COLUMNS
+    }
+    let rows = match initial_grid {
+        .Some(grid) => grid.1
+        .None => bsh.tui.DEFAULT_ROWS
+    }
+    let surface_options = bsh.tui.SurfaceOptions {
+        cells: options.cells
+        depth: caps.colors
+        synchronized: caps.synchronized
+    }
+    let opened = try bsh.tui.Surface.open(cols, rows, surface_options, source)
+    let surface = match opened {
+        .Ok(value) => value
+        .Err(err) => fail HostError { message: "application failed: ${err.message}" },
+    }
+    defer surface.close()
+
+    if !write_terminal(surface.render()) {
+        fail HostError { message: "cannot write to the terminal" }
+    }
+
+    let watched: Vec<std.sys.Signal> = [.Int, .Term, .Hup, .Quit]
+    let opened_watcher = try std.sys.Signals.open(watched)
+    let watcher = match opened_watcher {
+        .Ok(value) => value
+        .Err(err) => fail HostError { message: "cannot watch signals for ${err.path}: ${err.kind}" },
+    }
+    defer close_watcher(move watcher)
+
+    let opened_poller = try std.sys.Poll.open()
+    let poller = match opened_poller {
+        .Ok(value) => value
+        .Err(err) => fail HostError { message: "cannot open terminal input poller for ${err.path}: ${err.kind}" },
+    }
+    defer close_poller(mut poller)
+
+    let stdin_borrowed = stdin.borrow()
+    let input_token = std.sys.Token { raw: 1u64 }
+    let registered = try std.sys.Poll.register_fd(
+        mut poller,
+        stdin_borrowed,
+        input_token,
+        std.sys.Interest.of(.Readable),
+    )
+    match registered {
+        .Ok(_) => {}
+        .Err(err) => fail HostError { message: "cannot watch terminal input for ${err.path}: ${err.kind}" },
+    }
+
+    let last_tick = std.sys.Clock.now()
+    let running = true
+    while running {
+        if signal_requested(watcher) {
+            break
+        }
+        match terminal_grid(stdout) {
+            .Some(grid) => {
+                if grid.0 != surface.cols || grid.1 != surface.rows {
+                    let resized = try surface.resize(grid.0, grid.1)
+                    match resized {
+                        .Ok(_) => {}
+                        .Err(err) => fail HostError { message: "resize failed: ${err.message}" },
+                    }
+                }
+            }
+            .None => {}
+        }
+
+        let now = std.sys.Clock.now()
+        let elapsed_ns = if now >= last_tick { now - last_tick } else { 0u64 }
+        let wait_ns = if elapsed_ns >= FRAME_NANOS {
+            1_000_000u64
+        } else if FRAME_NANOS - elapsed_ns > INPUT_POLL_NANOS {
+            INPUT_POLL_NANOS
+        } else {
+            FRAME_NANOS - elapsed_ns
+        }
+        let events: Vec<std.sys.PollEvent> = []
+        let waited = try std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))
+        match waited {
+            .Ok(_) => {}
+            .Err(err) => fail HostError { message: "terminal poll failed for ${err.path}: ${err.kind}" },
+        }
+
+        let e = 0u64
+        while e < events.len() {
+            let event = events[e]
+            let hangup = event.hangup || event.error
+            if event.readable && event.token == input_token {
+                let input = std.bytes.Bytes.new()
+                let read = try std.sys.Stdio.read_in(mut input)
+                let n = match read {
+                    .Ok(count) => count
+                    .Err(err) => fail HostError { message: "terminal input failed for ${err.path}: ${err.kind}" },
+                }
+                if n == 0u64 {
+                    running = false
+                    break
+                }
+                let bytes = input.view_of()
+                let limit = if bytes.len() > MAX_INPUT_BYTES {
+                    MAX_INPUT_BYTES
+                } else {
+                    bytes.len()
+                }
+                let fed = try surface.feed(bytes[0..limit])
+                match fed {
+                    .Ok(_) => {}
+                    .Err(err) => fail HostError { message: "input handling failed: ${err.message}" },
+                }
+                if surface.quit {
+                    running = false
+                    break
+                }
+            }
+            if hangup {
+                running = false
+                break
+            }
+            e += 1u64
+        }
+        if !running {
+            break
+        }
+
+        let after = std.sys.Clock.now()
+        let since_tick = if after >= last_tick { after - last_tick } else { 0u64 }
+        if since_tick >= FRAME_NANOS {
+            let millis = since_tick / 1_000_000u64
+            let ticked = try surface.tick(millis)
+            match ticked {
+                .Ok(_) => {}
+                .Err(err) => fail HostError { message: "clock update failed: ${err.message}" },
+            }
+            last_tick = last_tick + millis * 1_000_000u64
+        }
+        if surface.quit {
+            break
+        }
+        if !write_terminal(surface.render()) {
+            fail HostError { message: "cannot write to the terminal" }
+        }
+    }
+}
+
+/// Reads the bundle file, runs it on a terminal, and prints any failure
+/// after the terminal has been restored.
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.sys.Tty.Live,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.Signals.Live,
+        bsh.js.Native,
+        std.os.Libc,
+    } {
+        let args = std.os.args()
+        let path: str = match args.get_view(0u64) {
+            .Some(value) => value.to_owned()
+            .None => {
+                std.sys.Stdio.eprintln("usage: bsh-tui <bundle.js>")
+                return 2u8
+            }
+        }
+        let source = try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { kind, path: err_path } => {
+                std.sys.Stdio.eprintln("bsh-tui: cannot read $err_path: $kind")
+                return 2u8
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("bsh-tui: cannot read $path: invalid UTF-8")
+                return 2u8
+            },
+        }
+        if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+            std.sys.Stdio.eprintln("bsh-tui: requires a terminal on standard input and output")
+            return 2u8
+        }
+        let outcome = try run_bundle(source, bsh.tui.SurfaceOptions {})
+        match outcome {
+            .Ok(_) => 0u8,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("bsh-tui: ${err.message}")
+                1u8
+            }
+        }
+    }
+}

@@ -1,28 +1,39 @@
-/// GTK main-thread view state: one native widget per stable tree node id.
-/// This module applies a snapshot produced on the engine worker, and routes
-/// pointer presses through the same snapshot's hit test.
+/// GTK main-thread view state: consumes incremental renderer batches and keeps
+/// one native widget per stable node id. Styles are cached per node so a frame
+/// or text change does not reload the stylesheet, and removed widgets stay
+/// owned by their handle until deleted so they can be reinserted unchanged.
 namespace bsh.linux
+
+pub struct ApplyStats {
+    pub batches: u64 = 0u64
+    pub items: u64 = 0u64
+    pub empty_batches: u64 = 0u64
+    pub created: u64 = 0u64
+    pub freed: u64 = 0u64
+    pub detached: u64 = 0u64
+    pub inserted: u64 = 0u64
+    pub labels: u64 = 0u64
+    pub css_reloads: u64 = 0u64
+    pub frames: u64 = 0u64
+    pub scroll_updates: u64 = 0u64
+}
 
 pub struct View {
     priv surface: u64
     priv prefix: str
+    priv state: UiState
     priv handles: Map<u32, u64> = Map.new()
-    priv kinds: Map<u32, bsh.render.Kind> = Map.new()
+    priv node_css: Map<u32, str> = Map.new()
     priv css: str = ""
     priv root_handle: u64 = 0u64
     priv presented: bool = false
-    priv snapshot: Option<Snapshot> = .None
-}
-
-pub fn View.new(surface: u64) -> View {
-    let prefix = "bsh-s"
-    prefix.push_u64(surface)
-    View { surface, prefix: move prefix }
 }
 
 priv fn widget_kind(kind: bsh.render.Kind) -> u32 {
     match kind {
         .Text | .Literal => WIDGET_LABEL
+        .Scroll => WIDGET_SCROLL
+        .Input => WIDGET_INPUT
         _ => WIDGET_CONTAINER
     }
 }
@@ -31,193 +42,373 @@ priv fn create_widget(surface: u64, kind: bsh.render.Kind) -> u64 needs { Gtk } 
     Gtk.widget_new(surface, widget_kind(kind))
 }
 
-priv fn apply_node_widget(mut view: View, node: RenderNode, mut retired: Map<u32, u64>) -> u64 needs { Gtk } {
-    let id = node.id
-    let old_handle = match view.handles.lookup(id) {
-        .Some(h) => h
+pub fn View.new(surface: u64, viewport: bsh.geometry.Size) -> View needs { Gtk } {
+    let prefix = "bsh-s"
+    prefix.push_u64(surface)
+    let state = UiState.new(viewport)
+    let view = View { surface, prefix: move prefix, state: move state }
+    let root_handle = create_widget(view.surface, .Root)
+    if root_handle != 0u64 {
+        Gtk.widget_add_class(root_handle, node_class(view.prefix, 1u32))
+        Gtk.surface_set_root(view.surface, root_handle)
+    }
+    view.handles.insert(1u32, root_handle)
+    view.root_handle = root_handle
+    view
+}
+
+pub fn View.set_viewport(mut view: View, viewport: bsh.geometry.Size) {
+    view.state.set_viewport(viewport)
+}
+
+fn node_css(view: View, id: u32) -> str {
+    let idx = id.to_u64()
+    if idx >= view.state.slots.len() || !view.state.slots[idx].live { return "" }
+    node_style_css(view.state.slots[idx], node_class(view.prefix, id))
+}
+
+priv fn apply_label(view: View, id: u32) -> u64 needs { Gtk } {
+    let idx = id.to_u64()
+    if idx >= view.state.slots.len() || !view.state.slots[idx].live { return 0u64 }
+    let kind = view.state.slots[idx].kind
+    match kind {
+        .Text | .Literal => {}
+        _ => return 0u64
+    }
+    let handle = match view.handles.lookup(id) {
+        .Some(value) => value
         .None => 0u64
     }
-    let same_kind = match view.kinds.lookup(id) {
-        .Some(k) => k == node.kind
-        .None => false
-    }
-    let handle = old_handle
-    if old_handle == 0u64 || !same_kind {
-        if old_handle != 0u64 { retired.insert(id, old_handle) }
-        let fresh = create_widget(view.surface, node.kind)
-        handle = fresh
-        view.handles.insert(id, fresh)
-        view.kinds.insert(id, node.kind)
-        if fresh != 0u64 {
-            let class_name = node_class(view.prefix, id)
-            Gtk.widget_add_class(fresh, class_name)
-        }
-    }
-    if handle != 0u64 {
-        let visible: u32 = if node.style.display is .None { 0u32 } else { 1u32 }
-        Gtk.widget_set_visible(handle, visible)
-        let clip: u32 = if node_clips(node) { 1u32 } else { 0u32 }
-        Gtk.widget_set_clip(handle, clip)
-    }
-    handle
+    if handle == 0u64 { return 0u64 }
+    let node = view.state.slots[idx]
+    let content = node.content.clone()
+    let runs = label_runs(view.state, id)
+    let font = effective_font(view.state, id)
+    let align = align_code(font.align)
+    let wrap: u32 = if node.style.wrap is .NoWrap { 0u32 } else { 1u32 }
+    Gtk.label_set_content(handle, content, runs.view_of(), align, wrap, node.max_lines)
+    1u64
 }
 
-priv fn apply_label(node: RenderNode, handle: u64) needs { Gtk } {
-    if handle == 0u64 { return }
-    match node.kind {
-        .Text | .Literal => {
-            let body: [u8] = node.content
-            let runs = label_runs(node)
-            let align = align_code(node.style.font.align)
-            let wrap: u32 = if node.style.wrap is .NoWrap { 0u32 } else { 1u32 }
-            Gtk.label_set_content(handle, body, runs.view_of(), align, wrap, node.max_lines)
-        }
-        _ => {}
-    }
-}
-
-/// Consume one surface-local snapshot in a batch. Existing widgets stay keyed
-/// by tree node id while placements, text and styles are refreshed; nodes
-/// absent from the snapshot are freed after live children are reparented.
-pub fn View.apply(mut view: View, move snapshot: Snapshot) needs { Gtk } {
-    let old_order: Vec<u32> = []
-    let retired_by_id: Map<u32, u64> = Map.new()
-    let previous = std.mem.replace<Option<Snapshot>>(mut view.snapshot, .None)
-    match move previous {
-        .Some(old) => {
-            for node in old.nodes { old_order.push(node.id) }
-            let i = old_order.len()
-            while i > 0u64 {
-                i -= 1u64
-                let id = old_order[i]
-                if find_node(snapshot, id).is_none() {
-                    match view.handles.remove(id) {
-                        .Some(handle) => if handle != 0u64 { retired_by_id.insert(id, handle) }
-                        .None => {}
-                    }
-                    let _ = view.kinds.remove(id)
-                }
+priv fn collect_label_subtree(
+    view: View,
+    start: u32,
+    mut dirty: Map<u32, bool>,
+) {
+    let stack: Vec<u32> = [start]
+    while stack.try_pop() is .Some(id) {
+        let idx = id.to_u64()
+        if idx >= view.state.slots.len() || !view.state.slots[idx].live { continue }
+        let kind = view.state.slots[idx].kind
+        if kind is .Text || kind is .Literal {
+            if view.handles.lookup(id).is_some() {
+                dirty.insert(id, true)
             }
         }
-        .None => {}
+        for child in view.state.slots[idx].children {
+            stack.push(child)
+        }
     }
+}
 
-    let node_handles: Vec<u64> = Vec.filled<u64>(snapshot.nodes.len(), 0u64)
-    for i in 0..snapshot.nodes.len() {
-        let node = snapshot.nodes[i]
-        let handle = apply_node_widget(mut view, node, mut retired_by_id)
-        node_handles[i] = handle
-        apply_label(node, handle)
+priv fn parent_font_custom(view: View, id: u32) -> bool {
+    if id == 0u32 { return false }
+    effective_font(view.state, id) != bsh.render.Font {}
+}
+
+priv fn mark_scroll_chain(
+    state: UiState,
+    start: u32,
+    mut dirty: Map<u32, bool>,
+) {
+    let cur = start
+    let guard = 0u64
+    while cur != 0u32 && guard < 65536u64 {
+        let idx = cur.to_u64()
+        if idx >= state.slots.len() || !state.slots[idx].live { break }
+        let kind = state.slots[idx].kind
+        let parent = state.slots[idx].parent
+        if kind is .Scroll && dirty.lookup(cur).is_none() {
+            dirty.insert(cur, true)
+        }
+        cur = parent
+        guard += 1u64
     }
+}
 
-    let root_handle = match find_node(snapshot, snapshot.root) {
-        .Some(index) => node_handles[index.to_u64()]
+priv fn mark_node_scroll_chain(
+    state: UiState,
+    id: u32,
+    mut dirty: Map<u32, bool>,
+) {
+    let idx = id.to_u64()
+    if idx < state.slots.len() && state.slots[idx].live {
+        if state.slots[idx].kind is .Scroll && dirty.lookup(id).is_none() {
+            dirty.insert(id, true)
+        }
+        let parent = state.slots[idx].parent
+        if parent != 0u32 { mark_scroll_chain(state, parent, mut dirty) }
+    }
+}
+
+priv fn widget_handle(view: View, id: u32) -> u64 {
+    match view.handles.lookup(id) {
+        .Some(handle) => handle
         .None => 0u64
     }
-    if root_handle != 0u64 && root_handle != view.root_handle {
-        Gtk.surface_set_root(view.surface, root_handle)
-        view.root_handle = root_handle
-    }
+}
 
-    for i in 0..snapshot.nodes.len() {
-        let node = snapshot.nodes[i]
-        if node.id == snapshot.root || node.parent == 0u32 { continue }
-        let child_handle = node_handles[i]
-        let parent_handle = match find_node(snapshot, node.parent) {
-            .Some(index) => node_handles[index.to_u64()]
-            .None => 0u64
+/// Apply one incremental batch and return the work actually performed.
+/// Empty batches do no widget, CSS or layout work.
+pub fn View.apply_batch(
+    mut view: View,
+    move items: Vec<bsh.render.Mount>,
+    viewport: bsh.geometry.Size,
+) -> ApplyStats needs { Gtk } {
+    let stats = ApplyStats {}
+    view.state.set_viewport(viewport)
+    stats.batches = 1u64
+    if items.len() == 0u64 {
+        stats.empty_batches = 1u64
+        if !view.presented && view.root_handle != 0u64 {
+            Gtk.surface_present(view.surface)
+            view.presented = true
         }
-        if child_handle != 0u64 && parent_handle != 0u64 {
-            Gtk.widget_place(
-                parent_handle,
-                child_handle,
-                node.frame.origin.x,
-                node.frame.origin.y,
-                node.frame.size.width,
-                node.frame.size.height,
-            )
-        }
+        return stats
     }
+    stats.items = items.len()
+    let updates = view.state.apply_items(move items)
+    let mut_css_dirty = false
+    let scroll_dirty: Map<u32, bool> = Map.new()
+    let labels_dirty: Map<u32, bool> = Map.new()
 
-    for i in 0..snapshot.nodes.len() {
-        let node = snapshot.nodes[i]
-        let parent_handle = node_handles[i]
-        if parent_handle == 0u64 || node.children.len() == 0u64 { continue }
-        let child_handles: Vec<u64> = Vec.with_capacity(node.children.len())
-        for child_id in node.children {
-            match find_node(snapshot, child_id) {
-                .Some(index) => {
-                    let h = node_handles[index.to_u64()]
-                    if h != 0u64 { child_handles.push(h) }
+    for update in move updates {
+        match move update {
+            .Created { id, kind } => {
+                let old = widget_handle(view, id)
+                if old != 0u64 {
+                    Gtk.widget_free(old)
+                    stats.freed += 1u64
                 }
+                let handle = create_widget(view.surface, kind)
+                view.handles.insert(id, handle)
+                if handle != 0u64 {
+                    Gtk.widget_add_class(handle, node_class(view.prefix, id))
+                    let idx = id.to_u64()
+                    if idx < view.state.slots.len() && view.state.slots[idx].live {
+                        let node = view.state.slots[idx]
+                        let visible: u32 = if node.style.display is .None { 0u32 } else { 1u32 }
+                        Gtk.widget_set_visible(handle, visible)
+                        let clip: u32 = if node_clips(node) { 1u32 } else { 0u32 }
+                        Gtk.widget_set_clip(handle, clip)
+                    }
+                }
+                let css = node_css(view, id)
+                let had = view.node_css.lookup(id).is_some()
+                if css.len() > 0u64 || had {
+                    view.node_css.insert(id, css)
+                    mut_css_dirty = true
+                }
+                stats.created += 1u64
+            }
+            .Inserted { parent, child, before, old_parent } => {
+                let parent_handle = widget_handle(view, parent)
+                let child_handle = widget_handle(view, child)
+                let before_handle = if before == 0u32 { 0u64 } else { widget_handle(view, before) }
+                if parent_handle != 0u64 && child_handle != 0u64 {
+                    Gtk.widget_insert_before(parent_handle, child_handle, before_handle)
+                    stats.inserted += 1u64
+                }
+                mark_scroll_chain(view.state, parent, mut scroll_dirty)
+                if parent_font_custom(view, parent) || parent_font_custom(view, old_parent) {
+                    collect_label_subtree(view, child, mut labels_dirty)
+                }
+            }
+            .Removed { id, parent } => {
+                let handle = widget_handle(view, id)
+                if handle != 0u64 {
+                    Gtk.widget_detach(handle)
+                    stats.detached += 1u64
+                }
+                mark_scroll_chain(view.state, parent, mut scroll_dirty)
+            }
+            .Deleted { ids, parent } => {
+                if parent != 0u32 {
+                    mark_scroll_chain(view.state, parent, mut scroll_dirty)
+                }
+                let i = ids.len()
+                while i > 0u64 {
+                    i -= 1u64
+                    let id = ids[i]
+                    match view.handles.remove(id) {
+                        .Some(handle) => {
+                            if handle != 0u64 {
+                                Gtk.widget_free(handle)
+                                stats.freed += 1u64
+                            }
+                        }
+                        .None => {}
+                    }
+                    let _ = view.node_css.remove(id)
+                }
+                mut_css_dirty = true
+            }
+            .StyleChanged { id, font_changed, wrap_changed } => {
+                let idx = id.to_u64()
+                if idx >= view.state.slots.len() || !view.state.slots[idx].live { continue }
+                if view.handles.lookup(id) is .Some(handle) {
+                    if handle != 0u64 {
+                        let node = view.state.slots[idx]
+                        let visible: u32 = if node.style.display is .None { 0u32 } else { 1u32 }
+                        Gtk.widget_set_visible(handle, visible)
+                        let clip: u32 = if node_clips(node) { 1u32 } else { 0u32 }
+                        Gtk.widget_set_clip(handle, clip)
+                    }
+                }
+                let css = node_css(view, id)
+                let old = match view.node_css.lookup(id) {
+                    .Some(value) => value.clone()
+                    .None => ""
+                }
+                if css != old {
+                    if css.len() > 0u64 {
+                        view.node_css.insert(id, css)
+                    } else {
+                        let _ = view.node_css.remove(id)
+                    }
+                    mut_css_dirty = true
+                }
+                if font_changed {
+                    collect_label_subtree(view, id, mut labels_dirty)
+                } else if wrap_changed {
+                    let kind = view.state.slots[idx].kind
+                    if (kind is .Text || kind is .Literal) && view.handles.lookup(id).is_some() {
+                        labels_dirty.insert(id, true)
+                    }
+                }
+            }
+            .TextChanged { id } => {
+                labels_dirty.insert(id, true)
+            }
+            .MaxLinesChanged { id } => {
+                labels_dirty.insert(id, true)
+            }
+            .FrameChanged { id } => {
+                let idx = id.to_u64()
+                if idx >= view.state.slots.len() || !view.state.slots[idx].live { continue }
+                let handle = widget_handle(view, id)
+                let parent = view.state.slots[idx].parent
+                let parent_handle = if parent != 0u32 { widget_handle(view, parent) } else { 0u64 }
+                if handle != 0u64 && parent_handle != 0u64 {
+                    let frame = view.state.slots[idx].frame
+                    Gtk.widget_place(
+                        parent_handle,
+                        handle,
+                        frame.origin.x,
+                        frame.origin.y,
+                        frame.size.width,
+                        frame.size.height,
+                    )
+                    stats.frames += 1u64
+                }
+                mark_node_scroll_chain(view.state, id, mut scroll_dirty)
+            }
+            .PressChanged { id } => { let _ = id }
+            .PointerChanged { id } => { let _ = id }
+            .TestIdChanged { id } => { let _ = id }
+            .LabelChanged { id } => { let _ = id }
+            .Ignored => {}
+        }
+    }
+
+    let label_ids: Vec<u32> = []
+    for id in labels_dirty.keys_view() { label_ids.push(id) }
+    for id in label_ids {
+        stats.labels += apply_label(view, id)
+    }
+
+    let dirty_ids: Vec<u32> = []
+    for id in scroll_dirty.keys_view() { dirty_ids.push(id) }
+    for id in dirty_ids {
+        let idx = id.to_u64()
+        if idx >= view.state.slots.len() || !view.state.slots[idx].live { continue }
+        if view.state.slots[idx].kind != .Scroll { continue }
+        let handle = widget_handle(view, id)
+        if handle != 0u64 {
+            let (w, h) = content_extent(view.state, id)
+            Gtk.widget_set_scroll_extent(handle, w, h)
+            stats.scroll_updates += 1u64
+        }
+    }
+
+    if mut_css_dirty {
+        let css = ""
+        for id in view.node_css.keys_view() {
+            match view.node_css.lookup(id) {
+                .Some(value) => css.push(value)
                 .None => {}
             }
         }
-        Gtk.widget_sync_children(parent_handle, child_handles.view_of())
-    }
-
-    // Free retired widgets descendants-first using the old preorder snapshot:
-    // freeing a container must never destroy a child still owned by the map.
-    let oi = old_order.len()
-    while oi > 0u64 {
-        oi -= 1u64
-        let id = old_order[oi]
-        match retired_by_id.lookup(id) {
-            .Some(handle) => if handle != 0u64 { Gtk.widget_free(handle) }
-            .None => {}
+        if css != view.css {
+            Gtk.surface_set_css(view.surface, css)
+            view.css = move css
+            stats.css_reloads += 1u64
         }
     }
 
-    let css = snapshot_css(snapshot, view.prefix)
-    if css != view.css {
-        Gtk.surface_set_css(view.surface, css)
-        view.css = css
-    }
-
-    if !view.presented && root_handle != 0u64 {
+    if !view.presented && view.root_handle != 0u64 {
         Gtk.surface_present(view.surface)
         view.presented = true
     }
-    view.snapshot = .Some(move snapshot)
+    stats
 }
 
-/// Hit-test a click from GTK against the latest batch snapshot.
-pub fn View.press_target(view: View, x: f32, y: f32) -> u32 {
-    match view.snapshot {
-        .Some(snapshot) => hit_test_press(snapshot, x, y)
-        .None => 0u32
+/// Hit-test a click from GTK against the latest incremental state, accounting
+/// for native scroll offsets read on the GTK thread.
+pub fn View.press_target(view: View, x: f32, y: f32) -> u32 needs { Gtk } {
+    let offsets: Map<u32, ScrollOffset> = Map.new()
+    for id in view.handles.keys_view() {
+        let idx = id.to_u64()
+        if idx >= view.state.slots.len() || !view.state.slots[idx].live { continue }
+        if view.state.slots[idx].kind != .Scroll { continue }
+        if view.handles.lookup(id) is .Some(handle) {
+            if handle != 0u64 {
+                offsets.insert(id, ScrollOffset {
+                    x: Gtk.widget_scroll_offset_x(handle)
+                    y: Gtk.widget_scroll_offset_y(handle)
+                })
+            }
+        }
+    }
+    if offsets.len() == 0u64 {
+        hit_test_press(view.state, x, y)
+    } else {
+        hit_test_press_with(view.state, x, y, offsets)
     }
 }
 
 /// Free every native widget owned by this surface view before close.
 pub fn View.dispose(mut view: View) needs { Gtk } {
-    let previous = std.mem.replace<Option<Snapshot>>(mut view.snapshot, .None)
-    match move previous {
-        .Some(s) => {
-            let i = s.nodes.len()
-            while i > 0u64 {
-                i -= 1u64
-                let id = s.nodes[i].id
-                match view.handles.remove(id) {
-                    .Some(handle) => if handle != 0u64 { Gtk.widget_free(handle) }
-                    .None => {}
-                }
-                let _ = view.kinds.remove(id)
-            }
-        }
-        .None => {}
-    }
-    let ids: Vec<u32> = Vec.with_capacity(view.handles.len())
-    for id in view.handles.keys_view() { ids.push(id) }
+    let ids = view.state.postorder()
     for id in ids {
         match view.handles.remove(id) {
             .Some(handle) => if handle != 0u64 { Gtk.widget_free(handle) }
             .None => {}
         }
-        let _ = view.kinds.remove(id)
+        let _ = view.node_css.remove(id)
+    }
+    let remaining: Vec<u32> = []
+    for id in view.handles.keys_view() { remaining.push(id) }
+    for id in remaining {
+        match view.handles.remove(id) {
+            .Some(handle) => if handle != 0u64 { Gtk.widget_free(handle) }
+            .None => {}
+        }
+        let _ = view.node_css.remove(id)
     }
     view.handles.clear()
-    view.kinds.clear()
+    view.node_css.clear()
     view.root_handle = 0u64
     view.presented = false
+    view.css = ""
 }

@@ -12,6 +12,19 @@ pub enum StyleValue {
     Number(f64)
     Text(str)
     Bool(bool)
+    /// A structured array value (shadows, transform steps, translate/scale pairs).
+    List(Vec<StyleValue>)
+    /// A structured object value (`{ x, y, blur, color }` and the like).
+    Object(Vec<StyleField>)
+    /// `null` / `undefined`: reset the property to its default.
+    Null
+}
+
+/// One named field of a structured style object.
+@derive(Eq, Show)
+pub struct StyleField {
+    pub key: str
+    pub value: StyleValue
 }
 
 /// A rejected style property or value.
@@ -36,6 +49,7 @@ priv enum StyleLineHeight {
     Normal
     Points(f32)
     Multiple(f32)
+    Em(f32)
 }
 
 @derive(Copy)
@@ -100,6 +114,16 @@ priv fn style_value_text(v: StyleValue) -> str {
         }
         .Text(s) => "text '$s'"
         .Bool(b) => if b { "bool true" } else { "bool false" },
+        .List(_) => "list",
+        .Object(_) => "object",
+        .Null => "null",
+    }
+}
+
+priv fn style_is_null(v: StyleValue) -> bool {
+    match v {
+        .Null => true
+        _ => false,
     }
 }
 
@@ -230,7 +254,8 @@ priv fn style_parse_display(v: StyleValue) -> Option<Display> {
             _ => .None
         }
         .Number(_) => .None
-        .Bool(_) => .None
+        .Bool(_) | .List(_) | .Object(_) => .None
+        .Null => .Some(Display.Flex)
     }
 }
 
@@ -244,7 +269,8 @@ priv fn style_parse_direction(v: StyleValue) -> Option<Direction> {
             _ => .None
         }
         .Number(_) => .None
-        .Bool(_) => .None
+        .Bool(_) | .List(_) | .Object(_) => .None
+        .Null => .Some(Direction.Column)
     }
 }
 
@@ -257,7 +283,8 @@ priv fn style_parse_position(v: StyleValue) -> Option<Position> {
             _ => .None
         }
         .Number(_) => .None
-        .Bool(_) => .None
+        .Bool(_) | .List(_) | .Object(_) => .None
+        .Null => .Some(Position.Relative)
     }
 }
 
@@ -270,7 +297,8 @@ priv fn style_parse_wrap(v: StyleValue) -> Option<Wrap> {
             _ => .None
         }
         .Number(_) => .None
-        .Bool(_) => .None
+        .Bool(_) | .List(_) | .Object(_) => .None
+        .Null => .Some(Wrap.NoWrap)
     }
 }
 
@@ -289,7 +317,8 @@ priv fn style_parse_align_items(v: StyleValue) -> Option<Align> {
     match v {
         .Text(s) => style_align_from_keyword(s.trim())
         .Number(_) => .None
-        .Bool(_) => .None
+        .Bool(_) | .List(_) | .Object(_) => .None
+        .Null => .Some(Align.Stretch)
     }
 }
 
@@ -306,7 +335,8 @@ priv fn style_parse_align_self(v: StyleValue) -> Option<StyleAlignSelf> {
             }
         }
         .Number(_) => .None
-        .Bool(_) => .None
+        .Bool(_) | .List(_) | .Object(_) => .None
+        .Null => .Some(StyleAlignSelf.Auto)
     }
 }
 
@@ -322,7 +352,8 @@ priv fn style_parse_justify(v: StyleValue) -> Option<Justify> {
             _ => .None
         }
         .Number(_) => .None
-        .Bool(_) => .None
+        .Bool(_) | .List(_) | .Object(_) => .None
+        .Null => .Some(Justify.Start)
     }
 }
 
@@ -349,7 +380,8 @@ priv fn style_parse_len(v: StyleValue) -> Option<StyleLen> {
             }
             .None
         }
-        .Bool(_) => .None
+        .Bool(_) | .List(_) | .Object(_) => .None
+        .Null => .Some(StyleLen.Auto)
     }
 }
 
@@ -383,6 +415,7 @@ priv fn style_parse_size(v: StyleValue) -> Option<bsh.geometry.Length> {
 /// Padding or a gap: number of points or percentage, no `auto`, never
 /// negative.
 priv fn style_parse_padding_len(v: StyleValue) -> Option<bsh.geometry.Length> {
+    if style_is_null(v) { return .Some(pt(0.0)) }
     let len = match style_parse_len(v) {
         .Some(l) => l
         .None => return .None
@@ -396,6 +429,7 @@ priv fn style_parse_padding_len(v: StyleValue) -> Option<bsh.geometry.Length> {
 
 /// A margin or inset edge: points, percentage, `auto`, or negative.
 priv fn style_parse_lpa(v: StyleValue) -> Option<bsh.geometry.Length> {
+    if style_is_null(v) { return .Some(pt(0.0)) }
     let len = match style_parse_len(v) {
         .Some(l) => l
         .None => return .None
@@ -413,7 +447,8 @@ priv fn style_parse_factor(v: StyleValue) -> Option<f32> {
             if x >= 0.0 { .Some(x) } else { .None }
         }
         .Text(_) => .None
-        .Bool(_) => .None
+        .Bool(_) | .List(_) | .Object(_) => .None
+        .Null => .Some(0.0)
     }
 }
 
@@ -457,6 +492,7 @@ priv fn style_flex_basis_value(token: str) -> Option<bsh.geometry.Length> {
 priv fn style_parse_flex(v: StyleValue) -> Option<(f32, f32, bsh.geometry.Length)> {
     let zero = bsh.geometry.Length.from_points(bsh.geometry.px(0.0))
     match v {
+        .Null => .Some((0.0, 0.0, bsh.geometry.Length.Auto))
         .Number(n) => {
             let grow = match style_f32(n) {
                 .Some(x) => x
@@ -539,7 +575,7 @@ priv fn style_parse_flex(v: StyleValue) -> Option<(f32, f32, bsh.geometry.Length
             }
             .None
         }
-        .Bool(_) => .None
+        .Bool(_) | .List(_) | .Object(_) => .None
     }
 }
 
@@ -581,7 +617,8 @@ priv fn style_parse_aspect_ratio(v: StyleValue) -> Option<StyleAspect> {
                 }
             }
         }
-        .Bool(_) => .None
+        .Bool(_) | .List(_) | .Object(_) => .None
+        .Null => .Some(StyleAspect.Auto)
     }
 }
 
@@ -589,26 +626,43 @@ priv fn style_parse_aspect_ratio(v: StyleValue) -> Option<StyleAspect> {
 // Font and paint values
 // ---------------------------------------------------------------------------
 
-priv fn style_parse_font_size(v: StyleValue) -> Option<f32> {
+priv fn style_parse_font_size(v: StyleValue) -> Option<(Option<f32>, Option<f32>)> {
     match v {
         .Number(n) => {
             let x = match style_f32(n) {
                 .Some(value) => value
                 .None => return .None
             }
-            if x >= 0.0 { .Some(x) } else { .None }
+            if x >= 0.0 { .Some((.Some(x), .None)) } else { .None }
         }
         .Text(s) => {
             let t = s.trim()
-            if t.ends_with("%") || style_is_em(t) { return .None }
+            if t.ends_with("%") {
+                let n = match style_number_f32(t[0..t.len() - 1u64]) {
+                    .Some(value) => value
+                    .None => return .None
+                }
+                let m = n / 100.0
+                if m < 0.0 || !std.f32.is_finite(m) { return .None }
+                return .Some((.None, .Some(m)))
+            }
+            if style_is_em(t) {
+                let n = match style_unit_number(t, "em") {
+                    .Some(value) => value
+                    .None => return .None
+                }
+                if n < 0.0 || !std.f32.is_finite(n) { return .None }
+                return .Some((.None, .Some(n)))
+            }
             let x = match style_css_length(t) {
                 .Some(value) => value
                 .None => return .None
             }
             if x < 0.0 || !std.f32.is_finite(x) { return .None }
-            .Some(x)
+            .Some((.Some(x), .None))
         }
-        .Bool(_) => .None
+        .Bool(_) | .List(_) | .Object(_) => .None
+        .Null => .Some((.None, .None))
     }
 }
 
@@ -628,7 +682,7 @@ priv fn style_parse_font_weight(v: StyleValue) -> Option<u32> {
             let w = if raw < 100u64 { 100u64 } else if raw > 900u64 { 900u64 } else { raw }
             .Some(w.to_u32())
         }
-        .Bool(_) => .None
+        .Bool(_) | .List(_) | .Object(_) | .Null => .None
     }
 }
 
@@ -654,7 +708,23 @@ priv fn style_parse_line_height(v: StyleValue) -> Option<StyleLineHeight> {
                 if x < 0.0 || !std.f32.is_finite(x) { return .None }
                 return .Some(StyleLineHeight.Points(x))
             }
-            if t.ends_with("%") || style_is_em(t) { return .None }
+            if t.ends_with("%") {
+                let n = match style_number_f32(t[0..t.len() - 1u64]) {
+                    .Some(value) => value
+                    .None => return .None
+                }
+                let m = n / 100.0
+                if m < 0.0 || !std.f32.is_finite(m) { return .None }
+                return .Some(StyleLineHeight.Em(m))
+            }
+            if style_is_em(t) {
+                let n = match style_unit_number(t, "em") {
+                    .Some(value) => value
+                    .None => return .None
+                }
+                if n < 0.0 || !std.f32.is_finite(n) { return .None }
+                return .Some(StyleLineHeight.Em(n))
+            }
             let m = match style_number_f32(t) {
                 .Some(value) => value
                 .None => return .None
@@ -662,19 +732,39 @@ priv fn style_parse_line_height(v: StyleValue) -> Option<StyleLineHeight> {
             if m < 0.0 { return .None }
             .Some(StyleLineHeight.Multiple(m))
         }
-        .Bool(_) => .None
+        .Bool(_) | .List(_) | .Object(_) => .None
+        .Null => .Some(StyleLineHeight.Normal)
     }
 }
 
-priv fn style_parse_letter_spacing(v: StyleValue) -> Option<f32> {
+priv fn style_parse_letter_spacing(v: StyleValue) -> Option<(Option<f32>, Option<f32>)> {
     match v {
-        .Number(n) => style_f32(n),
+        .Number(n) => {
+            let x = match style_f32(n) {
+                .Some(value) => value
+                .None => return .None
+            }
+            .Some((.Some(x), .None))
+        }
         .Text(s) => {
             let t = s.trim()
-            if t.ends_with("%") || style_is_em(t) { return .None }
-            style_css_length(t)
+            if t.ends_with("%") { return .None }
+            if style_is_em(t) {
+                let n = match style_unit_number(t, "em") {
+                    .Some(value) => value
+                    .None => return .None
+                }
+                if !std.f32.is_finite(n) { return .None }
+                return .Some((.None, .Some(n)))
+            }
+            let x = match style_css_length(t) {
+                .Some(value) => value
+                .None => return .None
+            }
+            .Some((.Some(x), .None))
         }
-        .Bool(_) => .None
+        .Bool(_) | .List(_) | .Object(_) => .None
+        .Null => .Some((.None, .None))
     }
 }
 
@@ -686,7 +776,7 @@ priv fn style_parse_font_style(v: StyleValue) -> Option<bool> {
             _ => .None
         }
         .Number(_) => .None
-        .Bool(_) => .None
+        .Bool(_) | .List(_) | .Object(_) | .Null => .None
     }
 }
 
@@ -701,7 +791,18 @@ priv fn style_parse_text_align(v: StyleValue) -> Option<StyleTextAlign> {
             _ => .None
         }
         .Number(_) => .None
-        .Bool(_) => .None
+        .Bool(_) | .List(_) | .Object(_) => .None
+        .Null => .Some(StyleTextAlign.Auto)
+    }
+}
+
+priv fn style_text_align_physical(v: StyleValue) -> bool {
+    match v {
+        .Text(s) => {
+            let k = s.trim()
+            k == "left" || k == "right"
+        }
+        _ => false
     }
 }
 
@@ -715,7 +816,8 @@ priv fn style_parse_opacity(v: StyleValue) -> Option<f32> {
             .Some(std.f32.clamp(x, 0.0, 1.0))
         }
         .Text(_) => .None
-        .Bool(_) => .None
+        .Bool(_) | .List(_) | .Object(_) => .None
+        .Null => .Some(1.0)
     }
 }
 
@@ -729,7 +831,8 @@ priv fn style_parse_border_width(v: StyleValue) -> Option<f32> {
             .Some(std.f32.max(x, 0.0))
         }
         .Text(_) => .None
-        .Bool(_) => .None
+        .Bool(_) | .List(_) | .Object(_) => .None
+        .Null => .Some(0.0)
     }
 }
 
@@ -743,7 +846,8 @@ priv fn style_parse_border_radius(v: StyleValue) -> Option<f32> {
             if x >= 0.0 { .Some(x) } else { .None }
         }
         .Text(_) => .None
-        .Bool(_) => .None
+        .Bool(_) | .List(_) | .Object(_) => .None
+        .Null => .Some(0.0)
     }
 }
 
@@ -755,7 +859,8 @@ priv fn style_parse_overflow(v: StyleValue) -> Option<bool> {
             _ => .None
         }
         .Number(_) => .None
-        .Bool(_) => .None
+        .Bool(_) | .List(_) | .Object(_) => .None
+        .Null => .Some(false)
     }
 }
 
@@ -766,7 +871,8 @@ priv fn style_parse_z_index(v: StyleValue) -> Option<i32> {
             .Some(n.to_i32())
         }
         .Text(_) => .None
-        .Bool(_) => .None
+        .Bool(_) | .List(_) | .Object(_) => .None
+        .Null => .Some(0)
     }
 }
 
@@ -774,7 +880,7 @@ priv fn style_parse_color_value(v: StyleValue) -> Option<bsh.color.Hsla> {
     match v {
         .Text(s) => style_parse_color(s),
         .Number(_) => .None
-        .Bool(_) => .None
+        .Bool(_) | .List(_) | .Object(_) | .Null => .None
     }
 }
 
@@ -1647,16 +1753,20 @@ pub fn Style.set(mut style: Style, key: str, value: StyleValue) fails { StyleErr
             style.height = parsed
         }
         "minWidth" => {
-            let parsed = match style_parse_size(value) {
-                .Some(x) => x
-                .None => fail style_invalid(key, value, "a non-negative number, percentage or 'auto'"),
+            let parsed = if style_is_null(value) { pt(0.0) } else {
+                match style_parse_size(value) {
+                    .Some(x) => x
+                    .None => fail style_invalid(key, value, "a non-negative number, percentage or 'auto'"),
+                }
             }
             style.min_width = parsed
         }
         "minHeight" => {
-            let parsed = match style_parse_size(value) {
-                .Some(x) => x
-                .None => fail style_invalid(key, value, "a non-negative number, percentage or 'auto'"),
+            let parsed = if style_is_null(value) { pt(0.0) } else {
+                match style_parse_size(value) {
+                    .Some(x) => x
+                    .None => fail style_invalid(key, value, "a non-negative number, percentage or 'auto'"),
+                }
             }
             style.min_height = parsed
         }
@@ -1713,6 +1823,12 @@ pub fn Style.set(mut style: Style, key: str, value: StyleValue) fails { StyleErr
             } else {
                 style.padding.left = len
             }
+            if key == "padding" || key == "paddingHorizontal" || key == "paddingLeft" {
+                style.logical_overrides.padding = logical_override_side(style.logical_overrides.padding, true)
+            }
+            if key == "padding" || key == "paddingHorizontal" || key == "paddingRight" {
+                style.logical_overrides.padding = logical_override_side(style.logical_overrides.padding, false)
+            }
         }
         "margin" | "marginHorizontal" | "marginVertical" | "marginTop"
         | "marginRight" | "marginBottom" | "marginLeft" => {
@@ -1737,20 +1853,30 @@ pub fn Style.set(mut style: Style, key: str, value: StyleValue) fails { StyleErr
             } else {
                 style.margin.left = len
             }
+            if key == "margin" || key == "marginHorizontal" || key == "marginLeft" {
+                style.logical_overrides.margin = logical_override_side(style.logical_overrides.margin, true)
+            }
+            if key == "margin" || key == "marginHorizontal" || key == "marginRight" {
+                style.logical_overrides.margin = logical_override_side(style.logical_overrides.margin, false)
+            }
         }
         "top" | "right" | "bottom" | "left" => {
-            let len = match style_parse_lpa(value) {
-                .Some(x) => x
-                .None => fail style_invalid(key, value, "a number, percentage or 'auto'"),
+            let len = if style_is_null(value) { bsh.geometry.Length.Auto } else {
+                match style_parse_lpa(value) {
+                    .Some(x) => x
+                    .None => fail style_invalid(key, value, "a number, percentage or 'auto'"),
+                }
             }
             if key == "top" {
                 style.inset.top = len
             } else if key == "right" {
                 style.inset.right = len
+                style.logical_overrides.inset = logical_override_side(style.logical_overrides.inset, false)
             } else if key == "bottom" {
                 style.inset.bottom = len
             } else {
                 style.inset.left = len
+                style.logical_overrides.inset = logical_override_side(style.logical_overrides.inset, true)
             }
         }
         "gap" | "rowGap" | "columnGap" => {
@@ -1768,77 +1894,114 @@ pub fn Style.set(mut style: Style, key: str, value: StyleValue) fails { StyleErr
             }
         }
         "color" => {
-            let c = match style_parse_color_value(value) {
-                .Some(x) => x
-                .None => fail style_invalid(key, value, "a CSS color"),
+            if style_is_null(value) {
+                style.font.color = .None
+            } else {
+                let c = match style_parse_color_value(value) {
+                    .Some(x) => x
+                    .None => fail style_invalid(key, value, "a CSS color"),
+                }
+                style.font.color = .Some(c)
             }
-            style.font.color = .Some(c)
         }
         "fontSize" => {
-            let size = match style_parse_font_size(value) {
+            let parsed = match style_parse_font_size(value) {
                 .Some(x) => x
-                .None => fail style_invalid(key, value, "a non-negative number or absolute px/pt/rem length"),
+                .None => fail style_invalid(key, value, "a non-negative number, absolute px/pt/rem length, em or percentage"),
             }
-            style.font.size = .Some(size)
+            style.font.size = parsed.0
+            style.font.size_em = parsed.1
         }
         "fontWeight" => {
-            let weight = match style_parse_font_weight(value) {
-                .Some(x) => x
-                .None => fail style_invalid(key, value, "'normal', 'bold', a number or a numeric string"),
+            if style_is_null(value) {
+                style.font.weight = .None
+            } else {
+                let weight = match style_parse_font_weight(value) {
+                    .Some(x) => x
+                    .None => fail style_invalid(key, value, "'normal', 'bold', a number or a numeric string"),
+                }
+                style.font.weight = .Some(weight)
             }
-            style.font.weight = .Some(weight)
         }
         "lineHeight" => {
             match style_parse_line_height(value) {
                 .Some(StyleLineHeight.Normal) => {
                     style.font.line_height = .None
                     style.font.line_height_multiple = .None
+                    style.font.line_height_em = .None
                 }
                 .Some(StyleLineHeight.Points(p)) => {
                     style.font.line_height = .Some(p)
                     style.font.line_height_multiple = .None
+                    style.font.line_height_em = .None
                 }
                 .Some(StyleLineHeight.Multiple(m)) => {
                     style.font.line_height = .None
                     style.font.line_height_multiple = .Some(m)
+                    style.font.line_height_em = .None
                 }
-                .None => fail style_invalid(key, value, "a non-negative number, absolute length, unitless multiple or 'normal'"),
+                .Some(StyleLineHeight.Em(m)) => {
+                    style.font.line_height = .None
+                    style.font.line_height_multiple = .None
+                    style.font.line_height_em = .Some(m)
+                }
+                .None => fail style_invalid(key, value, "a non-negative number, absolute length, unitless multiple, em/percentage or 'normal'"),
             }
         }
         "letterSpacing" => {
             let spacing = match style_parse_letter_spacing(value) {
                 .Some(x) => x
-                .None => fail style_invalid(key, value, "a number or absolute px/pt/rem length"),
+                .None => fail style_invalid(key, value, "a number, absolute px/pt/rem length or em"),
             }
-            style.font.letter_spacing = .Some(spacing)
+            style.font.letter_spacing = spacing.0
+            style.font.letter_spacing_em = spacing.1
         }
         "fontStyle" => {
-            let italic = match style_parse_font_style(value) {
-                .Some(x) => x
-                .None => fail style_invalid(key, value, "'normal' or 'italic'"),
+            if style_is_null(value) {
+                style.font.italic = .None
+            } else {
+                let italic = match style_parse_font_style(value) {
+                    .Some(x) => x
+                    .None => fail style_invalid(key, value, "'normal' or 'italic'"),
+                }
+                style.font.italic = .Some(italic)
             }
-            style.font.italic = .Some(italic)
         }
         "textAlign" => {
+            let physical = style_text_align_physical(value)
             match style_parse_text_align(value) {
-                .Some(StyleTextAlign.Auto) => style.font.align = .None
-                .Some(StyleTextAlign.Align(a)) => style.font.align = .Some(a)
+                .Some(StyleTextAlign.Auto) => {
+                    style.font.align = .None
+                    style.font.align_physical = false
+                }
+                .Some(StyleTextAlign.Align(a)) => {
+                    style.font.align = .Some(a)
+                    style.font.align_physical = physical
+                }
                 .None => fail style_invalid(key, value, "'auto', 'left', 'center', 'right', 'justify', 'start' or 'end'"),
             }
         }
         "backgroundColor" => {
-            let c = match style_parse_color_value(value) {
-                .Some(x) => x
-                .None => fail style_invalid(key, value, "a CSS color"),
+            if style_is_null(value) {
+                style.paint.background = .None
+            } else {
+                let c = match style_parse_color_value(value) {
+                    .Some(x) => x
+                    .None => fail style_invalid(key, value, "a CSS color"),
+                }
+                style.paint.background = .Some(c)
             }
-            style.paint.background = .Some(c)
         }
         "borderColor" => {
-            let c = match style_parse_color_value(value) {
-                .Some(x) => x
-                .None => fail style_invalid(key, value, "a CSS color"),
+            let c = if style_is_null(value) { bsh.color.black() } else {
+                match style_parse_color_value(value) {
+                    .Some(x) => x
+                    .None => fail style_invalid(key, value, "a CSS color"),
+                }
             }
             style.paint.border_color = .Some(c)
+            style.paint.border_colors = SideColors {}
+            style.logical_overrides.border_color = logical_override_both()
         }
         "borderWidth" => {
             let w = match style_parse_border_width(value) {
@@ -1846,6 +2009,8 @@ pub fn Style.set(mut style: Style, key: str, value: StyleValue) fails { StyleErr
                 .None => fail style_invalid(key, value, "a number"),
             }
             style.paint.border_width = bsh.geometry.px(w)
+            style.paint.border_widths = SideWidths {}
+            style.logical_overrides.border_width = logical_override_both()
         }
         "borderRadius" => {
             let r = match style_parse_border_radius(value) {
@@ -1875,7 +2040,7 @@ pub fn Style.set(mut style: Style, key: str, value: StyleValue) fails { StyleErr
             }
             style.paint.z_index = z
         }
-        _ => fail style_unknown(key),
+        _ => style_extra_set(mut style, key, value)?,
     }
 }
 
@@ -2354,7 +2519,24 @@ test "style decoder resolves font and text properties" {
     assert s.font.align == .Some(TextAlign.Right)
     s.set("textAlign", .Text("auto"))?
     assert s.font.align is .None
-    for bad_value in ["0.875em", "150%"] {
+    s.set("fontSize", .Text("0.875em"))?
+    assert s.font.size is .None && s.font.size_em == .Some(0.875)
+    s.set("fontSize", .Text("150%"))?
+    assert s.font.size is .None && s.font.size_em == .Some(1.5)
+    s.set("lineHeight", .Text("150%"))?
+    assert s.font.line_height is .None
+    assert s.font.line_height_multiple is .None
+    assert s.font.line_height_em == .Some(1.5)
+    s.set("lineHeight", .Text("1.2em"))?
+    assert s.font.line_height_em == .Some(1.2)
+    s.set("letterSpacing", .Text("0.1em"))?
+    assert s.font.letter_spacing is .None
+    assert s.font.letter_spacing_em == .Some(0.1)
+    s.set("textAlign", .Text("left"))?
+    assert s.font.align == .Some(TextAlign.Left) && s.font.align_physical
+    s.set("textAlign", .Text("end"))?
+    assert s.font.align == .Some(TextAlign.Right) && !s.font.align_physical
+    for bad_value in ["red", "0.5pxx"] {
         let bad_size = try {
             s.set("fontSize", .Text(bad_value.clone()))?
             false
@@ -2364,14 +2546,14 @@ test "style decoder resolves font and text properties" {
         assert bad_size
     }
     let bad_line = try {
-        s.set("lineHeight", .Text("150%"))?
+        s.set("lineHeight", .Text("tall"))?
         false
     } catch {
         StyleError { .. } => true
     }
     assert bad_line
     let bad_spacing = try {
-        s.set("letterSpacing", .Text("0.1em"))?
+        s.set("letterSpacing", .Text("120%"))?
         false
     } catch {
         StyleError { .. } => true
@@ -2389,7 +2571,7 @@ test "style decoder resolves font and text properties" {
 test "style decoder rejects unsupported properties without partial writes" {
     let s = Style {}
     let bad = try {
-        s.set("transform", .Text("none"))?
+        s.set("transform", .Number(1.0))?
         false
     } catch {
         StyleError { .. } => true

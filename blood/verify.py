@@ -262,6 +262,52 @@ def resolve_dep(blood_dir, rel, dep_name, dep_path, manifests):
     return None
 
 
+def parse_lock_entries(lock_path):
+    if not lock_path.is_file():
+        return {}
+    text = lock_path.read_text(encoding="utf-8")
+    entries, pos = {}, 0
+    while True:
+        match = re.search(r"\bLockedDep\s*\{", text[pos:])
+        if not match:
+            break
+        block_start = pos + match.start()
+        body, block_end = _balanced(text, pos + match.end())
+        line_start = text.rfind("\n", 0, block_start) + 1
+        raw = text[line_start:block_end]
+        name = re.search(r'\bname\s*:\s*"([^"]+)"', body)
+        if not name:
+            raise VerifyError(f"locked dependency has no name in {lock_path}")
+        deps_body = _deps_array(body, "deps")
+        deps = re.findall(r'"([^"]+)"', deps_body) if deps_body else []
+        if name.group(1) in entries:
+            raise VerifyError(f"duplicate locked dependency {name.group(1)!r} in {lock_path}")
+        entries[name.group(1)] = {"raw": raw, "deps": deps}
+        pos = block_end
+    return entries
+
+
+def subset_lock(lock_path, external_deps):
+    if not external_deps or not lock_path.is_file():
+        return None, []
+    entries = parse_lock_entries(lock_path)
+    needed, queue = set(), sorted(external_deps)
+    while queue:
+        name = queue.pop(0)
+        if name in needed:
+            continue
+        entry = entries.get(name)
+        if entry is None:
+            continue
+        needed.add(name)
+        queue.extend(entry["deps"])
+    if not needed:
+        return None, []
+    names = [name for name in entries if name in needed]
+    blocks = [entries[name]["raw"] for name in names]
+    return "Lock {\n  deps: [\n" + "\n".join(blocks) + "\n  ]\n}\n", names
+
+
 def cmd_targeted(args):
     blood, env = find_blood(), make_env()
     members = read_members()
@@ -271,7 +317,7 @@ def cmd_targeted(args):
         rel = resolve_target(BLOOD_DIR, members, manifests, token)
         if rel not in initial:
             initial.append(rel)
-    selected, queue = set(), list(initial)
+    selected, external_deps, queue = set(), set(), list(initial)
     while queue:
         rel = queue.pop(0)
         if rel in selected:
@@ -279,7 +325,10 @@ def cmd_targeted(args):
         selected.add(rel)
         for dep_name, dep_path in manifests[rel]["deps"]:
             dep_rel = resolve_dep(BLOOD_DIR, rel, dep_name, dep_path, manifests)
-            if dep_rel is not None and dep_rel not in selected:
+            if dep_rel is None:
+                if dep_name:
+                    external_deps.add(dep_name)
+            elif dep_rel not in selected:
                 queue.append(dep_rel)
     selected_dirs = [rel for rel in members if rel in selected]
     with tempfile.TemporaryDirectory(prefix="bsh-verify-") as temp_dir:
@@ -289,9 +338,12 @@ def cmd_targeted(args):
                 BLOOD_DIR / rel, dest / rel,
                 ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc"),
             )
-        lock = BLOOD_DIR / "package.lock"
-        if lock.is_file():
-            shutil.copy2(lock, dest / "package.lock")
+        lock_text, lock_names = subset_lock(BLOOD_DIR / "package.lock", external_deps)
+        if lock_text is None:
+            print("targeted package.lock: omitted (no locked dependencies selected)")
+        else:
+            (dest / "package.lock").write_text(lock_text, encoding="utf-8")
+            print("targeted package.lock: " + ", ".join(lock_names))
         workspace = (BLOOD_DIR / "workspace.blood").read_text(encoding="utf-8")
         members_literal = "[" + ", ".join(json.dumps(rel) for rel in selected_dirs) + "]"
         rewritten, count = re.subn(
@@ -559,6 +611,70 @@ def cmd_cli(args):
     return 0 if ok else 1
 
 
+GUARD_LOCK = Path.home() / ".cache" / "bsh-port" / "build.lock"
+GUARD_TMPDIR = Path.home() / ".cache" / "bsh-port" / "tmp"
+GUARD_MIN_AVAILABLE_KB = 6291456
+GUARD_CGROUP_PROPS = ("MemoryHigh=2304M", "MemoryMax=3G", "MemorySwapMax=0")
+
+
+def mem_available_kb():
+    try:
+        text = Path("/proc/meminfo").read_text(encoding="utf-8")
+    except OSError as exc:
+        raise VerifyError(f"cannot read /proc/meminfo: {exc}") from exc
+    match = re.search(r"^MemAvailable:\s*(\d+)\s*kB\s*$", text, re.M)
+    if not match:
+        raise VerifyError("no MemAvailable line in /proc/meminfo")
+    return int(match.group(1))
+
+
+def cmd_run(args):
+    command = list(args.command)
+    if command and command[0] == "--":
+        command = command[1:]
+    if not command:
+        raise VerifyError("run needs a command after --")
+    if not sys.platform.startswith("linux"):
+        raise VerifyError("verify.py run requires Linux (flock, /proc/meminfo, systemd-run)")
+    systemd_run = shutil.which("systemd-run")
+    if not systemd_run:
+        raise VerifyError("verify.py run requires systemd-run on PATH")
+    import fcntl
+    try:
+        GUARD_LOCK.parent.mkdir(parents=True, exist_ok=True)
+        GUARD_TMPDIR.mkdir(parents=True, exist_ok=True)
+        lock_fd = os.open(GUARD_LOCK, os.O_CREAT | os.O_RDWR, 0o644)
+    except OSError as exc:
+        raise VerifyError(f"cannot prepare guarded runner: {exc}") from exc
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        except OSError as exc:
+            raise VerifyError(f"cannot lock {GUARD_LOCK}: {exc}") from exc
+        available = mem_available_kb()
+        if available < GUARD_MIN_AVAILABLE_KB:
+            print(
+                f"verify: MemAvailable {available} kB is below {GUARD_MIN_AVAILABLE_KB} kB; retry later",
+                file=sys.stderr,
+            )
+            return 75
+        env = os.environ.copy()
+        env["TMPDIR"] = str(GUARD_TMPDIR)
+        argv = [systemd_run, "--user", "--scope", "--quiet"]
+        for prop in GUARD_CGROUP_PROPS:
+            argv.extend(["-p", prop])
+        argv.append("--")
+        argv.extend(command)
+        print("$ " + shlex.join(command), flush=True)
+        try:
+            proc = subprocess.run(argv, env=env)
+        except OSError as exc:
+            raise VerifyError(f"cannot run guarded command: {exc}") from exc
+        return proc.returncode if proc.returncode >= 0 else 128 - proc.returncode
+    finally:
+        os.close(lock_fd)
+
+
 def timeout_value(value):
     number = float(value)
     if number <= 0:
@@ -574,7 +690,8 @@ def main(argv=None):
             "  python3 blood/verify.py full\n"
             "  python3 blood/verify.py targeted core compiler\n"
             "  python3 blood/verify.py targeted cli\n"
-            "  python3 blood/verify.py cli --reference /tmp/bsh-original/bundle.js"
+            "  python3 blood/verify.py cli --reference /tmp/bsh-original/bundle.js\n"
+            "  python3 blood/verify.py run -- blood check core/color.blood"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -598,6 +715,13 @@ def main(argv=None):
     cli.add_argument("--height", type=int, default=844)
     cli.add_argument("--timeout", type=timeout_value, default=180.0)
     cli.set_defaults(func=cmd_cli)
+
+    run = sub.add_parser(
+        "run",
+        help="run any command with the shared Linux build lock, memory guard and cgroup caps",
+    )
+    run.add_argument("command", nargs=argparse.REMAINDER, help="command to run, after --")
+    run.set_defaults(func=cmd_run)
 
     args = parser.parse_args(argv)
     try:

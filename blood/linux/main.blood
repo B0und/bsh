@@ -1,17 +1,18 @@
 /// Linux GTK4 host for a Native Shell JS bundle. GTK and widget state live
 /// on the main loop thread; a dedicated worker owns the QuickJS Engine and
-/// never touches GTK. The two sides exchange a bounded POD command queue and
-/// a bounded reply channel; one shared hot box hands the source and the sole
-/// sink handle to the worker once. Only snapshots and plain strings cross the
-/// thread boundary.
+/// never touches GTK. The worker consumes incremental `Batch.items` deltas,
+/// drives `Engine.advance` from the native monotonic clock, and publishes
+/// bounded batches through a `std.sync.Channel`; one shared hot box hands the
+/// source and the sole sink handle to the worker once.
 namespace bsh.linux
 
 const WINDOW_WIDTH: f32 = 420.0
 const WINDOW_HEIGHT: f32 = 600.0
-const REPLY_CAPACITY: u64 = 8u64
+const REPLY_CAPACITY: u64 = 16u64
+const WORKER_TICK_MS: u32 = 16u32
 
 priv enum WorkerReply {
-    Snapshot { snapshot: Snapshot }
+    Batch { items: Vec<bsh.render.Mount> }
     Error { message: str }
     Closed
 }
@@ -22,6 +23,25 @@ priv enum WorkerReply {
 priv struct WorkerStartup {
     source: str
     sink: std.sync.Sink<WorkerReply>
+}
+
+priv struct HostStats {
+    batches: u64 = 0u64
+    items: u64 = 0u64
+    empty_batches: u64 = 0u64
+    created: u64 = 0u64
+    freed: u64 = 0u64
+    detached: u64 = 0u64
+    inserted: u64 = 0u64
+    labels: u64 = 0u64
+    css_reloads: u64 = 0u64
+    frames: u64 = 0u64
+    scroll_updates: u64 = 0u64
+    apply_us: u64 = 0u64
+    max_apply_us: u64 = 0u64
+    press_targets: u64 = 0u64
+    resize_events: u64 = 0u64
+    dropped_events: u64 = 0u64
 }
 
 priv fn discard_startup(move startup: WorkerStartup) {
@@ -55,14 +75,17 @@ priv fn send_closed(surface: u64, sink: std.sync.Sink<WorkerReply>) needs { Wake
     push_reply(surface, sink, .Closed)
 }
 
-priv fn emit_snapshot(
+priv fn emit_batch(
     surface: u64,
     sink: std.sync.Sink<WorkerReply>,
-    tree: bsh.render.Tree,
-    viewport: bsh.geometry.Size,
+    move batch: bsh.render.Batch,
+    force: bool,
 ) needs { Wake } {
-    let snapshot = snapshot_tree(tree, viewport)
-    push_reply(surface, sink, .Snapshot { snapshot: move snapshot })
+    let bsh.render.Batch { items } = move batch
+    if items.len() == 0u64 && !force {
+        return
+    }
+    push_reply(surface, sink, .Batch { items: move items })
 }
 
 priv fn drain_replies(channel: std.sync.Channel<WorkerReply>) -> Vec<WorkerReply> {
@@ -77,9 +100,12 @@ priv fn drain_replies(channel: std.sync.Channel<WorkerReply>) -> Vec<WorkerReply
     out
 }
 
-priv fn run_worker(surface: u64, startup_box: u64) needs { bsh.js.Native, Wake, WorkerWait } {
+priv fn run_worker(
+    surface: u64,
+    startup_box: u64,
+) needs { bsh.js.Native, Wake, WorkerWait, Clock } {
     let startup = match std.hot.try_box_into_inner<WorkerStartup>(startup_box) {
-        .Some(value) => value,
+        .Some(value) => value
         .None => return,
     }
     let WorkerStartup { source, sink } = move startup
@@ -98,8 +124,8 @@ priv fn run_worker(surface: u64, startup_box: u64) needs { bsh.js.Native, Wake, 
     defer engine.close()
 
     let outcome = try {
-        let _ = engine.eval(source)?
-        emit_snapshot(surface, sink, engine.tree, viewport)
+        let batch = engine.eval(source)?
+        emit_batch(surface, sink, move batch, true)
         true
     } catch {
         bsh.js.JsError { message } => {
@@ -110,23 +136,39 @@ priv fn run_worker(surface: u64, startup_box: u64) needs { bsh.js.Native, Wake, 
     }
     if !outcome { return }
 
+    let last_ms = Clock.monotonic_us() / 1000u64
     let running = true
     while running {
+        let now_ms = Clock.monotonic_us() / 1000u64
+        if now_ms > last_ms {
+            let delta = now_ms - last_ms
+            last_ms = now_ms
+            let outcome = try {
+                let batch = engine.advance(delta)?
+                emit_batch(surface, sink, move batch, false)
+                true
+            } catch {
+                bsh.js.JsError { message } => {
+                    send_error(surface, sink, move message)
+                    true
+                },
+            }
+            let _ = outcome
+        }
+
         let commands: [WorkerCommand; 8] = [
             WorkerCommand { kind: 0u32, code: 0u32, a: 0.0, b: 0.0, c: 0.0, d: 0.0 };
             8
         ]
-        let count = WorkerWait.wait(surface, mut commands)
+        let count = WorkerWait.wait(surface, mut commands, WORKER_TICK_MS)
+        if count == 0u64 { continue }
         let i = 0u64
         while i < count {
             let cmd = commands[i]
             if cmd.kind == CMD_PRESS {
                 let outcome = try {
                     let batch = engine.press(cmd.code)?
-                    let items = batch.items.len()
-                    if items > 0u64 {
-                        emit_snapshot(surface, sink, engine.tree, viewport)
-                    }
+                    emit_batch(surface, sink, move batch, false)
                     true
                 } catch {
                     bsh.js.JsError { message } => {
@@ -139,11 +181,7 @@ priv fn run_worker(surface: u64, startup_box: u64) needs { bsh.js.Native, Wake, 
                 let next_viewport = bsh.geometry.size(cmd.a, cmd.b)
                 let outcome = try {
                     let batch = engine.resize(next_viewport)?
-                    let items = batch.items.len()
-                    viewport = next_viewport
-                    if items > 0u64 {
-                        emit_snapshot(surface, sink, engine.tree, viewport)
-                    }
+                    emit_batch(surface, sink, move batch, false)
                     true
                 } catch {
                     bsh.js.JsError { message } => {
@@ -163,14 +201,28 @@ priv fn run_worker(surface: u64, startup_box: u64) needs { bsh.js.Native, Wake, 
 }
 
 /// C ABI entry called on the pthread started by `bsh_linux_start_worker`.
-/// This is a needs-free local FFI root, so it supplies the QuickJS and worker
-/// services itself and never touches GTK or enters JS on the GTK thread.
+/// This is a needs-free local FFI root, so it supplies the QuickJS, clock and
+/// worker services itself and never touches GTK or enters JS on the GTK thread.
 @c_fn("bsh_linux_worker_entry")
 pub fn worker_entry(surface: u64, startup_box: u64) -> u64 {
-    provide { bsh.js.Native, Wake, WorkerWait } {
+    provide { bsh.js.Native, Wake, WorkerWait, Clock } {
         run_worker(surface, startup_box)
     }
     0u64
+}
+
+priv fn add_apply_stats(mut stats: HostStats, batch: ApplyStats) {
+    stats.batches += batch.batches
+    stats.items += batch.items
+    stats.empty_batches += batch.empty_batches
+    stats.created += batch.created
+    stats.freed += batch.freed
+    stats.detached += batch.detached
+    stats.inserted += batch.inserted
+    stats.labels += batch.labels
+    stats.css_reloads += batch.css_reloads
+    stats.frames += batch.frames
+    stats.scroll_updates += batch.scroll_updates
 }
 
 priv fn consume_replies(
@@ -179,11 +231,26 @@ priv fn consume_replies(
     mut closing: bool,
     mut worker_closed: bool,
     mut had_error: bool,
-) -> (bool, bool, bool) needs { Gtk, std.sys.Stdio } {
+    mut stats: HostStats,
+    viewport: bsh.geometry.Size,
+    trace: bool,
+) -> (bool, bool, bool) needs { Gtk, Clock, std.sys.Stdio } {
     for reply in move replies {
         match move reply {
-            .Snapshot { snapshot } => {
-                view.apply(move snapshot)
+            .Batch { items } => {
+                let item_count = items.len()
+                let started = Clock.monotonic_us()
+                let batch = view.apply_batch(move items, viewport)
+                let elapsed = Clock.monotonic_us() - started
+                stats.apply_us += elapsed
+                if elapsed > stats.max_apply_us { stats.max_apply_us = elapsed }
+                let _ = item_count
+                add_apply_stats(mut stats, batch)
+                if trace && stats.batches <= 4u64 {
+                    std.sys.Stdio.eprintln(
+                        "bsh-linux batch ${stats.batches}: items=$item_count apply_us=$elapsed",
+                    )
+                }
             }
             .Error { message } => {
                 had_error = true
@@ -198,7 +265,7 @@ priv fn consume_replies(
     (closing, worker_closed, had_error)
 }
 
-priv fn run_host(move source: str) -> u8 needs { Gtk, std.sys.Stdio } {
+priv fn run_host(move source: str, trace: bool) -> u8 needs { Gtk, std.sys.Stdio, Clock } {
     let title: [u8] = "Native Shell"
     let surface = Gtk.surface_open(title, WINDOW_WIDTH.to_i32(), WINDOW_HEIGHT.to_i32())
     if surface == 0u64 {
@@ -209,7 +276,7 @@ priv fn run_host(move source: str) -> u8 needs { Gtk, std.sys.Stdio } {
     let sink = channel.sink()
     let startup = WorkerStartup { source: move source, sink: move sink }
     let startup_box = match std.hot.try_box_new_shared<WorkerStartup>(move startup) {
-        .Ok(raw) => raw,
+        .Ok(raw) => raw
         .Err(startup_back) => {
             discard_startup(move startup_back)
             std.sync.Channel.release<WorkerReply>(move channel)
@@ -229,11 +296,14 @@ priv fn run_host(move source: str) -> u8 needs { Gtk, std.sys.Stdio } {
         return 2u8
     }
 
-    let view = View.new(surface)
+    let viewport = bsh.geometry.size(WINDOW_WIDTH, WINDOW_HEIGHT)
+    let view = View.new(surface, viewport)
     let closing = false
     let shutdown_sent = false
     let worker_closed = false
     let had_error = false
+    let stats = HostStats {}
+    let started_us = Clock.monotonic_us()
     let done = false
     while !done {
         let _ = Gtk.surface_pump(surface, 0u32)
@@ -247,14 +317,24 @@ priv fn run_host(move source: str) -> u8 needs { Gtk, std.sys.Stdio } {
             let event = events[e]
             if event.kind == EVENT_PRESS {
                 let target = view.press_target(event.a, event.b)
+                stats.press_targets += 1u64
+                if trace {
+                    std.sys.Stdio.eprintln("bsh-linux press x=${event.a} y=${event.b} target=$target")
+                }
                 if target != 0u32 {
                     let _ = Gtk.worker_post(surface, CMD_PRESS, target, 0.0, 0.0, 0.0, 0.0)
                 }
             } else if event.kind == EVENT_RESIZE {
                 if event.a > 0.0 && event.b > 0.0 {
+                    stats.resize_events += 1u64
+                    if trace {
+                        std.sys.Stdio.eprintln("bsh-linux resize ${event.a}x${event.b}")
+                    }
+                    view.set_viewport(bsh.geometry.size(event.a, event.b))
                     let _ = Gtk.worker_post(surface, CMD_RESIZE, 0u32, event.a, event.b, 0.0, 0.0)
                 }
             } else if event.kind == EVENT_CLOSE {
+                if trace { std.sys.Stdio.eprintln("bsh-linux close event") }
                 closing = true
             }
             e += 1u64
@@ -262,7 +342,16 @@ priv fn run_host(move source: str) -> u8 needs { Gtk, std.sys.Stdio } {
 
         let replies = drain_replies(channel)
         if replies.len() > 0u64 {
-            let outcome = consume_replies(mut view, move replies, mut closing, mut worker_closed, mut had_error)
+            let outcome = consume_replies(
+                mut view,
+                move replies,
+                mut closing,
+                mut worker_closed,
+                mut had_error,
+                mut stats,
+                viewport,
+                trace,
+            )
             closing = outcome.0
             worker_closed = outcome.1
             had_error = outcome.2
@@ -274,23 +363,27 @@ priv fn run_host(move source: str) -> u8 needs { Gtk, std.sys.Stdio } {
             }
         }
 
-        if worker_closed {
-            done = true
-        }
-        if !done && Gtk.worker_finished(surface) != 0 {
+        if Gtk.worker_finished(surface) != 0 {
             let rest = drain_replies(channel)
             if rest.len() > 0u64 {
-                let outcome = consume_replies(mut view, move rest, mut closing, mut worker_closed, mut had_error)
+                let outcome = consume_replies(
+                    mut view,
+                    move rest,
+                    mut closing,
+                    mut worker_closed,
+                    mut had_error,
+                    mut stats,
+                    viewport,
+                    trace,
+                )
                 closing = outcome.0
                 worker_closed = outcome.1
                 had_error = outcome.2
             }
             if !worker_closed {
                 had_error = true
-                done = true
-            } else {
-                done = true
             }
+            done = true
         }
         if !done {
             let _ = Gtk.surface_pump(surface, 1u32)
@@ -303,8 +396,15 @@ priv fn run_host(move source: str) -> u8 needs { Gtk, std.sys.Stdio } {
     Gtk.join_worker(surface)
     std.sync.Channel.release<WorkerReply>(move channel)
     let dropped = Gtk.surface_dropped(surface)
+    stats.dropped_events = dropped
     if dropped > 0u64 {
         std.sys.Stdio.eprintln("bsh-linux: dropped $dropped GTK events")
+    }
+    if trace {
+        let total_ms = (Clock.monotonic_us() - started_us) / 1000u64
+        std.sys.Stdio.eprintln(
+            "bsh-linux trace: batches=${stats.batches} items=${stats.items} empty=${stats.empty_batches} created=${stats.created} freed=${stats.freed} detached=${stats.detached} inserted=${stats.inserted} labels=${stats.labels} css=${stats.css_reloads} frames=${stats.frames} scroll=${stats.scroll_updates} apply_us=${stats.apply_us} max_apply_us=${stats.max_apply_us} press=${stats.press_targets} resize=${stats.resize_events} dropped=${stats.dropped_events} total_ms=$total_ms",
+        )
     }
     view.dispose()
     Gtk.surface_close(surface)
@@ -312,7 +412,7 @@ priv fn run_host(move source: str) -> u8 needs { Gtk, std.sys.Stdio } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, Gtk } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, Gtk, Clock } {
         let args = std.os.args()
         let path: str = match args.get_view(0u64) {
             .Some(p) => p.to_owned()
@@ -333,6 +433,10 @@ pub fn main() -> u8 {
                 return 2u8
             },
         }
-        run_host(move source)
+        let trace = match std.sys.Env.var("BSH_LINUX_TRACE") {
+            .Some(value) => value == "1",
+            .None => false,
+        }
+        run_host(move source, trace)
     }
 }

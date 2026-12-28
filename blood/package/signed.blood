@@ -1,0 +1,764 @@
+/// Signed JSON envelopes, release-key certificates and revocation lists,
+/// ported from `nsh_package::keys` and `nsh_package::trust`.
+///
+/// The signing contexts match the Rust implementation exactly:
+/// Ed25519 signs `context \0 SHA-256(message)`. Certificates use
+/// `nsh-certificate-v1` and revocation lists use `nsh-revocations-v1`.
+namespace bsh.package
+
+/// Signature domain separation for release-key certificates.
+pub const CERTIFICATE_CONTEXT: str = "nsh-certificate-v1"
+
+/// Signature domain separation for revocation lists.
+pub const REVOCATIONS_CONTEXT: str = "nsh-revocations-v1"
+
+/// This runtime's version for minimum-runtime checks (`nsh_package::RUNTIME_VERSION`).
+pub const RUNTIME_VERSION: str = "0.11.1"
+
+/// The largest `u32`, used when decoding the certificate format field.
+priv const U32_MAX_U64: u64 = 4294967295u64
+
+/// Why a signed document or package was refused. The wording matches the
+/// Rust `nsh_package::Error` variants.
+@derive(Eq)
+pub enum TrustError {
+    /// Malformed data.
+    Format { message: str }
+    /// A key could not be read or made.
+    Key { message: str }
+    /// Signed by a key this store does not trust.
+    UntrustedKey { signer: str }
+    /// A signature does not verify.
+    BadSignature
+    /// The release key's certificate does not cover this package.
+    Certificate { reason: str }
+    /// The release key or the package was revoked.
+    Revoked { what: str }
+    /// A build older than one already accepted for the app.
+    Rollback { app: str, build: u64, accepted: u64 }
+    /// The package needs a newer runtime.
+    RuntimeTooOld { needs: str, runtime: str }
+    /// A file does not match its hash.
+    Integrity { path: str }
+    /// A revocation list older than (or as old as) the one the store has.
+    StaleRevocations { got: u64, have: u64 }
+    /// The trust store's state could not be read or written.
+    State { message: str }
+}
+
+impl std.Show for TrustError {
+    fn show(error: Self, mut s: str) {
+        match error {
+            .Format { message } => {
+                s.push("not a valid nsh package: ")
+                s.push(message)
+            }
+            .Key { message } => {
+                s.push("key: ")
+                s.push(message)
+            }
+            .UntrustedKey { signer } => {
+                s.push("signed by key `")
+                s.push(signer)
+                s.push("`, which is not trusted")
+            }
+            .BadSignature => {
+                s.push("the signature does not verify")
+            }
+            .Certificate { reason } => {
+                s.push("the release key's certificate does not cover this package: ")
+                s.push(reason)
+            }
+            .Revoked { what } => {
+                s.push("revoked: ")
+                s.push(what)
+            }
+            .Rollback { app, build, accepted } => {
+                s.push("app `")
+                s.push(app)
+                s.push("` build ")
+                s.push(std.text.show(build))
+                s.push(" is older than build ")
+                s.push(std.text.show(accepted))
+                s.push(", which was accepted before")
+            }
+            .RuntimeTooOld { needs, runtime } => {
+                s.push("the package needs runtime ")
+                s.push(needs)
+                s.push(" or newer; this runtime is ")
+                s.push(runtime)
+            }
+            .Integrity { path } => {
+                s.push("file `")
+                s.push(path)
+                s.push("` does not match its hash")
+            }
+            .StaleRevocations { got, have } => {
+                s.push("revocation list ")
+                s.push(std.text.show(got))
+                s.push(" is not newer than list ")
+                s.push(std.text.show(have))
+            }
+            .State { message } => {
+                s.push("trust state: ")
+                s.push(message)
+            }
+        }
+    }
+}
+
+/// The JSON envelope used by certificates, revocation lists and header
+/// certificate fields. `body` is base64 of the exact signed JSON bytes.
+@derive(Eq)
+pub struct SignedEnvelope {
+    /// The signed JSON, base64.
+    pub body: str
+    /// Id of the key that signed it.
+    pub signer: str
+    /// The signature, base64.
+    pub signature: str
+}
+
+/// JSON shape of a signed envelope for pretty file output.
+@derive(std.Json)
+priv struct SignedJson {
+    priv body: str
+    priv signer: str
+    priv signature: str
+}
+
+/// What a root says about a release key.
+@derive(Eq)
+pub struct CertificateBody {
+    /// Format version (`1`).
+    pub format: u32
+    /// The release key (base64).
+    pub key: str
+    /// Unix seconds: packages signed before it are refused.
+    pub not_before: u64
+    /// Unix seconds: packages signed after it are refused.
+    pub not_after: u64
+    /// The app ids it may sign for (`*`, `prefix.*` or an id).
+    pub apps: Vec<str>
+}
+
+/// A certificate body whose root signature passed, or a certificate's own
+/// claimed contents without checking its root signature.
+@derive(Eq)
+pub struct Certified {
+    /// The certified release key.
+    pub key: PublicKey
+    /// Unix seconds: packages signed before it are refused.
+    pub not_before: u64
+    /// Unix seconds: packages signed after it are refused.
+    pub not_after: u64
+    /// The app ids it may sign for (`*`, `prefix.*` or an id).
+    pub apps: Vec<str>
+    /// Id of the root that signed the certificate envelope.
+    pub signer: str
+}
+
+/// A release key certified by a root: carried by every package it signs.
+@derive(Eq)
+pub struct Certificate {
+    /// The signed envelope.
+    pub envelope: SignedEnvelope
+}
+
+/// What a revocation list revokes.
+@derive(Eq)
+pub struct RevocationsBody {
+    /// Format version (`1`).
+    pub format: u32
+    /// Increases with every list.
+    pub sequence: u64
+    /// Unix seconds when the list was issued.
+    pub issued_at: u64
+    /// Release key ids, sorted and unique.
+    pub keys: Vec<str>
+    /// Package SHA-256s (lowercase hex), sorted and unique.
+    pub packages: Vec<str>
+}
+
+impl std.Default for RevocationsBody {
+    fn default() -> RevocationsBody {
+        RevocationsBody {
+            format: 0u32,
+            sequence: 0u64,
+            issued_at: 0u64,
+            keys: [],
+            packages: [],
+        }
+    }
+}
+
+/// A revocation list signed by a root key.
+@derive(Eq)
+pub struct Revocations {
+    /// The signed envelope.
+    pub envelope: SignedEnvelope
+}
+
+priv fn signed_format_error(message: str) -> TrustError {
+    TrustError.Format { message: message.clone() }
+}
+
+priv fn signed_key_error(message: str) -> TrustError {
+    TrustError.Key { message: message.clone() }
+}
+
+/// Converts a key decode failure into the trust error type.
+priv fn signed_key_failure(error: KeyError) -> TrustError {
+    match error {
+        KeyError.InvalidBase64 { at } => {
+            signed_key_error("a public key is not base64 at byte ${at}")
+        }
+        KeyError.WrongLength { found } => {
+            signed_key_error("a public key must be 32 bytes, found ${found}")
+        }
+        KeyError.InvalidPublicKey => signed_key_error("not an Ed25519 public key"),
+        KeyError.NativeFailure { code } => signed_key_error("libsodium failure ${code}"),
+    }
+}
+
+priv fn signed_json_string(v: std.json.Value, what: str) -> str fails { TrustError } {
+    match v {
+        .Str { value } => value.clone(),
+        .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => {
+            fail signed_format_error("${what}: expected a string")
+        }
+    }
+}
+
+priv fn signed_json_u64(v: std.json.Value, what: str) -> u64 fails { TrustError } {
+    match std.json.Value.as_u64(v) {
+        .Some(value) => value,
+        .None => fail signed_format_error("${what}: expected an unsigned integer"),
+    }
+}
+
+/// Strictly validates one JSON document (rejecting lone surrogate escapes)
+/// and parses it into the owned DOM.
+priv fn signed_parse_json_document(bytes: [u8], what: str) -> std.json.Value fails { TrustError } {
+    let p: std.json.Pull = std.json.Pull.with_surrogates(bytes, .Reject)
+    let first: Option<std.json.Kind> = try {
+        p.next_doc()?
+    } catch {
+        std.json.Bad { .. } => fail signed_format_error("${what}: invalid JSON"),
+    }
+    if first is .None {
+        fail signed_format_error("${what}: empty JSON")
+    }
+    try {
+        p.skip_value()?
+    } catch {
+        std.json.Bad { .. } => fail signed_format_error("${what}: invalid JSON"),
+    }
+    if !p.at_end() {
+        fail signed_format_error("${what}: trailing data")
+    }
+    try {
+        std.json.decode_bytes<std.json.Value>(bytes)?
+    } catch {
+        std.json.Bad { .. } => fail signed_format_error("${what}: invalid JSON"),
+    }
+}
+
+priv fn signed_parse_string_array(v: std.json.Value, what: str) -> Vec<str> fails { TrustError } {
+    match v {
+        .List { items } => {
+            let out: Vec<str> = []
+            let count: u64 = items.len()
+            for i in 0..count {
+                out.push(signed_json_string(items[i], what)?)
+            }
+            out
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {
+            fail signed_format_error("${what}: expected a list of strings")
+        }
+    }
+}
+
+/// Parses the strict envelope object. Unknown and duplicate fields are refused.
+priv fn signed_parse_envelope_value(v: std.json.Value, what: str) -> SignedEnvelope fails { TrustError } {
+    match v {
+        .Object { keys, values } => {
+            let body: Option<str> = .None
+            let signer: Option<str> = .None
+            let signature: Option<str> = .None
+            let seen_body: bool = false
+            let seen_signer: bool = false
+            let seen_signature: bool = false
+            let count: u64 = keys.len()
+            for i in 0..count {
+                let key: str = keys[i].clone()
+                if key == "body" {
+                    if seen_body { fail signed_format_error("${what}: duplicate field `body`") }
+                    seen_body = true
+                    body = .Some(signed_json_string(values[i], what)?)
+                } else if key == "signer" {
+                    if seen_signer { fail signed_format_error("${what}: duplicate field `signer`") }
+                    seen_signer = true
+                    signer = .Some(signed_json_string(values[i], what)?)
+                } else if key == "signature" {
+                    if seen_signature { fail signed_format_error("${what}: duplicate field `signature`") }
+                    seen_signature = true
+                    signature = .Some(signed_json_string(values[i], what)?)
+                } else {
+                    fail signed_format_error("${what}: unknown field `${key}`")
+                }
+            }
+            let body_value = match body {
+                .Some(value) => value,
+                .None => fail signed_format_error("${what}: missing field `body`"),
+            }
+            let signer_value = match signer {
+                .Some(value) => value,
+                .None => fail signed_format_error("${what}: missing field `signer`"),
+            }
+            let signature_value = match signature {
+                .Some(value) => value,
+                .None => fail signed_format_error("${what}: missing field `signature`"),
+            }
+            SignedEnvelope { body: body_value, signer: signer_value, signature: signature_value }
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {
+            fail signed_format_error("${what}: expected an object")
+        }
+    }
+}
+
+/// Reads a signed envelope from its pretty JSON file form.
+pub fn SignedEnvelope.from_json(json: str) -> SignedEnvelope fails { TrustError } {
+    let bytes: [u8] = json
+    let root = signed_parse_json_document(bytes, "signed envelope")?
+    signed_parse_envelope_value(root, "signed envelope")?
+}
+
+/// Serializes the envelope as indented JSON, matching `Certificate::to_json`.
+pub fn SignedEnvelope.to_json(envelope: SignedEnvelope) -> str {
+    std.json.encode_pretty(SignedJson {
+        body: envelope.body.clone(),
+        signer: envelope.signer.clone(),
+        signature: envelope.signature.clone(),
+    })
+}
+
+/// Serializes the envelope as the compact JSON used inside a package header.
+pub fn SignedEnvelope.to_json_compact(envelope: SignedEnvelope) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        48u64 + envelope.body.len() + envelope.signer.len() + envelope.signature.len()
+    )
+    out.push_str("{\"body\":")
+    std.json.push_str(mut out, envelope.body)
+    out.push_str(",\"signer\":")
+    std.json.push_str(mut out, envelope.signer)
+    out.push_str(",\"signature\":")
+    std.json.push_str(mut out, envelope.signature)
+    out.push_str("}")
+    out.into_str() ?? ""
+}
+
+/// Builds a signed envelope around exact body JSON bytes.
+priv fn sign_envelope(key: SecretKey, context: str, body_bytes: Vec<u8>) -> SignedEnvelope needs { Sodium } {
+    let signature: [u8; 64] = key.sign(context, body_bytes.view_of())
+    SignedEnvelope {
+        body: std.enc.base64_str(body_bytes, .Standard),
+        signer: key.public().id(),
+        signature: std.enc.base64_str(signature, .Standard),
+    }
+}
+
+/// Checks an envelope's root signature in `context` and returns the exact
+/// decoded body bytes and the trusted root that signed it.
+priv fn open_envelope(
+    envelope: SignedEnvelope,
+    context: str,
+    roots: [PublicKey],
+) -> (Vec<u8>, PublicKey) needs { Sodium } fails { TrustError } {
+    let signer_key: Option<PublicKey> = .None
+    for root in roots {
+        if root.id() == envelope.signer {
+            signer_key = .Some(root)
+            break
+        }
+    }
+    let key = match signer_key {
+        .Some(found) => found,
+        .None => fail TrustError.UntrustedKey { signer: envelope.signer.clone() },
+    }
+    let body_bytes: Vec<u8> = try {
+        std.enc.base64_decode_vec(envelope.body, .Standard)?
+    } catch {
+        std.Malformed { .. } => fail signed_format_error("signed body: invalid base64"),
+    }
+    let signature_bytes: Vec<u8> = try {
+        std.enc.base64_decode_vec(envelope.signature, .Standard)?
+    } catch {
+        std.Malformed { .. } => fail signed_format_error("signature: invalid base64"),
+    }
+    if !key.verify(context, body_bytes.view_of(), signature_bytes.view_of()) {
+        fail TrustError.BadSignature
+    }
+    (body_bytes, key)
+}
+
+/// Decodes an envelope's body without checking its signature.
+priv fn signed_unchecked_body(envelope: SignedEnvelope) -> Vec<u8> fails { TrustError } {
+    try {
+        std.enc.base64_decode_vec(envelope.body, .Standard)?
+    } catch {
+        std.Malformed { .. } => fail signed_format_error("signed body: invalid base64"),
+    }
+}
+
+priv fn signed_parse_certificate_body(bytes: [u8]) -> CertificateBody fails { TrustError } {
+    let root = signed_parse_json_document(bytes, "signed body")?
+    match root {
+        .Object { keys, values } => {
+            let format: Option<u64> = .None
+            let key: Option<str> = .None
+            let not_before: Option<u64> = .None
+            let not_after: Option<u64> = .None
+            let apps: Option<Vec<str>> = .None
+            let seen_format: bool = false
+            let seen_key: bool = false
+            let seen_not_before: bool = false
+            let seen_not_after: bool = false
+            let seen_apps: bool = false
+            let count: u64 = keys.len()
+            for i in 0..count {
+                let field: str = keys[i].clone()
+                if field == "format" {
+                    if seen_format { fail signed_format_error("signed body: duplicate field `format`") }
+                    seen_format = true
+                    format = .Some(signed_json_u64(values[i], "signed body")?)
+                } else if field == "key" {
+                    if seen_key { fail signed_format_error("signed body: duplicate field `key`") }
+                    seen_key = true
+                    key = .Some(signed_json_string(values[i], "signed body")?)
+                } else if field == "notBefore" {
+                    if seen_not_before { fail signed_format_error("signed body: duplicate field `notBefore`") }
+                    seen_not_before = true
+                    not_before = .Some(signed_json_u64(values[i], "signed body")?)
+                } else if field == "notAfter" {
+                    if seen_not_after { fail signed_format_error("signed body: duplicate field `notAfter`") }
+                    seen_not_after = true
+                    not_after = .Some(signed_json_u64(values[i], "signed body")?)
+                } else if field == "apps" {
+                    if seen_apps { fail signed_format_error("signed body: duplicate field `apps`") }
+                    seen_apps = true
+                    apps = .Some(signed_parse_string_array(values[i], "signed body")?)
+                } else {
+                    fail signed_format_error("signed body: unknown field `${field}`")
+                }
+            }
+            let format_value = match format {
+                .Some(value) => value,
+                .None => fail signed_format_error("signed body: missing field `format`"),
+            }
+            if format_value > U32_MAX_U64 {
+                fail signed_format_error("signed body: `format` out of range")
+            }
+            let key_value = match key {
+                .Some(value) => value,
+                .None => fail signed_format_error("signed body: missing field `key`"),
+            }
+            let not_before_value = match not_before {
+                .Some(value) => value,
+                .None => fail signed_format_error("signed body: missing field `notBefore`"),
+            }
+            let not_after_value = match not_after {
+                .Some(value) => value,
+                .None => fail signed_format_error("signed body: missing field `notAfter`"),
+            }
+            let apps_value = match apps {
+                .Some(value) => value,
+                .None => fail signed_format_error("signed body: missing field `apps`"),
+            }
+            CertificateBody {
+                format: format_value.to_u32(),
+                key: key_value,
+                not_before: not_before_value,
+                not_after: not_after_value,
+                apps: apps_value,
+            }
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {
+            fail signed_format_error("signed body: expected an object")
+        }
+    }
+}
+
+priv fn signed_parse_revocations_body(bytes: [u8]) -> RevocationsBody fails { TrustError } {
+    let root = signed_parse_json_document(bytes, "signed body")?
+    match root {
+        .Object { keys, values } => {
+            let format: Option<u64> = .None
+            let sequence: Option<u64> = .None
+            let issued_at: Option<u64> = .None
+            let revoked_keys: Option<Vec<str>> = .None
+            let revoked_packages: Option<Vec<str>> = .None
+            let seen_format: bool = false
+            let seen_sequence: bool = false
+            let seen_issued_at: bool = false
+            let seen_keys: bool = false
+            let seen_packages: bool = false
+            let count: u64 = keys.len()
+            for i in 0..count {
+                let field: str = keys[i].clone()
+                if field == "format" {
+                    if seen_format { fail signed_format_error("signed body: duplicate field `format`") }
+                    seen_format = true
+                    format = .Some(signed_json_u64(values[i], "signed body")?)
+                } else if field == "sequence" {
+                    if seen_sequence { fail signed_format_error("signed body: duplicate field `sequence`") }
+                    seen_sequence = true
+                    sequence = .Some(signed_json_u64(values[i], "signed body")?)
+                } else if field == "issuedAt" {
+                    if seen_issued_at { fail signed_format_error("signed body: duplicate field `issuedAt`") }
+                    seen_issued_at = true
+                    issued_at = .Some(signed_json_u64(values[i], "signed body")?)
+                } else if field == "keys" {
+                    if seen_keys { fail signed_format_error("signed body: duplicate field `keys`") }
+                    seen_keys = true
+                    revoked_keys = .Some(signed_parse_string_array(values[i], "signed body")?)
+                } else if field == "packages" {
+                    if seen_packages { fail signed_format_error("signed body: duplicate field `packages`") }
+                    seen_packages = true
+                    revoked_packages = .Some(signed_parse_string_array(values[i], "signed body")?)
+                } else {
+                    fail signed_format_error("signed body: unknown field `${field}`")
+                }
+            }
+            let format_value = match format {
+                .Some(value) => value,
+                .None => fail signed_format_error("signed body: missing field `format`"),
+            }
+            if format_value > U32_MAX_U64 {
+                fail signed_format_error("signed body: `format` out of range")
+            }
+            let sequence_value = match sequence {
+                .Some(value) => value,
+                .None => fail signed_format_error("signed body: missing field `sequence`"),
+            }
+            let issued_value = match issued_at {
+                .Some(value) => value,
+                .None => fail signed_format_error("signed body: missing field `issuedAt`"),
+            }
+            let keys_value = match revoked_keys {
+                .Some(value) => value,
+                .None => fail signed_format_error("signed body: missing field `keys`"),
+            }
+            let packages_value = match revoked_packages {
+                .Some(value) => value,
+                .None => fail signed_format_error("signed body: missing field `packages`"),
+            }
+            // Rust's BTreeSet sorts and deduplicates both sets.
+            let sorted_keys: Vec<str> = keys_value
+            sorted_keys.sort()
+            sorted_keys.dedup()
+            let sorted_packages: Vec<str> = packages_value
+            sorted_packages.sort()
+            sorted_packages.dedup()
+            RevocationsBody {
+                format: format_value.to_u32(),
+                sequence: sequence_value,
+                issued_at: issued_value,
+                keys: sorted_keys,
+                packages: sorted_packages,
+            }
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {
+            fail signed_format_error("signed body: expected an object")
+        }
+    }
+}
+
+    /// The JSON file form (indented, matching Rust's `serde_json::to_string_pretty`).
+pub fn Certificate.to_json(certificate: Certificate) -> str {
+    SignedEnvelope.to_json(certificate.envelope)
+}
+
+/// Reads the JSON file form.
+pub fn Certificate.from_json(json: str) -> Certificate fails { TrustError } {
+    let envelope: SignedEnvelope = try {
+        SignedEnvelope.from_json(json)?
+    } catch {
+        error => fail signed_format_error("certificate: ${error}"),
+    }
+    Certificate { envelope: envelope }
+}
+
+/// Checks the root's signature (one of `roots`) and returns what it certifies.
+pub fn Certificate.open(certificate: Certificate, roots: [PublicKey]) -> Certified needs { Sodium } fails { TrustError } {
+    let opened = open_envelope(certificate.envelope, CERTIFICATE_CONTEXT, roots)?
+    let body = signed_parse_certificate_body(opened.0)?
+    if body.format != 1u32 {
+        fail signed_format_error("certificate format ${body.format}")
+    }
+    let key: PublicKey = try {
+        PublicKey.from_base64(body.key)?
+    } catch {
+        error => fail signed_key_failure(error),
+    }
+    Certified {
+        key: key,
+        not_before: body.not_before,
+        not_after: body.not_after,
+        apps: body.apps,
+        signer: certificate.envelope.signer.clone(),
+    }
+}
+
+/// The certified key's id, without checking the certificate's root signature.
+pub fn Certificate.claimed_key(certificate: Certificate) -> PublicKey needs { Sodium } fails { TrustError } {
+    let certified: Certified = Certificate.claimed(certificate)?
+    certified.key
+}
+
+/// What it certifies, without checking the root's signature.
+pub fn Certificate.claimed(certificate: Certificate) -> Certified needs { Sodium } fails { TrustError } {
+    let body_bytes: Vec<u8> = signed_unchecked_body(certificate.envelope)?
+    let body = signed_parse_certificate_body(body_bytes)?
+    let key: PublicKey = try {
+        PublicKey.from_base64(body.key)?
+    } catch {
+        error => fail signed_key_failure(error),
+    }
+    Certified {
+        key: key,
+        not_before: body.not_before,
+        not_after: body.not_after,
+        apps: body.apps,
+        signer: certificate.envelope.signer.clone(),
+    }
+}
+
+/// Certifies `release` with `root` for `apps` (app id patterns), for
+/// packages signed between `not_before` and `not_after` (Unix seconds).
+pub fn certify(
+    root: SecretKey,
+    release: PublicKey,
+    apps: [str],
+    not_before: u64,
+    not_after: u64,
+) -> Certificate needs { Sodium } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64 + apps.len() * 16u64)
+    out.push_str("{\"format\":1,\"key\":")
+    std.json.push_str(mut out, release.to_base64())
+    out.push_str(",\"notBefore\":")
+    out.push_u64(not_before)
+    out.push_str(",\"notAfter\":")
+    out.push_u64(not_after)
+    out.push_str(",\"apps\":[")
+    for i in 0..apps.len() {
+        if i > 0u64 { out.push_str(",") }
+        std.json.push_str(mut out, apps[i])
+    }
+    out.push_str("]}")
+    let body: Vec<u8> = out.into_vec()
+    Certificate { envelope: sign_envelope(root, CERTIFICATE_CONTEXT, body) }
+}
+
+    /// The JSON file form (indented, matching Rust's `serde_json::to_string_pretty`).
+pub fn Revocations.to_json(list: Revocations) -> str {
+    SignedEnvelope.to_json(list.envelope)
+}
+
+/// Reads the JSON file form.
+pub fn Revocations.from_json(json: str) -> Revocations fails { TrustError } {
+    let envelope: SignedEnvelope = try {
+        SignedEnvelope.from_json(json)?
+    } catch {
+        error => fail signed_format_error("revocation list: ${error}"),
+    }
+    Revocations { envelope: envelope }
+}
+
+/// Its sequence number, keys and packages, without checking the signature.
+pub fn Revocations.contents(list: Revocations) -> (u64, Vec<str>, Vec<str>) fails { TrustError } {
+    let body_bytes: Vec<u8> = signed_unchecked_body(list.envelope)?
+    let body = signed_parse_revocations_body(body_bytes)?
+    (body.sequence, body.keys, body.packages)
+}
+
+/// Verifies a revocation list signed by one of `roots`.
+pub fn open_revocations(list: Revocations, roots: [PublicKey]) -> RevocationsBody needs { Sodium } fails { TrustError } {
+    let opened = open_envelope(list.envelope, REVOCATIONS_CONTEXT, roots)?
+    signed_parse_revocations_body(opened.0)?
+}
+
+priv fn sorted_unique(values: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for value in values {
+        out.push(value.clone())
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+priv fn sorted_lower_unique(values: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for value in values {
+        out.push(std.text.ascii_lower_str(value))
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+priv fn revoke_with(
+    root: SecretKey,
+    sequence: u64,
+    issued_at: u64,
+    keys: [str],
+    packages: [str],
+) -> Revocations needs { Sodium } {
+    let key_list: Vec<str> = sorted_unique(keys)
+    let package_list: Vec<str> = sorted_lower_unique(packages)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\"format\":1,\"sequence\":")
+    out.push_u64(sequence)
+    out.push_str(",\"issuedAt\":")
+    out.push_u64(issued_at)
+    out.push_str(",\"keys\":[")
+    for i in 0..key_list.len() {
+        if i > 0u64 { out.push_str(",") }
+        std.json.push_str(mut out, key_list[i])
+    }
+    out.push_str("],\"packages\":[")
+    for i in 0..package_list.len() {
+        if i > 0u64 { out.push_str(",") }
+        std.json.push_str(mut out, package_list[i])
+    }
+    out.push_str("]}")
+    let body: Vec<u8> = out.into_vec()
+    Revocations { envelope: sign_envelope(root, REVOCATIONS_CONTEXT, body) }
+}
+
+/// A revocation list from `root`: `keys` (release key ids) and `packages`
+/// (SHA-256 hex) must not load any more. `sequence` must exceed the
+/// previous list's. The issue time is 0; use [[revoke_at]] to set it.
+pub fn revoke(
+    root: SecretKey,
+    sequence: u64,
+    keys: [str],
+    packages: [str],
+) -> Revocations needs { Sodium } {
+    revoke_with(root, sequence, 0u64, keys, packages)
+}
+
+/// [[revoke]] with an explicit Unix-seconds `issued_at` (the runtime package
+/// has no clock capability, so callers that need a timestamp pass one).
+pub fn revoke_at(
+    root: SecretKey,
+    sequence: u64,
+    issued_at: u64,
+    keys: [str],
+    packages: [str],
+) -> Revocations needs { Sodium } {
+    revoke_with(root, sequence, issued_at, keys, packages)
+}

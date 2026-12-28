@@ -190,9 +190,23 @@ impl Half for Points {
     }
 }
 
+/// Appends `x` in Rust's `Display` shortest form: compact whole values
+/// (`2`, `50`) and exact shortest non-integral values (`2.5`, `0.1`).
+priv fn push_f32_display(mut s: str, x: f32) {
+    let tmp: str = ""
+    tmp.push_f32_shortest(x)
+    let n = tmp.len()
+    let end = if n >= 2 && tmp.byte(n - 2) == '.' && tmp.byte(n - 1) == '0' {
+        n - 2
+    } else {
+        n
+    }
+    s.push(tmp[0..end])
+}
+
 impl std.Show for Points {
     fn show(x: Self, mut s: str) {
-        s.push_f32_shortest(x.value)
+        push_f32_display(mut s, x.value)
         s.push("pt")
     }
 }
@@ -346,7 +360,7 @@ impl Half for Rems {
 
 impl std.Show for Rems {
     fn show(x: Self, mut s: str) {
-        s.push_f32_shortest(x.value)
+        push_f32_display(mut s, x.value)
         s.push("rem")
     }
 }
@@ -498,7 +512,7 @@ impl Half for Percentage {
 
 impl std.Show for Percentage {
     fn show(x: Self, mut s: str) {
-        s.push_f32_shortest(x.value * 100.0)
+        push_f32_display(mut s, x.value * 100.0)
         s.push("%")
     }
 }
@@ -665,7 +679,7 @@ impl Half for Radians {
 
 impl std.Show for Radians {
     fn show(x: Self, mut s: str) {
-        s.push_f32_shortest(x.value)
+        push_f32_display(mut s, x.value)
         s.push("rad")
     }
 }
@@ -896,7 +910,7 @@ impl Half for ScaledPixels {
 
 impl std.Show for ScaledPixels {
     fn show(x: Self, mut s: str) {
-        s.push_f32_shortest(x.value)
+        push_f32_display(mut s, x.value)
         s.push("px (scaled)")
     }
 }
@@ -1266,13 +1280,21 @@ test "absolute, definite and auto lengths resolve and convert like NSH" {
 }
 
 test "show formatting carries the unit" {
+    assert std.text.show(px(2.0)) == "2pt"
     assert std.text.show(px(2.5)) == "2.5pt"
+    assert std.text.show(px(0.1)) == "0.1pt"
+    assert std.text.show(rems(2.0)) == "2rem"
     assert std.text.show(rems(2.5)) == "2.5rem"
-    assert std.text.show(Percentage.new(0.5)) == "50.0%"
+    assert std.text.show(Percentage.new(0.5)) == "50%"
+    assert std.text.show(percentage(0.125)) == "12.5%"
+    assert std.text.show(radians(1.0)) == "1rad"
     assert std.text.show(radians(1.5)) == "1.5rad"
     assert std.text.show(DevicePixels.new(3)) == "3px (device)"
+    assert std.text.show(ScaledPixels.new(2.0)) == "2px (scaled)"
     assert std.text.show(ScaledPixels.new(2.5)) == "2.5px (scaled)"
+    assert std.text.show(DefiniteLength.from_points(px(2.0))) == "2pt"
     assert std.text.show(DefiniteLength.from_points(px(2.5))) == "2.5pt"
-    assert std.text.show(DefiniteLength.from_percentage(percentage(0.5))) == "50.0%"
+    assert std.text.show(DefiniteLength.from_percentage(percentage(0.5))) == "50%"
+    assert std.text.show(Length.from_points(px(2.0))) == "2pt"
     assert std.text.show(Length.Auto) == "auto"
 }

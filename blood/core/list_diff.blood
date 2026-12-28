@@ -233,12 +233,17 @@ priv fn ListDiff.ensure_sources(mut d: ListDiff) {
     d.sources_ready = true
 }
 
-/// The new rows in order, as runs of rows kept, moved or inserted.
-pub fn ListDiff.runs(mut d: ListDiff) -> Vec<DiffRun> {
+/// Builds the cached runs when they are not ready yet.
+priv fn ListDiff.ensure_runs(mut d: ListDiff) {
     if !d.runs_ready {
         d.build_runs()
         d.runs_ready = true
     }
+}
+
+/// The new rows in order, as runs of rows kept, moved or inserted.
+pub fn ListDiff.runs(mut d: ListDiff) -> Vec<DiffRun> {
+    d.ensure_runs()
     d.runs_cache.clone()
 }
 
@@ -320,9 +325,9 @@ priv fn ListDiff.for_each_source(
     mut d: ListDiff, f: (Option<u32>, u32) -> (),
 ) {
     if !(d.kind is .Matched) {
-        let runs = d.runs()
-        for r in 0..runs.len() {
-            let run = runs[r]
+        d.ensure_runs()
+        for r in 0..d.runs_cache.len() {
+            let run = d.runs_cache[r]
             f(run.from(), run.len())
         }
         return
@@ -476,11 +481,11 @@ pub fn ListDiff.widened(move d: ListDiff, before: u32, after: u32) -> ListDiff {
     }
     let old_len_inner = d.old_len
     let owned = d
-    let runs = owned.runs()
+    owned.ensure_runs()
     let diff: Vec<DiffRun> = []
     append_run(mut diff, DiffRun.Kept { from: 0, len: before })
-    for r in 0..runs.len() {
-        let run = runs[r]
+    for r in 0..owned.runs_cache.len() {
+        let run = owned.runs_cache[r]
         let shifted = match run {
             .Kept { from, len } => DiffRun.Kept { from: from + before, len },
             .Moved { from, len } => DiffRun.Moved { from: from + before, len },
@@ -573,26 +578,27 @@ pub fn ListDiff.as_splice(mut d: ListDiff) -> Option<(u32, u32, u32)> {
         }
         return .Some((d.start, removed, inserted))
     }
-    let runs = d.runs()
+    d.ensure_runs()
+    let run_count = d.runs_cache.len()
     let idx: u64 = 0
     let at: u32 = 0
-    if idx < runs.len() && runs[idx] is .Kept { .. } {
-        let from = runs[idx].from() ?? NONE
+    if idx < run_count && d.runs_cache[idx] is .Kept { .. } {
+        let from = d.runs_cache[idx].from() ?? NONE
         if from == 0 {
-            at = runs[idx].len()
+            at = d.runs_cache[idx].len()
             idx += 1
         }
     }
     let inserted: u32 = 0
-    if idx < runs.len() && runs[idx] is .Inserted { .. } {
-        inserted = runs[idx].len()
+    if idx < run_count && d.runs_cache[idx] is .Inserted { .. } {
+        inserted = d.runs_cache[idx].len()
         idx += 1
     }
-    let resume = if idx == runs.len() {
+    let resume = if idx == run_count {
         d.old_len
-    } else if idx + 1 == runs.len() && runs[idx] is .Kept { .. } {
-        let from = runs[idx].from() ?? NONE
-        if from + runs[idx].len() == d.old_len {
+    } else if idx + 1 == run_count && d.runs_cache[idx] is .Kept { .. } {
+        let from = d.runs_cache[idx].from() ?? NONE
+        if from + d.runs_cache[idx].len() == d.old_len {
             from
         } else {
             return .None
@@ -636,10 +642,10 @@ pub fn ListDiff.new_indices(mut d: ListDiff) -> Vec<Option<u32>> {
         }
         return out
     }
-    let runs = d.runs()
+    d.ensure_runs()
     let at: u32 = 0
-    for r in 0..runs.len() {
-        let run = runs[r]
+    for r in 0..d.runs_cache.len() {
+        let run = d.runs_cache[r]
         if run.from() is .Some(from) {
             for k in 0..run.len() {
                 let idx = from + k
@@ -656,10 +662,10 @@ pub fn ListDiff.new_indices(mut d: ListDiff) -> Vec<Option<u32>> {
 /// Old row `old`'s new index, and whether it moved; `None` when it was
 /// removed. O(runs): for a few rows (the cells), not every row.
 pub fn ListDiff.new_index(mut d: ListDiff, old: u32) -> Option<(u32, bool)> {
-    let runs = d.runs()
+    d.ensure_runs()
     let at: u32 = 0
-    for r in 0..runs.len() {
-        let run = runs[r]
+    for r in 0..d.runs_cache.len() {
+        let run = d.runs_cache[r]
         if run.from() is .Some(from) {
             if old >= from && old < from + run.len() {
                 let moved = match run {
@@ -1797,4 +1803,26 @@ test "sparse pairing answers lookup stayed and widening" {
     let expected: Vec<Option<u32>> =
         [.Some(0), .Some(1), .Some(27), .Some(28), .Some(107)]
     assert widened.new_indices_of([0, 1, 22, 23, 102]) == expected
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_new_index(mut d: ListDiff, old: u32) -> Option<(u32, bool)> {
+    d.new_index(old)
+}
+
+test "new_index reads cached runs without copying them" {
+    let .Some(d) = ListDiff.new([1u32, 2u32, 3u32], [3u32, 1u32, 2u32]) else {
+        assert false
+        return
+    }
+    // The first lookup builds and caches the runs; later lookups reuse them in place.
+    let first = d.new_index(0u32)
+    let second = d.new_index(1u32)
+    assert budget_new_index(mut d, 0u32) == first
+    assert budget_new_index(mut d, 1u32) == second
+    assert budget_new_index(mut d, 2u32) == .Some((0u32, true))
+    let spliced = ListDiff.splice(3u32, 1u32, 1u32, 1u32)
+    assert budget_new_index(mut spliced, 0u32) == .Some((0u32, false))
+    assert budget_new_index(mut spliced, 1u32) == .None
+    assert budget_new_index(mut spliced, 2u32) == .Some((2u32, false))
 }

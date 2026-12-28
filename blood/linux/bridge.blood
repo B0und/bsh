@@ -2,16 +2,18 @@
 /// opaque per-surface or per-widget pointer; no Blood object crosses into C.
 namespace bsh.linux
 
-pub const EVENT_PRESS: u32 = 1
-pub const EVENT_RESIZE: u32 = 2
-pub const EVENT_CLOSE: u32 = 3
+pub const EVENT_PRESS: u32 = 1u32
+pub const EVENT_RESIZE: u32 = 2u32
+pub const EVENT_CLOSE: u32 = 3u32
 
-pub const CMD_PRESS: u32 = 1
-pub const CMD_RESIZE: u32 = 2
-pub const CMD_SHUTDOWN: u32 = 3
+pub const CMD_PRESS: u32 = 1u32
+pub const CMD_RESIZE: u32 = 2u32
+pub const CMD_SHUTDOWN: u32 = 3u32
 
-pub const WIDGET_CONTAINER: u32 = 0
-pub const WIDGET_LABEL: u32 = 1
+pub const WIDGET_CONTAINER: u32 = 0u32
+pub const WIDGET_LABEL: u32 = 1u32
+pub const WIDGET_SCROLL: u32 = 2u32
+pub const WIDGET_INPUT: u32 = 3u32
 
 /// One queued GTK event. Layout matches `BshEvent` in `gtk_host.c`.
 @derive(Copy)
@@ -26,7 +28,7 @@ pub struct Event {
 }
 
 /// One main-thread command for the engine worker. Layout matches `BshEvent`
-/// and `BshEvent` used as `BshWorkerCommand` in `gtk_host.c`.
+/// used as `BshWorkerCommand` in `gtk_host.c`.
 @derive(Copy)
 @repr(C)
 pub struct WorkerCommand {
@@ -67,11 +69,15 @@ pub extern service Gtk {
     fn surface_set_css(surface: u64, css: [u8]) = "bsh_linux_surface_set_css"
     fn widget_new(surface: u64, kind: u32) -> u64 = "bsh_linux_widget_new"
     fn widget_free(widget: u64) = "bsh_linux_widget_free"
+    fn widget_detach(widget: u64) = "bsh_linux_widget_detach"
     fn widget_add_class(widget: u64, name: [u8]) = "bsh_linux_widget_add_class"
+    fn widget_insert_before(parent: u64, child: u64, before: u64) = "bsh_linux_widget_insert_before"
     fn widget_place(parent: u64, child: u64, x: f32, y: f32, width: f32, height: f32) = "bsh_linux_widget_place"
-    fn widget_sync_children(parent: u64, children: [u64]) = "bsh_linux_widget_sync_children"
     fn widget_set_visible(widget: u64, visible: u32) = "bsh_linux_widget_set_visible"
     fn widget_set_clip(widget: u64, clip: u32) = "bsh_linux_widget_set_clip"
+    fn widget_set_scroll_extent(widget: u64, width: f32, height: f32) = "bsh_linux_widget_set_scroll_extent"
+    fn widget_scroll_offset_x(widget: u64) -> f32 = "bsh_linux_widget_scroll_offset_x"
+    fn widget_scroll_offset_y(widget: u64) -> f32 = "bsh_linux_widget_scroll_offset_y"
     fn start_worker(surface: u64, startup_box: u64) -> i32 = "bsh_linux_start_worker"
     fn worker_post(surface: u64, kind: u32, code: u32, a: f32, b: f32, c: f32, d: f32) -> i32 = "bsh_linux_worker_post"
     fn worker_finished(surface: u64) -> i32 = "bsh_linux_worker_finished"
@@ -86,6 +92,12 @@ pub extern service Gtk {
     ) = "bsh_linux_label_set_content"
 }
 
+/// Monotonic native clock. Both the GTK main thread (timings) and the engine
+/// worker (timer advance) read it; the C clock call is thread-safe.
+pub shareable extern service Clock {
+    fn monotonic_us() -> u64 = "bsh_linux_monotonic_us"
+}
+
 /// Thread-safe one-way wake into the GTK main context. The worker calls this
 /// after publishing a reply; it never touches GTK widgets or JavaScript.
 pub shareable extern service Wake {
@@ -93,7 +105,9 @@ pub shareable extern service Wake {
 }
 
 /// Thread-safe wait side of the bounded main-to-worker command queue.
-/// Only the worker calls this; GTK widget calls stay in `Gtk`.
+/// Only the worker calls this; GTK widget calls stay in `Gtk`. A zero timeout
+/// waits without a deadline; a positive timeout bounds the wait by the native
+/// monotonic clock for timer/frame advancing.
 pub shareable extern service WorkerWait {
-    fn wait(surface: u64, mut out: [WorkerCommand]) -> u64 = "bsh_linux_worker_wait"
+    fn wait(surface: u64, mut out: [WorkerCommand], timeout_ms: u32) -> u64 = "bsh_linux_worker_wait"
 }

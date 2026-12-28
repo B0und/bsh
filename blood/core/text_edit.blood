@@ -60,6 +60,13 @@ priv const MAX_UNDO: u64 = 200
 @derive(std.Default)
 pub struct Model {
     priv text: str = ""
+    /// A zeroed spare text buffer kept for the next edit: both blocks
+    /// alternate so edits reuse capacity without reallocating or leaving
+    /// secret bytes in a freed block.
+    priv spare: str = ""
+    /// A lower bound on `text`'s backing capacity, so append edits can
+    /// write in place without reallocating.
+    priv capacity: u64 = 0
     /// Where the selection started (the end that stays when extending).
     priv anchor: u64 = 0
     /// Where the caret is (the end that moves).
@@ -146,9 +153,20 @@ pub fn Model.set_text(mut m: Model, text: str) {
         let limit = if m.caret < text.len() { m.caret } else { text.len() }
         floor(text, limit)
     }
-    let copy = text.clone()
-    std.text.zeroize(mut m.text)
+    let copy: str = ""
+    let capacity: u64 = 0u64
+    if text.len() <= 23u64 {
+        copy = text.clone()
+    } else {
+        capacity = text.len()
+        copy = std.text.with_capacity(capacity)
+        copy.push(text)
+    }
+    let old: str = std.mem.take(mut m.text)
+    std.text.zeroize(mut old)
     m.text = move copy
+    m.spare = move old
+    m.capacity = capacity
     m.anchor = caret
     m.caret = caret
     // The old history would bring back text JS replaced.
@@ -322,33 +340,80 @@ pub fn Model.redo(mut m: Model) -> bool {
     }
 }
 
-/// Replaces `start..end` of the text with `insert`, zeroing the old text.
+/// Replaces `start..end` of the text with `insert`, reusing a buffer's
+/// capacity when it fits and zeroing every old block before it is freed.
 priv fn Model.replace(mut m: Model, start: u64, end: u64, insert: str) {
-    let old: str = std.mem.take(mut m.text)
-    let new_len = old.len() - (end - start) + insert.len()
-    let next: str = std.text.with_capacity(new_len)
-    next.push(old[0u64..start])
+    let old_len = m.text.len()
+    let added = insert.len()
+    let new_len = old_len - (end - start) + added
+    if start == old_len && end == old_len {
+        // Typing at the end needs no rewrite when the SSO slot or tracked
+        // capacity has room: append in place without touching prior bytes.
+        let fits_sso = new_len <= 23u64
+        let fits_cap = m.capacity > 0u64 && new_len <= m.capacity
+        if fits_sso || fits_cap {
+            std.text.push(mut m.text, insert)
+            return
+        }
+    }
+    // Rebuild in the zeroed spare block, which keeps its capacity across
+    // edits. The old text is zeroized before its block becomes the next
+    // spare, so no secret bytes remain in either dropped or spare memory.
+    let previous_capacity = m.capacity
+    let target = if previous_capacity == 0u64 && new_len <= 23u64 {
+        0u64
+    } else if new_len <= previous_capacity {
+        previous_capacity
+    } else {
+        let doubled = if previous_capacity == 0u64 {
+            64u64
+        } else if previous_capacity <= std.u64.MAX / 2u64 {
+            previous_capacity * 2u64
+        } else {
+            previous_capacity
+        }
+        if new_len > doubled { new_len } else { doubled }
+    }
+    let next: str = std.mem.take(mut m.spare)
+    std.text.reserve(mut next, target)
+    next.push(m.text[0u64..start])
     next.push(insert)
-    next.push(old[end..old.len()])
+    next.push(m.text[end..old_len])
+    let old: str = std.mem.take(mut m.text)
     std.text.zeroize(mut old)
+    std.text.reserve(mut old, target)
     m.text = move next
+    m.spare = move old
+    m.capacity = target
 }
 
 priv fn Model.restore(mut m: Model, move snap: Snapshot) {
     let anchor = snap.anchor
     let caret = snap.caret
     let next = move snap.text
-    std.text.zeroize(mut m.text)
+    let old: str = std.mem.take(mut m.text)
+    std.text.zeroize(mut old)
     m.text = move next
+    m.spare = move old
+    m.capacity = 0u64
     m.anchor = anchor
     m.caret = caret
     m.last = .None
 }
 
 /// The word (or run of spaces, or punctuation) at `at`, for double
-/// clicks.
+/// clicks. Uses the class fallback; a surface with a dictionary segmenter
+/// calls [[Model.word_at_with]].
 pub fn Model.word_at(m: Model, at: u64) -> (u64, u64) {
     word_at(m.text, at)
+}
+
+/// The word at `at`, asking `segmenter` first for CJK text written without
+/// spaces and falling back to the class rule when it has no word.
+pub fn Model.word_at_with(
+    m: Model, at: u64, segmenter: fn(view str, u64) -> Option<(u64, u64)>,
+) -> (u64, u64) {
+    word_at_with(m.text, at, segmenter)
 }
 
 /// The line (between line breaks) at `at`, for triple clicks. A line
@@ -443,6 +508,7 @@ pub fn Model.display_caret(m: Model, secure: bool) -> u32 {
 /// model is retired.
 pub fn Model.wipe(mut m: Model) {
     std.text.zeroize(mut m.text)
+    std.text.zeroize(mut m.spare)
     wipe_stack(mut m.undo)
     wipe_stack(mut m.redo)
     let comp: Option<Composition> = std.mem.take(mut m.composition)
@@ -450,6 +516,7 @@ pub fn Model.wipe(mut m: Model) {
     m.last = .None
     m.anchor = 0u64
     m.caret = 0u64
+    m.capacity = 0u64
 }
 
 /// Length of `s` in shown units (`secure`: one bullet per character,
@@ -749,20 +816,8 @@ pub fn word_left(s: str, offset: u64) -> u64 {
     }
 }
 
-/// The run of one class of characters around `at` (a double click).
-pub fn word_at(s: str, offset: u64) -> (u64, u64) {
-    let at = floor(s, offset)
-    // The character after the point, or the one before it at the end.
-    let probe = if at < s.len() { at } else { prev_char(s, at) }
-    if probe >= s.len() {
-        return (at, at)
-    }
-    let c: u32 = std.text.decode_char(s, probe).c
-    if c == 10u32 {
-        // At the end of its line, or on the empty line past a trailing line
-        // break.
-        return (at, at)
-    }
+/// The run of one class of characters around `probe` (a double click).
+priv fn word_at_class(s: str, probe: u64, c: u32) -> (u64, u64) {
     let kind = class_at(s, probe, c)
     let start = probe
     let other: Option<(u64, u32)> = .None
@@ -809,6 +864,45 @@ pub fn word_at(s: str, offset: u64) -> (u64, u64) {
         }
     }
     (start, end)
+}
+
+/// The run of one class of characters around `at` (a double click),
+/// without a dictionary segmenter: a CJK run is one word.
+pub fn word_at(s: str, offset: u64) -> (u64, u64) {
+    let at = floor(s, offset)
+    // The character after the point, or the one before it at the end.
+    let probe = if at < s.len() { at } else { prev_char(s, at) }
+    if probe >= s.len() {
+        return (at, at)
+    }
+    let c: u32 = std.text.decode_char(s, probe).c
+    if c == 10u32 {
+        // At the end of its line, or on the empty line past a trailing line
+        // break.
+        return (at, at)
+    }
+    word_at_class(s, probe, c)
+}
+
+/// The run of one class of characters around `at`, asking `segmenter` for
+/// the dictionary word of a CJK character first and falling back to
+/// [[word_at]]'s run rule when it has none.
+pub fn word_at_with(
+    s: str, offset: u64, segmenter: fn(view str, u64) -> Option<(u64, u64)>,
+) -> (u64, u64) {
+    let at = floor(s, offset)
+    let probe = if at < s.len() { at } else { prev_char(s, at) }
+    if probe >= s.len() {
+        return (at, at)
+    }
+    let c: u32 = std.text.decode_char(s, probe).c
+    if c == 10u32 {
+        return (at, at)
+    }
+    match bsh.words.spaceless_word_at(segmenter, s, probe) {
+        .Some((start, end)) => (start, end),
+        .None => word_at_class(s, probe, c),
+    }
 }
 
 /// Length of `s` in UTF-16 units.
@@ -1401,4 +1495,72 @@ test "wipe clears text history and composition" {
     assert m.composition is .None
     assert inserted_is(m.insert("a", .None), "a")
     assert m.text() == "a"
+}
+
+priv fn test_cjk_segmenter(text: view str, at: u64) -> Option<(u64, u64)> {
+    let words: [str; 2] = ["选择", "一句话"]
+    for word in words {
+        let found: Option<u64> = try {
+            .Some(std.text.find(text, word)?)
+        } catch {
+            NotFound { .. } => .None
+        }
+        if found is .Some(i) {
+            if at >= i && at < i + word.len() {
+                return .Some((i, i + word.len()))
+            }
+        }
+    }
+    .None
+}
+
+test "word_at_with asks the surface segmenter for CJK and keeps the fallback" {
+    let text = "请选择这一句话"
+    // Without a dictionary segmenter, the CJK run is one word.
+    assert word_at(text, 6u64) == (0u64, 21u64)
+    assert word_at_with(text, 6u64, test_cjk_segmenter) == (3u64, 9u64)
+    assert word_at_with(text, 15u64, test_cjk_segmenter) == (12u64, 21u64)
+    let m = model(text)
+    assert m.word_at(6u64) == (0u64, 21u64)
+    assert m.word_at_with(6u64, test_cjk_segmenter) == (3u64, 9u64)
+    // Non-CJK text keeps the class rule, as does CJK with no word found.
+    assert word_at_with("hello world", 1u64, test_cjk_segmenter) == (0u64, 5u64)
+    assert word_at_with("中文", 0u64, test_cjk_segmenter) == (0u64, 6u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_type_ascii(mut m: Model, c: str) -> bool {
+    match m.insert(c, .None) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_backspace(mut m: Model) -> bool {
+    m.delete(Unit.Char, false)
+}
+
+test "edits reuse text capacity once grown and zero dropped bytes" {
+    let m = model(std.text.repeat("a", 64u64))
+    // The first typed character grows the text and starts a typing run.
+    assert inserted_is(m.insert("b", .None), "b")
+    assert m.text().len() == 65u64
+    // Later characters reuse that capacity without allocating.
+    assert budget_type_ascii(mut m, "c")
+    assert budget_type_ascii(mut m, "d")
+    assert m.text().len() == 67u64
+    assert m.text().ends_with("bcd")
+    // Repeated backspaces reuse the same block too.
+    let m2 = model(std.text.repeat("x", 64u64))
+    assert m2.delete(Unit.Char, false)
+    assert budget_backspace(mut m2)
+    assert budget_backspace(mut m2)
+    assert m2.text().len() == 61u64
+    // Replacing a middle run with shorter text keeps the tail intact.
+    let m3 = model(std.text.repeat("x", 40u64))
+    m3.select(5u64, 25u64)
+    assert inserted_is(m3.insert("ab", .None), "ab")
+    assert m3.text().len() == 22u64
+    assert m3.text().starts_with("xxxxxabxxxx")
 }

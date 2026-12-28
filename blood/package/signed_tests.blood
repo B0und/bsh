@@ -1,0 +1,263 @@
+namespace bsh.package
+
+priv const SG_RFC_SEED: str = "nWGxne/9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A="
+priv const SG_FIXTURE_ROOT_B64: str = "gVHdradyitRHnmkHO7nw46Me9nU6zdN9C+ZD6a31OQg="
+priv const SG_FIXTURE_RELEASE_B64: str = "FpScN+Xh8uG+9A45hWf38K4LadWyEB7pCGiuUdUHDu8="
+priv const SG_FIXTURE_BODY: str = "eyJmb3JtYXQiOjEsImtleSI6IkZwU2NOK1hoOHVHKzlBNDVoV2YzOEs0TGFkV3lFQjdwQ0dpdVVkVUhEdTg9Iiwibm90QmVmb3JlIjoxNzk3NzUzNzUzLCJub3RBZnRlciI6NDk1MTM1Mzc1MywiYXBwcyI6WyJjb20uZXhhbXBsZS4qIl19"
+priv const SG_FIXTURE_SIGNATURE: str = "G/i3ttfi/3RRVb7dWskbKWSRC1LBwz3wklBr8qEZW4Dc97KboN6pJ0b4g9xGiSsu4mtAfiNUd6lLb0FAnfDXBQ=="
+
+priv fn sg_seed_key(byte: u8) -> SecretKey needs { Sodium } fails { KeyError } {
+    let seed: Vec<u8> = []
+    for _ in 0..32u64 {
+        seed.push(byte)
+    }
+    let encoded: str = std.enc.base64_str(seed, .Standard)
+    SecretKey.from_base64(encoded)?
+}
+
+priv fn sg_signed_with(key: SecretKey, context: str, body: str) -> SignedEnvelope needs { Sodium } {
+    let bytes: [u8] = body
+    let signature: [u8; 64] = key.sign(context, bytes)
+    SignedEnvelope {
+        body: std.enc.base64_str(bytes, .Standard),
+        signer: key.public().id(),
+        signature: std.enc.base64_str(signature, .Standard),
+    }
+}
+
+priv fn sg_cert_fixture() -> Certificate {
+    let envelope = SignedEnvelope {
+        body: SG_FIXTURE_BODY.clone(),
+        signer: "471d2efc0d9666d6",
+        signature: SG_FIXTURE_SIGNATURE.clone(),
+    }
+    Certificate { envelope: envelope }
+}
+
+priv fn sg_open_cert_result(cert: Certificate, roots: Vec<PublicKey>) -> Result<Certified, TrustError> needs { Sodium } {
+    try {
+        let value = Certificate.open(cert, roots.view_of())?
+        .Ok(value)
+    } catch {
+        error => .Err(error),
+    }
+}
+
+priv fn sg_open_cert_fixture() -> Certificate fails { TrustError } {
+    Certificate.from_json(
+        "{\n  \"body\": \"${SG_FIXTURE_BODY}\",\n  \"signer\": \"471d2efc0d9666d6\",\n  \"signature\": \"${SG_FIXTURE_SIGNATURE}\"\n}"
+    )?
+}
+
+test "signed fixture certificate parses, serializes and opens with the fixture root" {
+    provide { Sodium } {
+        let cert = sg_open_cert_fixture()?
+        let expected_json: str = "{\n  \"body\": \"${SG_FIXTURE_BODY}\",\n  \"signer\": \"471d2efc0d9666d6\",\n  \"signature\": \"${SG_FIXTURE_SIGNATURE}\"\n}"
+        assert Certificate.to_json(cert) == expected_json
+        let root: PublicKey = PublicKey.from_base64(SG_FIXTURE_ROOT_B64)?
+        assert root.id() == "471d2efc0d9666d6"
+        let roots: Vec<PublicKey> = [root]
+        let certified: Certified = Certificate.open(cert, roots.view_of())?
+        assert certified.key.to_base64() == SG_FIXTURE_RELEASE_B64
+        assert certified.key.id() == "43cb51d20fa83311"
+        assert certified.not_before == 1797753753
+        assert certified.not_after == 4951353753
+        assert certified.apps == ["com.example.*"]
+        assert certified.signer == "471d2efc0d9666d6"
+        let claimed: Certified = Certificate.claimed(cert)?
+        assert claimed.key == certified.key
+        assert claimed.apps == certified.apps
+        assert Certificate.claimed_key(cert)? == certified.key
+        let _reopened: Certified = Certificate.open(cert, roots.view_of())?
+
+        // Another root is not trusted; a changed signature is refused.
+        let other = sg_seed_key(9u8)?
+        let other_roots: Vec<PublicKey> = [other.public()]
+        let untrusted = sg_open_cert_result(cert, other_roots)
+        assert untrusted.is_err()
+        let .Err(untrusted_error) = untrusted else { return }
+        assert untrusted_error is .UntrustedKey { signer, .. } && signer == "471d2efc0d9666d6"
+
+        let tampered = Certificate {
+            envelope: SignedEnvelope {
+                body: SG_FIXTURE_BODY.clone(),
+                signer: "471d2efc0d9666d6",
+                signature: "H/i3ttfi/3RRVb7dWskbKWSRC1LBwz3wklBr8qEZW4Dc97KboN6pJ0b4g9xGiSsu4mtAfiNUd6lLb0FAnfDXBQ==",
+            },
+        }
+        let bad = sg_open_cert_result(tampered, roots)
+        assert bad.is_err()
+        let .Err(bad_error) = bad else { return }
+        assert bad_error is .BadSignature
+    }
+}
+
+test "certify signs the exact canonical certificate body and round-trips JSON" {
+    provide { Sodium } {
+        let root = SecretKey.from_base64(SG_RFC_SEED)?
+        let release: PublicKey = PublicKey.from_base64(SG_FIXTURE_RELEASE_B64)?
+        let apps: Vec<str> = ["com.example.*"]
+        let cert = certify(root, release, apps, 100u64, 200u64)
+        assert cert.envelope.signer == "21fe31dfa154a261"
+        let body_bytes: Vec<u8> = std.enc.base64_decode_vec(cert.envelope.body, .Standard)?
+        let body_text: str = std.bytes.to_str(body_bytes.view_of())?
+        assert body_text == "{\"format\":1,\"key\":\"${SG_FIXTURE_RELEASE_B64}\",\"notBefore\":100,\"notAfter\":200,\"apps\":[\"com.example.*\"]}"
+        let json: str = Certificate.to_json(cert)
+        let back: Certificate = Certificate.from_json(json)?
+        assert back.envelope == cert.envelope
+        let roots: Vec<PublicKey> = [root.public()]
+        let certified: Certified = Certificate.open(back, roots.view_of())?
+        assert certified.key == release
+        assert certified.not_before == 100u64
+        assert certified.not_after == 200u64
+        assert certified.apps == ["com.example.*"]
+
+        // The signature is bound to the certificate context.
+        let wrong_context = Certificate { envelope: sg_signed_with(root, "nsh-package-v1", "{\"format\":1,\"key\":\"${SG_FIXTURE_RELEASE_B64}\",\"notBefore\":100,\"notAfter\":200,\"apps\":[\"com.example.*\"]}") }
+        let result = sg_open_cert_result(wrong_context, roots)
+        assert result.is_err()
+        let .Err(error) = result else { return }
+        assert error is .BadSignature
+    }
+}
+
+test "revocation lists sign canonical sorted sets and reject stale or foreign signatures" {
+    provide { Sodium } {
+        let root = SecretKey.from_base64(SG_RFC_SEED)?
+        let keys: Vec<str> = ["zeta", "alpha", "alpha"]
+        let packages: Vec<str> = ["ABCDEF", "abcdex", "abcdef"]
+        let list = revoke_at(root, 7u64, 1234u64, keys, packages)
+        assert list.envelope.signer == "21fe31dfa154a261"
+        let body_bytes: Vec<u8> = std.enc.base64_decode_vec(list.envelope.body, .Standard)?
+        let body_text: str = std.bytes.to_str(body_bytes.view_of())?
+        assert body_text == "{\"format\":1,\"sequence\":7,\"issuedAt\":1234,\"keys\":[\"alpha\",\"zeta\"],\"packages\":[\"abcdef\",\"abcdex\"]}"
+        let (sequence, out_keys, out_packages) = Revocations.contents(list)?
+        assert sequence == 7u64
+        assert out_keys == ["alpha", "zeta"]
+        assert out_packages == ["abcdef", "abcdex"]
+        let roots: Vec<PublicKey> = [root.public()]
+        let opened = open_revocations(list, roots.view_of())?
+        assert opened.sequence == 7u64
+        assert opened.issued_at == 1234u64
+        assert opened.keys == ["alpha", "zeta"]
+        assert opened.packages == ["abcdef", "abcdex"]
+        let back: Revocations = Revocations.from_json(Revocations.to_json(list))?
+        assert back.envelope == list.envelope
+
+        // The compact revocation helper sets issuedAt to 0.
+        let plain = revoke(root, 1u64, [], [])
+        let plain_body: Vec<u8> = std.enc.base64_decode_vec(plain.envelope.body, .Standard)?
+        let plain_text: str = std.bytes.to_str(plain_body.view_of())?
+        assert plain_text == "{\"format\":1,\"sequence\":1,\"issuedAt\":0,\"keys\":[],\"packages\":[]}"
+
+        // A package-context signature does not pass for a revocation list.
+        let wrong = Revocations {
+            envelope: sg_signed_with(root, "nsh-package-v1", "{\"format\":1,\"sequence\":2,\"issuedAt\":0,\"keys\":[],\"packages\":[]}"),
+        }
+        let wrong_result: Result<RevocationsBody, TrustError> = try {
+            let body = open_revocations(wrong, roots.view_of())?
+            .Ok(body)
+        } catch {
+            error => .Err(error),
+        }
+        assert wrong_result.is_err()
+        let .Err(wrong_error) = wrong_result else { return }
+        assert wrong_error is .BadSignature
+    }
+}
+
+test "signed envelopes and bodies reject unknown, duplicate, missing and malformed fields" {
+    provide { Sodium } {
+        let root = SecretKey.from_base64(SG_RFC_SEED)?
+        let roots: Vec<PublicKey> = [root.public()]
+
+        let good_body = "{\"format\":1,\"key\":\"${SG_FIXTURE_RELEASE_B64}\",\"notBefore\":0,\"notAfter\":10,\"apps\":[\"*\"]}"
+        let good_json = SignedEnvelope.to_json(sg_signed_with(root, CERTIFICATE_CONTEXT, good_body))
+        let parsed: SignedEnvelope = SignedEnvelope.from_json(good_json)?
+        assert parsed.signer == root.public().id()
+        let good_cert: Certificate = Certificate.from_json(SignedEnvelope.to_json(parsed))?
+        let _opened: Certified = Certificate.open(good_cert, roots.view_of())?
+
+        for bad_json in [
+            "{}",
+            "[]",
+            "{\"body\":\"x\",\"signer\":\"y\"}",
+            "{\"body\":\"x\",\"signer\":\"y\",\"signature\":\"z\",\"extra\":1}",
+            "{\"body\":1,\"signer\":\"y\",\"signature\":\"z\"}",
+            "{\"body\":\"x\",\"body\":\"y\",\"signer\":\"y\",\"signature\":\"z\"}",
+            "{\"body\":\"x\",\"signer\":\"y\",\"signature\":\"z\"} trailing",
+            "{\"body\":\"x\",\"signer\":\"y\",\"signature\":\"z\",\"signer\":\"q\"}",
+        ] {
+            let result: Result<SignedEnvelope, TrustError> = try {
+                let value = SignedEnvelope.from_json(bad_json)?
+                .Ok(value)
+            } catch {
+                error => .Err(error),
+            }
+            assert result.is_err()
+        }
+
+        // Base64 is checked when the envelope is opened, not when parsed.
+        let bad_b64_body = Certificate {
+            envelope: SignedEnvelope {
+                body: "%%%%",
+                signer: root.public().id(),
+                signature: "z",
+            },
+        }
+        let b64_result = sg_open_cert_result(bad_b64_body, roots)
+        assert b64_result.is_err()
+        let .Err(b64_error) = b64_result else { return }
+        assert b64_error is .Format { message, .. }
+            && message.contains("signed body")
+
+        let bad_b64_sig = Certificate {
+            envelope: SignedEnvelope {
+                body: std.enc.base64_str(good_body, .Standard),
+                signer: root.public().id(),
+                signature: "%%%%",
+            },
+        }
+        let sig_result = sg_open_cert_result(bad_b64_sig, roots)
+        assert sig_result.is_err()
+        let .Err(sig_error) = sig_result else { return }
+        assert sig_error is .Format { message, .. }
+            && message.contains("signature")
+
+        let unknown_body = "{\"format\":1,\"key\":\"${SG_FIXTURE_RELEASE_B64}\",\"notBefore\":0,\"notAfter\":10,\"apps\":[\"*\"],\"extra\":1}"
+        let unknown_cert = Certificate { envelope: sg_signed_with(root, CERTIFICATE_CONTEXT, unknown_body) }
+        let unknown_result = sg_open_cert_result(unknown_cert, roots)
+        assert unknown_result.is_err()
+        let .Err(unknown_error) = unknown_result else { return }
+        assert unknown_error is .Format { message, .. } && message.contains("unknown field `extra`")
+
+        let bad_format_body = "{\"format\":2,\"key\":\"${SG_FIXTURE_RELEASE_B64}\",\"notBefore\":0,\"notAfter\":10,\"apps\":[\"*\"]}"
+        let bad_format = Certificate { envelope: sg_signed_with(root, CERTIFICATE_CONTEXT, bad_format_body) }
+        let format_result = sg_open_cert_result(bad_format, roots)
+        assert format_result.is_err()
+        let .Err(format_error) = format_result else { return }
+        assert format_error is .Format { message, .. } && message.contains("certificate format 2")
+
+        let bad_key_body = "{\"format\":1,\"key\":\"not base64\",\"notBefore\":0,\"notAfter\":10,\"apps\":[\"*\"]}"
+        let bad_key = Certificate { envelope: sg_signed_with(root, CERTIFICATE_CONTEXT, bad_key_body) }
+        let key_result = sg_open_cert_result(bad_key, roots)
+        assert key_result.is_err()
+        let .Err(key_error) = key_result else { return }
+        assert key_error is .Key { .. }
+
+        let dup_body = "{\"format\":1,\"format\":1,\"key\":\"${SG_FIXTURE_RELEASE_B64}\",\"notBefore\":0,\"notAfter\":10,\"apps\":[\"*\"]}"
+        let dup = Certificate { envelope: sg_signed_with(root, CERTIFICATE_CONTEXT, dup_body) }
+        let dup_result = sg_open_cert_result(dup, roots)
+        assert dup_result.is_err()
+
+        let bad_rev_body = "{\"format\":1,\"sequence\":1,\"issuedAt\":0,\"keys\":[],\"packages\":[],\"extra\":1}"
+        let bad_rev = Revocations { envelope: sg_signed_with(root, REVOCATIONS_CONTEXT, bad_rev_body) }
+        let rev_result: Result<RevocationsBody, TrustError> = try {
+            let body = open_revocations(bad_rev, roots.view_of())?
+            .Ok(body)
+        } catch {
+            error => .Err(error),
+        }
+        assert rev_result.is_err()
+    }
+}

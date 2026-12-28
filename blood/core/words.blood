@@ -1,0 +1,209 @@
+/// Words in Chinese and Japanese text written without spaces between them:
+/// the surface's own segmenter finds them with its dictionary, so a double
+/// click selects 选择 in 选择这一句话 as system text views do. The segmenter
+/// is passed in explicitly by each surface; without one, callers keep their
+/// own run rule (`bsh.text_edit.word_at`). Ported from `nsh_core::words`.
+namespace bsh.words
+
+/// A platform segmenter: the byte range of the word that holds the
+/// character at byte `at` of `text` (on a character boundary), if that
+/// character is in a word.
+priv const REACH: u64 = 64
+
+/// The byte range of the word that holds the character at byte `at` of
+/// `text`, when that character is a CJK ideograph or kana and `segmenter`
+/// finds a word there; otherwise `None`. The word never reaches past the
+/// run of such characters around `at`.
+pub fn spaceless_word_at(
+    segmenter: fn(view str, u64) -> Option<(u64, u64)>, text: str, at: u64,
+) -> Option<(u64, u64)> {
+    if at >= text.len() || !std.text.is_char_boundary(text, at) {
+        return .None
+    }
+    let first: u32 = std.text.decode_char(text, at).c
+    if !is_spaceless(first) {
+        return .None
+    }
+    // The run of spaceless characters and variation selectors around `at`,
+    // at most REACH characters before it and REACH + 1 from it (including
+    // the pressed character), so a long paragraph stays cheap to press in.
+    let start = at
+    let cursor = at
+    let before = 0u64
+    while cursor > 0u64 && before < REACH {
+        let i = std.text.char_start_before(text, cursor)
+        let cp: u32 = std.text.decode_char(text, i).c
+        if !in_run(cp) {
+            break
+        }
+        start = i
+        cursor = i
+        before += 1u64
+    }
+    let end = text.len()
+    let scan = at
+    let checked = 0u64
+    while scan < text.len() && checked <= REACH {
+        let decoded = std.text.decode_char(text, scan)
+        let cp: u32 = decoded.c
+        if !in_run(cp) {
+            end = scan
+            break
+        }
+        scan += decoded.len
+        checked += 1u64
+    }
+    if checked > REACH && scan < text.len() {
+        end = scan
+    }
+    let run_len = end - start
+    let rel = at - start
+    let run: view str = text[start..end]
+    match segmenter(run, rel) {
+        .Some((word_start, word_end)) => {
+            let valid = word_start <= rel
+                && rel < word_end
+                && word_end <= run_len
+                && std.text.is_char_boundary(run, word_start)
+                && std.text.is_char_boundary(run, word_end)
+            if !valid {
+                return .None
+            }
+            // A variation selector stays with its ideograph (葛 and U+E0100).
+            let tail = 0u64
+            let after = start + word_end
+            while after + tail < end {
+                let decoded = std.text.decode_char(text, after + tail)
+                let cp: u32 = decoded.c
+                if !is_selector(cp) {
+                    break
+                }
+                tail += decoded.len
+            }
+            .Some((start + word_start, start + word_end + tail))
+        }
+        .None => .None,
+    }
+}
+
+/// A character of the run handed to the segmenter: a spaceless one, or a
+/// variation selector on one.
+priv fn in_run(c: u32) -> bool {
+    is_spaceless(c) || is_selector(c)
+}
+
+/// Variation selectors (standardized and ideographic).
+priv fn is_selector(c: u32) -> bool {
+    (c >= 0xFE00u32 && c <= 0xFE0Fu32)
+        || (c >= 0xE0100u32 && c <= 0xE01EFu32)
+}
+
+/// Characters of scripts written without spaces between words: CJK
+/// ideographs (with the iteration and closing marks 々 〆 〇 〻) and kana.
+pub fn is_spaceless(c: u32) -> bool {
+    (c >= 0x3005u32 && c <= 0x3007u32)
+        || c == 0x303Bu32
+        || (c >= 0x3040u32 && c <= 0x30FFu32)
+        || (c >= 0x31F0u32 && c <= 0x31FFu32)
+        || (c >= 0x3400u32 && c <= 0x4DBFu32)
+        || (c >= 0x4E00u32 && c <= 0x9FFFu32)
+        || (c >= 0xF900u32 && c <= 0xFAFFu32)
+        || (c >= 0xFF66u32 && c <= 0xFF9Fu32)
+        || (c >= 0x20000u32 && c <= 0x3FFFFu32)
+}
+
+/// A segmenter that knows 选择 and 一句话, and pairs other characters from
+/// the start of the text it is given.
+priv fn pairs(text: view str, at: u64) -> Option<(u64, u64)> {
+    let words: [str; 2] = ["选择", "一句话"]
+    for word in words {
+        let found: Option<u64> = try {
+            .Some(std.text.find(text, word)?)
+        } catch {
+            NotFound { .. } => .None
+        }
+        if found is .Some(i) {
+            if at >= i && at < i + word.len() {
+                return .Some((i, i + word.len()))
+            }
+        }
+    }
+    let starts: Vec<u64> = Vec.new()
+    for (i, _) in text.char_indices() {
+        starts.push(i)
+    }
+    let pos = 0u64
+    let matched = for j in 0..starts.len() {
+        if starts[j] == at {
+            pos = j
+            break true
+        }
+    } else {
+        false
+    }
+    if !matched {
+        return .None
+    }
+    let n = (pos / 2u64) * 2u64
+    if n >= starts.len() {
+        return .None
+    }
+    let end = if n + 2u64 < starts.len() { starts[n + 2u64] } else { text.len() }
+    .Some((starts[n], end))
+}
+
+priv fn whole(text: view str, _at: u64) -> Option<(u64, u64)> {
+    .Some((0u64, text.len()))
+}
+
+test "the segmenters word holds the pressed character" {
+    let text = "请选择这一句话"
+    // 择 is the third character.
+    assert spaceless_word_at(pairs, text, 6u64) == .Some((3u64, 9u64))
+    assert spaceless_word_at(pairs, text, 3u64) == .Some((3u64, 9u64))
+    // 一句话 is one word.
+    assert spaceless_word_at(pairs, text, 15u64) == .Some((12u64, 21u64))
+}
+
+test "only the run of spaceless characters goes to the segmenter" {
+    let text = "ab 选择, cd"
+    assert spaceless_word_at(pairs, text, 6u64) == .Some((3u64, 9u64))
+    assert spaceless_word_at(pairs, text, 0u64) == .None
+    assert spaceless_word_at(pairs, text, 9u64) == .None
+    assert spaceless_word_at(pairs, text, text.len()) == .None
+}
+
+priv fn first_ideograph(_text: view str, _at: u64) -> Option<(u64, u64)> {
+    .Some((0u64, 3u64))
+}
+
+test "a variation selector stays with its ideograph" {
+    let text = "葛\u{E0100}城市"
+    assert spaceless_word_at(first_ideograph, text, 0u64) == .Some((0u64, 7u64))
+}
+
+test "iteration marks are in the run" {
+    let text = "佐々木さん"
+    assert spaceless_word_at(whole, text, 0u64) == .Some((0u64, text.len()))
+}
+
+priv fn wrong_character(_text: view str, _at: u64) -> Option<(u64, u64)> {
+    .Some((0u64, 1u64))
+}
+
+test "a word that misses the pressed character is dropped" {
+    assert spaceless_word_at(wrong_character, "选择", 3u64) == .None
+}
+
+test "a long run is cut around the pressed character" {
+    let text = std.text.repeat("字", 1000u64)
+    let at = 500u64 * 3u64
+    let word = match spaceless_word_at(whole, text, at) {
+        .Some(w) => w,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert word == (at - REACH * 3u64, at + (REACH + 1u64) * 3u64)
+}

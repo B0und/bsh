@@ -1,0 +1,767 @@
+/// Tests for the extended style decoder, drawn from NSH's Rust style suites.
+namespace bsh.render
+
+priv fn se_red() -> bsh.color.Hsla {
+    bsh.color.rgb(0xff0000).to_hsla()
+}
+
+priv fn se_blue() -> bsh.color.Hsla {
+    bsh.color.rgb(0x0000ff).to_hsla()
+}
+
+priv fn se_approx(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 0.0001
+}
+
+test "style extra transforms parse CSS, numbers and structured inputs" {
+    let s = Style {}
+    s.set("transform", .Text("translateX(10px) rotate(45deg) scale(1.5)"))?
+    let ops = s.transforms.transform.ops()
+    assert ops.len() == 3u64
+    assert ops[0].kind == bsh.transform.TransformKind.TranslateX && ops[0].value == 10.0
+    assert ops[1].kind == bsh.transform.TransformKind.Rotate && ops[1].value == 45.0
+    assert ops[2].kind == bsh.transform.TransformKind.Scale && ops[2].value == 1.5
+    let combined = Transforms.combined(s.transforms)
+    assert combined is .Some(_)
+
+    s.set("translate", .Number(5.0))?
+    assert s.transforms.translate.ops()[0].kind == bsh.transform.TransformKind.TranslateX
+    assert s.transforms.translate.ops()[0].value == 5.0
+    s.set("translate", .Text("10px 50%"))?
+    assert s.transforms.translate.ops().len() == 2u64
+    assert s.transforms.translate.ops()[1].kind == bsh.transform.TransformKind.TranslateYFraction
+    assert se_approx(s.transforms.translate.ops()[1].value, 0.5)
+
+    let pair: Vec<StyleValue> = []
+    pair.push(.Number(10.0))
+    pair.push(.Text("50%"))
+    s.set("translate", .List(pair))?
+    assert s.transforms.translate.ops()[0].value == 10.0
+    assert s.transforms.translate.ops()[1].kind == bsh.transform.TransformKind.TranslateYFraction
+
+    s.set("rotate", .Number(30.0))?
+    assert s.transforms.rotate.ops()[0].kind == bsh.transform.TransformKind.Rotate
+    assert s.transforms.rotate.ops()[0].value == 30.0
+    s.set("rotate", .Text("x 90deg"))?
+    assert s.transforms.rotate.ops()[0].kind == bsh.transform.TransformKind.RotateX
+    s.set("scale", .Text("150%"))?
+    assert s.transforms.scale.ops()[0].kind == bsh.transform.TransformKind.Scale
+    assert s.transforms.scale.ops()[0].value == 1.5
+    s.set("scale", .Text("1 2"))?
+    assert s.transforms.scale.ops().len() == 2u64
+    assert s.transforms.scale.ops()[0].kind == bsh.transform.TransformKind.ScaleX
+    assert s.transforms.scale.ops()[1].kind == bsh.transform.TransformKind.ScaleY
+
+    let scale_pair: Vec<StyleValue> = []
+    scale_pair.push(.Number(2.0))
+    scale_pair.push(.Number(3.0))
+    s.set("scale", .List(scale_pair))?
+    assert s.transforms.scale.ops()[0].value == 2.0 && s.transforms.scale.ops()[1].value == 3.0
+
+    let steps: Vec<StyleValue> = []
+    steps.push(.Object([StyleField { key: "perspective", value: .Number(800.0) }]))
+    steps.push(.Object([StyleField { key: "rotateY", value: .Text("45deg") }]))
+    s.set("transform", .List(steps))?
+    let t = s.transforms.transform.ops()
+    assert t.len() == 2u64
+    assert t[0].kind == bsh.transform.TransformKind.Perspective && t[0].value == 800.0
+    assert t[1].kind == bsh.transform.TransformKind.RotateY && t[1].value == 45.0
+
+    // Origin, both CSS and coordinates.
+    s.set("transformOrigin", .Text("top left"))?
+    assert s.transform_origin.x == bsh.geometry.relative(0.0)
+    assert s.transform_origin.y == bsh.geometry.relative(0.0)
+    let origin: Vec<StyleValue> = []
+    origin.push(.Number(10.0))
+    origin.push(.Text("25%"))
+    s.set("transformOrigin", .List(origin))?
+    assert s.transform_origin.x == bsh.geometry.DefiniteLength.from_points(bsh.geometry.px(10.0))
+    assert s.transform_origin.y == bsh.geometry.relative(0.25)
+    s.set("transformOrigin", .Text("right 5 3"))?
+    assert s.transform_origin.z == bsh.geometry.px(3.0)
+
+    // Invalid values leave the previous transform alone.
+    let before = s.transforms.transform
+    let bad = try {
+        s.set("transform", .Text("rotate(45)"))?
+        false
+    } catch {
+        StyleError { .. } => true
+    }
+    assert bad
+    assert s.transforms.transform == before
+    let bad_number = try {
+        s.set("transform", .Number(1.0))?
+        false
+    } catch {
+        StyleError { .. } => true
+    }
+    assert bad_number
+    let bad_origin = try {
+        s.set("transformOrigin", .Text("sideways"))?
+        false
+    } catch {
+        StyleError { .. } => true
+    }
+    assert bad_origin
+}
+
+test "style extra rejects over 16 combined transform entries without partial writes" {
+    let s = Style {}
+    let chain = ""
+    let i = 0u64
+    while i < 17u64 {
+        chain.push("translateX(1px) ")
+        i += 1u64
+    }
+    let bad = try {
+        s.set("transform", .Text(chain.clone()))?
+        false
+    } catch {
+        StyleError { .. } => true
+    }
+    assert bad
+    assert s.transforms.transform.ops().len() == 0u64
+    s.set("scale", .Text("2"))?
+    let bad2 = try {
+        s.set("scale", .Text("2 2 2"))?
+        false
+    } catch {
+        StyleError { .. } => true
+    }
+    assert bad2
+    assert s.transforms.scale.ops().len() == 1u64
+}
+
+test "style extra shadows parse CSS and structured layers" {
+    let s = Style {}
+    s.set("boxShadow", .Text("0 2px 4px #00000080, inset 1px -1px 0 red"))?
+    assert s.effects.box_shadows.len() == 2u64
+    let a = s.effects.box_shadows[0]
+    assert a.offset_x == bsh.geometry.px(0.0) && a.offset_y == bsh.geometry.px(2.0)
+    assert a.blur == bsh.geometry.px(4.0) && a.spread == bsh.geometry.px(0.0)
+    assert !a.inset && a.color is .Some(_)
+    let b = s.effects.box_shadows[1]
+    assert b.inset && b.offset_x == bsh.geometry.px(1.0) && b.offset_y == bsh.geometry.px(-1.0)
+    assert b.color == .Some(se_red())
+    s.set("boxShadow", .Text("0 2px"))?
+    assert s.effects.box_shadows[0].color is .None
+    s.set("boxShadow", .Text("0 2px 4px currentColor"))?
+    assert s.effects.box_shadows[0].color is .None
+    let color_field: Vec<StyleField> = []
+    color_field.push(StyleField { key: "x", value: .Number(0.0) })
+    color_field.push(StyleField { key: "y", value: .Number(2.0) })
+    color_field.push(StyleField { key: "color", value: .Text("currentColor") })
+    let color_layers: Vec<StyleValue> = []
+    color_layers.push(.Object(color_field))
+    s.set("boxShadow", .List(color_layers))?
+    assert s.effects.box_shadows[0].color is .None
+
+    let layer = StyleField { key: "x", value: .Number(0.0) }
+    let fields: Vec<StyleField> = []
+    fields.push(layer)
+    fields.push(StyleField { key: "y", value: .Number(6.0) })
+    fields.push(StyleField { key: "blur", value: .Number(18.0) })
+    fields.push(StyleField { key: "spread", value: .Number(2.0) })
+    fields.push(StyleField { key: "color", value: .Text("#0000004d") })
+    fields.push(StyleField { key: "inset", value: .Bool(true) })
+    let layers: Vec<StyleValue> = []
+    layers.push(.Object(fields))
+    s.set("boxShadow", .List(layers))?
+    assert s.effects.box_shadows.len() == 1u64
+    let l = s.effects.box_shadows[0]
+    assert l.offset_y == bsh.geometry.px(6.0) && l.blur == bsh.geometry.px(18.0)
+    assert l.spread == bsh.geometry.px(2.0) && l.inset
+
+    s.set("textShadow", .Text("0 1px 2px red, 0 2px 6px blue"))?
+    let ts = match s.font.text_shadow {
+        .Some(v) => v
+        .None => { assert false; TextShadow {} }
+    }
+    assert ts.blur == bsh.geometry.px(6.0) && ts.color == .Some(se_blue())
+    s.set("textShadow", .Null)?
+    assert s.font.text_shadow is .None
+
+    for bad in [
+        "0 2px 4px 5px 6px",
+        "0 2px -4px",
+        "0 2px #nope",
+        "inset",
+    ] {
+        let failed = try {
+            s.set("boxShadow", .Text(bad.clone()))?
+            false
+        } catch {
+            StyleError { .. } => true
+        }
+        assert failed
+    }
+    let bad_fields: Vec<StyleField> = []
+    bad_fields.push(StyleField { key: "x", value: .Number(0.0) })
+    let bad_layers: Vec<StyleValue> = []
+    bad_layers.push(.Object(bad_fields))
+    let failed = try {
+        s.set("boxShadow", .List(bad_layers))?
+        false
+    } catch {
+        StyleError { .. } => true
+    }
+    assert failed
+    let inset_text = try {
+        s.set("textShadow", .Text("inset 0 1px red"))?
+        false
+    } catch {
+        StyleError { .. } => true
+    }
+    assert inset_text
+}
+
+test "style extra gradients parse linear, radial, conic and repeating" {
+    let s = Style {}
+    s.set("backgroundImage", .Text("linear-gradient(to right, #f00, rgb(0 0 255) 80%)"))?
+    assert s.effects.background_images.len() == 1u64
+    let g = s.effects.background_images[0]
+    assert g.kind == GradientKind.Linear(bsh.geometry.deg(90.0))
+    assert g.stops.len() == 2u64
+    assert g.stops[1].position == .Some(bsh.geometry.DefiniteLength.from_percentage(bsh.geometry.percentage(0.8)))
+    assert !g.repeating
+
+    s.set("backgroundImage", .Text("linear-gradient(45deg in oklab, red, blue)"))?
+    let g = s.effects.background_images[0]
+    assert g.kind == GradientKind.Linear(bsh.geometry.deg(45.0))
+    assert g.stops.len() >= 2u64
+
+    s.set("maskImage", .Text("linear-gradient(black 70%, transparent)"))?
+    let m = s.effects.mask_images[0]
+    assert m.kind == GradientKind.Linear(bsh.geometry.deg(180.0))
+    assert m.stops[0].position == .Some(bsh.geometry.DefiniteLength.from_percentage(bsh.geometry.percentage(0.7)))
+
+    s.set("backgroundImage", .Text("radial-gradient(circle at 25% 75%, red, blue)"))?
+    let g = s.effects.background_images[0]
+    assert g.kind == GradientKind.Radial(true, GradientSize.FarthestCorner,
+        bsh.geometry.percentage(0.25), bsh.geometry.percentage(0.75))
+
+    s.set("backgroundImage", .Text("conic-gradient(from 90deg, red, blue, red)"))?
+    let g = s.effects.background_images[0]
+    assert g.kind == GradientKind.Conic(bsh.geometry.deg(90.0),
+        bsh.geometry.percentage(0.5), bsh.geometry.percentage(0.5))
+    assert g.stops.len() == 3u64
+
+    s.set("backgroundImage", .Text("repeating-linear-gradient(red 0 10px, blue 30px)"))?
+    let g = s.effects.background_images[0]
+    assert g.repeating
+    assert g.stops.len() == 3u64
+    assert g.stops[1].position == .Some(bsh.geometry.DefiniteLength.from_points(bsh.geometry.px(10.0)))
+
+    let bad_pair = try {
+        s.set("backgroundImage", .Text("red, blue"))?
+        false
+    } catch {
+        StyleError { .. } => true
+    }
+    assert bad_pair
+    s.set("backgroundImage", .Text("none"))?
+    assert s.effects.background_images.len() == 0u64
+    s.set("backgroundImage", .Text("linear-gradient(red)"))?
+    assert s.effects.background_images[0].stops.len() == 2u64
+    s.set("backgroundImage", .Null)?
+    assert s.effects.background_images.len() == 0u64
+
+    // Modern colors and explicit methods interpolate at decode time, as NSH.
+    s.set("backgroundImage", .Text("linear-gradient(45deg in oklab, red, blue)"))?
+    let g = s.effects.background_images[0]
+    assert g.kind == GradientKind.Linear(bsh.geometry.deg(45.0))
+    assert g.stops.len() > 2u64
+    let half = bsh.geometry.DefiniteLength.from_percentage(bsh.geometry.percentage(0.5))
+    let mid: Option<bsh.color.Hsla> = .None
+    for st in g.stops {
+        if st.position == .Some(half) { mid = .Some(st.color) }
+    }
+    let mid_color = match mid {
+        .Some(c) => c
+        .None => { assert false; se_red() }
+    }
+    let expected = Style {}
+    expected.set("color", .Text("color-mix(in oklab, red, blue)"))?
+    assert expected.font.color == .Some(mid_color)
+    s.set("backgroundImage", .Text("linear-gradient(in oklch longer hue to right, red, blue)"))?
+    let g = s.effects.background_images[0]
+    assert g.kind == GradientKind.Linear(bsh.geometry.deg(90.0))
+    assert g.stops.len() >= 5u64
+    s.set("backgroundImage", .Text("linear-gradient(in hsl longer hue, red, red)"))?
+    let g = s.effects.background_images[0]
+    assert g.stops.len() >= 5u64
+    let cyan = bsh.color.rgb(0x00ffff).to_hsla()
+    let mid2: Option<bsh.color.Hsla> = .None
+    for st in g.stops {
+        if st.position == .Some(half) { mid2 = .Some(st.color) }
+    }
+    let mid2_color = match mid2 {
+        .Some(c) => c
+        .None => { assert false; se_red() }
+    }
+    assert mid2_color == cyan
+    s.set("backgroundImage", .Text("linear-gradient(in hsl, red 0 10px, blue 30px)"))?
+    let g = s.effects.background_images[0]
+    assert g.stops.len() > 3u64
+
+    s.set("backgroundClip", .Text("text"))?
+    assert s.effects.background_clip_text
+    s.set("backgroundClip", .Text("border-box"))?
+    assert !s.effects.background_clip_text
+    let bad_clip = try {
+        s.set("backgroundClip", .Text("padding"))?
+        false
+    } catch {
+        StyleError { .. } => true
+    }
+    assert bad_clip
+    for bad in [
+        "linear-gradient(in display-p3, red, blue)",
+        "linear-gradient(red, bogus)",
+        "radial-gradient(aé, red, blue)",
+        "linear-gradient(red",
+    ] {
+        let failed = try {
+            s.set("backgroundImage", .Text(bad.clone()))?
+            false
+        } catch {
+            StyleError { .. } => true
+        }
+        assert failed
+    }
+}
+
+test "style extra filters parse lists and reject invalid values" {
+    let s = Style {}
+    s.set("filter", .Text("blur(4px) brightness(120%) hue-rotate(90deg) drop-shadow(0 1px 2px #000)"))?
+    assert s.effects.filters.len() == 4u64
+    assert s.effects.filters[0] == Filter.Blur(bsh.geometry.px(4.0))
+    assert s.effects.filters[1] == Filter.Brightness(1.2)
+    assert s.effects.filters[2] == Filter.HueRotate(bsh.geometry.deg(90.0))
+    match s.effects.filters[3] {
+        .DropShadow(sh) => {
+            assert sh.offset_y == bsh.geometry.px(1.0) && sh.blur == bsh.geometry.px(2.0)
+            assert sh.color is .Some(_)
+        }
+        _ => assert false
+    }
+    s.set("filter", .Text("grayscale(150%) invert(2) opacity(120%) sepia(200%) contrast(0) saturate(2)"))?
+    assert s.effects.filters[0] == Filter.Grayscale(1.0)
+    assert s.effects.filters[1] == Filter.Invert(1.0)
+    assert s.effects.filters[2] == Filter.Opacity(1.0)
+    assert s.effects.filters[3] == Filter.Sepia(1.0)
+    assert s.effects.filters[4] == Filter.Contrast(0.0)
+    assert s.effects.filters[5] == Filter.Saturate(2.0)
+    s.set("backdropFilter", .Text("blur(10px)"))?
+    assert s.effects.backdrop_filters.len() == 1u64
+    s.set("filter", .Text("none"))?
+    assert s.effects.filters.len() == 0u64
+    s.set("filter", .Null)?
+    assert s.effects.filters.len() == 0u64
+    for bad in [
+        "blur(-1px)",
+        "brightness(-10%)",
+        "drop-shadow(0 1px 2px 3px red)",
+        "unknown(1)",
+    ] {
+        let failed = try {
+            s.set("filter", .Text(bad.clone()))?
+            false
+        } catch {
+            StyleError { .. } => true
+        }
+        assert failed
+    }
+    let bad_type = try {
+        s.set("filter", .Number(1.0))?
+        false
+    } catch {
+        StyleError { .. } => true
+    }
+    assert bad_type
+}
+
+test "style extra outlines hide and restore like NSH" {
+    let s = Style {}
+    s.set("outlineWidth", .Number(3.0))?
+    s.set("outlineColor", .Text("red"))?
+    s.set("outlineStyle", .Text("dashed"))?
+    s.set("outlineOffset", .Number(-2.0))?
+    assert s.paint.outline.width == bsh.geometry.px(3.0)
+    assert s.paint.outline.color == .Some(se_red())
+    assert s.paint.outline.style == BorderStyle.Dashed
+    assert s.paint.outline.offset == bsh.geometry.px(-2.0)
+    assert s.paint.outline.is_visible()
+    assert s.paint.outline.effective_width() == bsh.geometry.px(3.0)
+
+    s.set("outlineStyle", .Text("none"))?
+    assert !s.paint.outline.is_visible()
+    assert s.paint.outline.effective_width() == bsh.geometry.px(0.0)
+    s.set("outlineStyle", .Text("solid"))?
+    assert s.paint.outline.is_visible() && s.paint.outline.effective_width() == bsh.geometry.px(3.0)
+    s.set("outlineStyle", .Text("hidden"))?
+    assert !s.paint.outline.is_visible()
+    s.set("outlineStyle", .Null)?
+    assert s.paint.outline.is_visible()
+    s.set("outlineWidth", .Number(-1.0))?
+    assert s.paint.outline.width == bsh.geometry.px(0.0) && !s.paint.outline.is_visible()
+    s.set("outlineWidth", .Text("2px"))?
+    assert s.paint.outline.width == bsh.geometry.px(2.0)
+    let bad = try {
+        s.set("outlineWidth", .Text("wide"))?
+        false
+    } catch {
+        StyleError { .. } => true
+    }
+    assert bad
+}
+
+test "style extra grid templates, tracks, flow and placements parse" {
+    let s = Style {}
+    s.set("gridTemplateColumns", .Text("repeat(3, minmax(0, 1fr))"))?
+    let t = s.grid_template_columns
+    assert t.components.len() == 1u64
+    match t.components[0] {
+        .Repeat(r) => {
+            assert r.count == RepeatCount.Count(3u16)
+            assert r.tracks.len() == 1u64
+            assert r.tracks[0].min == TrackMin.Length(bsh.geometry.DefiniteLength.from_points(bsh.geometry.px(0.0)))
+            assert r.tracks[0].max == TrackMax.Fraction(1.0)
+        }
+        _ => assert false
+    }
+    assert t.line_names.len() == 0u64
+
+    s.set("gridTemplateColumns", .Text("[full-start] 1fr [content-start] 2fr [content-end full-end]"))?
+    let t = s.grid_template_columns
+    assert t.components.len() == 2u64
+    assert t.line_names.len() == 3u64
+    assert t.line_names[0][0] == "full-start"
+    assert t.line_names[1][0] == "content-start"
+    assert t.line_names[2].len() == 2u64 && t.line_names[2][1] == "full-end"
+
+    s.set("gridTemplateRows", .Text("200px minmax(100px, 1fr)"))?
+    let rows = s.grid_template_rows
+    assert rows.components.len() == 2u64
+    s.set("gridAutoRows", .Text("40px auto"))?
+    assert s.grid_auto_rows.len() == 2u64
+    s.set("gridAutoFlow", .Text("column dense"))?
+    assert s.grid_auto_flow == GridAutoFlow.ColumnDense
+    s.set("gridAutoFlow", .Null)?
+    assert s.grid_auto_flow == GridAutoFlow.Row
+
+    s.set("gridColumn", .Text("1 / 3"))?
+    assert s.grid_column.start == GridPlacement.Line(1i16)
+    assert s.grid_column.end == GridPlacement.Line(3i16)
+    s.set("gridColumn", .Text("span 2"))?
+    assert s.grid_column.start == GridPlacement.Span(2u16)
+    assert s.grid_column.end == GridPlacement.Auto
+    s.set("gridColumnStart", .Number(2.0))?
+    assert s.grid_column.start == GridPlacement.Line(2i16)
+    s.set("gridRow", .Text("content-start / span col"))?
+    match s.grid_row.start {
+        .NamedLine(name, 0i16) => assert name == "content-start"
+        _ => assert false
+    }
+    match s.grid_row.end {
+        .NamedSpan(name, 1u16) => assert name == "col"
+        _ => assert false
+    }
+    s.set("gridRow", .Null)?
+    assert s.grid_row.start == GridPlacement.Auto && s.grid_row.end == GridPlacement.Auto
+
+    let before = s.grid_column.clone()
+    for bad in ["repeat(0, 1fr)", "[a 1fr", "minmax(1px)", "10px bogus"] {
+        let failed = try {
+            s.set("gridColumn", .Text(bad.clone()))?
+            false
+        } catch {
+            StyleError { .. } => true
+        }
+        assert failed
+    }
+    let bad_zero = try {
+        s.set("gridColumnStart", .Number(0.0))?
+        false
+    } catch {
+        StyleError { .. } => true
+    }
+    assert bad_zero
+    assert s.grid_column == before
+    let bad_name = try {
+        s.set("gridColumnStart", .Text("span"))?
+        false
+    } catch {
+        StyleError { .. } => true
+    }
+    assert bad_name
+}
+
+test "style extra fonts, line clamp and input colors decode" {
+    let s = Style {}
+    s.set("fontFamily", .Text("Brand, 'Noto Sans SC', sans-serif"))?
+    let fam: Vec<FontFamilyName> = match s.font_family {
+        .Some(v) => v
+        .None => { assert false; [] }
+    }
+    assert fam.len() == 3u64
+    assert fam[0] == FontFamilyName.Named("Brand")
+    assert fam[1] == FontFamilyName.Named("Noto Sans SC")
+    assert fam[2] == FontFamilyName.System
+    s.set("fontFamily", .Text("'serif', monospace"))?
+    let fam = s.font_family ?? []
+    assert fam[0] == FontFamilyName.Named("serif")
+    assert fam[1] == FontFamilyName.Monospace
+    s.set("fontFamily", .Text("'ACME, Inc', \"A\\\"B\""))?
+    let fam = s.font_family ?? []
+    assert fam[0] == FontFamilyName.Named("ACME, Inc")
+    assert fam[1] == FontFamilyName.Named("A\"B")
+    s.set("fontFamily", .Null)?
+    assert s.font_family is .None
+    let bad_family = try {
+        s.set("fontFamily", .Number(1.0))?
+        false
+    } catch {
+        StyleError { .. } => true
+    }
+    assert bad_family
+
+    s.set("letterSpacing", .Text("0.05em"))?
+    assert s.font.letter_spacing_em == .Some(0.05)
+    assert s.font.letter_spacing is .None
+    s.set("textIndent", .Text("2em"))?
+    assert s.text_indent_em == .Some(2.0) && s.text_indent is .None
+    s.set("textIndent", .Number(12.0))?
+    assert s.text_indent == .Some(12.0) && s.text_indent_em is .None
+}
+
+test "style extra line clamp, placeholder and selection colors" {
+    let s = Style {}
+    s.set("numberOfLines", .Number(2.0))?
+    assert s.number_of_lines == .Some(2u32)
+    s.set("numberOfLines", .Number(0.0))?
+    assert s.number_of_lines == .Some(0u32)
+    s.set("numberOfLines", .Null)?
+    assert s.number_of_lines is .None
+    s.set("textOverflow", .Text("ellipsis-middle"))?
+    assert s.text_overflow == TextOverflow.EllipsisMiddle
+    s.set("textOverflow", .Text("clip"))?
+    assert s.text_overflow == TextOverflow.Clip
+    s.set("userSelect", .Text("text"))?
+    assert s.user_select == .Some(true)
+    s.set("userSelect", .Text("none"))?
+    assert s.user_select == .Some(false)
+    s.set("userSelect", .Text("auto"))?
+    assert s.user_select is .None
+    s.set("pointerEvents", .Text("box-none"))?
+    assert s.pointer_events == .Some(PointerEvents.BoxNone)
+    s.set("pointerEvents", .Text("auto"))?
+    assert s.pointer_events == .Some(PointerEvents.Auto)
+    s.set("placeholderColor", .Text("red"))?
+    assert s.font.placeholder_color == .Some(se_red())
+    s.set("selectionColor", .Text("blue"))?
+    assert s.font.selection_color == .Some(se_blue())
+    s.set("caretColor", .Text("red"))?
+    assert s.font.caret_color == .Some(se_red())
+    s.set("placeholderColor", .Null)?
+    assert s.font.placeholder_color is .None
+    let bad_lines = try {
+        s.set("numberOfLines", .Number(-1.0))?
+        false
+    } catch {
+        StyleError { .. } => true
+    }
+    assert bad_lines
+    assert s.number_of_lines is .None
+    let bad_overflow = try {
+        s.set("textOverflow", .Text("fade"))?
+        false
+    } catch {
+        StyleError { .. } => true
+    }
+    assert bad_overflow
+}
+
+test "style extra border edges and corners override shorthands" {
+    let s = Style {}
+    s.set("borderWidth", .Number(2.0))?
+    s.set("borderTopWidth", .Number(5.0))?
+    s.set("borderLeftColor", .Text("red"))?
+    assert s.paint.border_width_of(0u8) == bsh.geometry.px(5.0)
+    assert s.paint.border_width_of(1u8) == bsh.geometry.px(2.0)
+    assert s.paint.border_color_of(3u8) == .Some(se_red())
+    s.set("borderColor", .Text("blue"))?
+    assert s.paint.border_color_of(3u8) == .Some(se_blue())
+    assert s.paint.border_color_of(0u8) == .Some(se_blue())
+    s.set("borderWidth", .Number(1.0))?
+    assert s.paint.border_width_of(0u8) == bsh.geometry.px(1.0)
+    s.set("borderTopColor", .Text("red"))?
+    assert s.paint.border_color_of(0u8) == .Some(se_red())
+    assert s.paint.border_color_of(1u8) == .Some(se_blue())
+
+    s.set("borderTopLeftRadius", .Number(4.0))?
+    s.set("borderRadius", .Number(10.0))?
+    assert s.paint.corner_radius_of(0u8) == bsh.geometry.px(4.0)
+    assert s.paint.corner_radius_of(1u8) == bsh.geometry.px(10.0)
+    s.set("borderTopLeftRadius", .Null)?
+    assert s.paint.corner_radius_of(0u8) == bsh.geometry.px(10.0)
+
+    s.set("borderStyle", .Text("none"))?
+    assert !s.paint.is_border_visible()
+    assert s.paint.border_width_of(0u8) == bsh.geometry.px(0.0)
+    s.set("borderStyle", .Text("dashed"))?
+    assert s.paint.is_border_visible()
+    assert s.paint.border_width_of(0u8) == bsh.geometry.px(1.0)
+    assert s.paint.border_style == BorderStyle.Dashed
+    s.set("borderStyle", .Text("hidden"))?
+    assert !s.paint.is_border_visible()
+    s.set("borderStyle", .Text("solid"))?
+    assert s.paint.is_border_visible()
+    s.set("borderCurve", .Text("continuous"))?
+    assert s.paint.border_curve_continuous
+    let bad_width = try {
+        s.set("borderTopWidth", .Number(1.5))?
+        false
+    } catch {
+        StyleError { .. } => true
+    }
+    assert !bad_width
+}
+
+test "style extra logical edges resolve for ltr and rtl with physical precedence" {
+    let s = Style {}
+    s.set("marginStart", .Number(16.0))?
+    s.set("marginLeft", .Number(8.0))?
+    s.set("marginEnd", .Number(32.0))?
+    let ltr = s.resolved_for_direction(false)
+    let rtl = s.resolved_for_direction(true)
+    assert ltr.margin.left == pt(8.0) && ltr.margin.right == pt(32.0)
+    assert rtl.margin.left == pt(32.0) && rtl.margin.right == pt(16.0)
+
+    let p = Style {}
+    p.set("paddingStart", .Number(16.0))?
+    p.set("padding", .Number(4.0))?
+    p.set("paddingLeft", .Number(8.0))?
+    let ltr = p.resolved_for_direction(false)
+    let rtl = p.resolved_for_direction(true)
+    assert ltr.padding.left == pt(8.0) && ltr.padding.right == pt(4.0)
+    // The physical left write came after paddingStart, so it blocks start in
+    // LTR and end (the other slot) still takes the logical value in RTL:
+    // paddingStart maps right in RTL, where padding covered 4.
+    assert rtl.padding.left == pt(8.0) && rtl.padding.right == pt(4.0)
+
+    let i = Style {}
+    i.set("start", .Number(20.0))?
+    i.set("left", .Number(4.0))?
+    let ltr = i.resolved_for_direction(false)
+    let rtl = i.resolved_for_direction(true)
+    assert ltr.inset.left == pt(4.0) && ltr.inset.right == bsh.geometry.Length.Auto
+    assert rtl.inset.left == pt(4.0) && rtl.inset.right == pt(20.0)
+
+    let b = Style {}
+    b.set("borderStartWidth", .Number(5.0))?
+    b.set("borderLeftWidth", .Number(2.0))?
+    b.set("borderStyle", .Text("none"))?
+    b.set("borderStyle", .Text("solid"))?
+    let ltr = b.resolved_for_direction(false)
+    let rtl = b.resolved_for_direction(true)
+    assert ltr.paint.border_width_of(3u8) == bsh.geometry.px(2.0)
+    assert ltr.paint.border_width_of(1u8) == bsh.geometry.px(0.0)
+    assert rtl.paint.border_width_of(3u8) == bsh.geometry.px(2.0)
+    assert rtl.paint.border_width_of(1u8) == bsh.geometry.px(5.0)
+
+    let c = Style {}
+    c.set("borderStartColor", .Text("red"))?
+    c.set("direction", .Text("rtl"))?
+    assert c.layout_direction == LayoutDirection.Rtl
+    let rtl = c.resolved_for_direction(true)
+    assert rtl.paint.border_color_of(1u8) == .Some(se_red())
+    assert rtl.paint.border_color_of(3u8) is .None
+
+    let r = Style {}
+    r.set("borderRadius", .Number(10.0))?
+    r.set("borderTopEndRadius", .Number(7.0))?
+    r.set("borderTopRightRadius", .Number(3.0))?
+    r.set("borderBottomStartRadius", .Number(6.0))?
+    r.set("borderBottomLeftRadius", .Number(2.0))?
+    let ltr = r.resolved_for_direction(false)
+    let rtl = r.resolved_for_direction(true)
+    assert ltr.paint.corner_radius_of(0u8) == bsh.geometry.px(10.0)
+    assert ltr.paint.corner_radius_of(1u8) == bsh.geometry.px(3.0)
+    assert ltr.paint.corner_radius_of(2u8) == bsh.geometry.px(10.0)
+    assert ltr.paint.corner_radius_of(3u8) == bsh.geometry.px(2.0)
+    assert rtl.paint.corner_radius_of(0u8) == bsh.geometry.px(7.0)
+    assert rtl.paint.corner_radius_of(1u8) == bsh.geometry.px(3.0)
+    assert rtl.paint.corner_radius_of(2u8) == bsh.geometry.px(6.0)
+    assert rtl.paint.corner_radius_of(3u8) == bsh.geometry.px(2.0)
+}
+
+
+test "style extra null resets properties to NSH defaults" {
+    let s = Style {}
+    s.set("width", .Number(10.0))?
+    s.set("width", .Null)?
+    assert s.width == bsh.geometry.Length.Auto
+    s.set("minWidth", .Number(5.0))?
+    s.set("minWidth", .Null)?
+    assert s.min_width == pt(0.0)
+    s.set("padding", .Number(4.0))?
+    s.set("padding", .Null)?
+    assert s.padding == Edges.all(pt(0.0))
+    s.set("margin", .Text("auto"))?
+    s.set("margin", .Null)?
+    assert s.margin == Edges.all(pt(0.0))
+    s.set("top", .Number(5.0))?
+    s.set("top", .Null)?
+    assert s.inset.top == bsh.geometry.Length.Auto
+    s.set("flex", .Number(2.0))?
+    s.set("flex", .Null)?
+    assert s.grow == 0.0 && s.shrink == 0.0 && s.basis == bsh.geometry.Length.Auto
+    s.set("borderWidth", .Number(2.0))?
+    s.set("borderWidth", .Null)?
+    assert s.paint.border_width == bsh.geometry.px(0.0)
+    s.set("borderRadius", .Number(8.0))?
+    s.set("borderRadius", .Null)?
+    assert s.paint.radius == bsh.geometry.px(0.0)
+    s.set("opacity", .Number(0.5))?
+    s.set("opacity", .Null)?
+    assert s.paint.opacity == 1.0
+    s.set("overflow", .Text("hidden"))?
+    s.set("overflow", .Null)?
+    assert !s.paint.clip
+    s.set("zIndex", .Number(4.0))?
+    s.set("zIndex", .Null)?
+    assert s.paint.z_index == 0
+    s.set("display", .Text("none"))?
+    s.set("display", .Null)?
+    assert s.display == Display.Flex
+    s.set("fontSize", .Number(20.0))?
+    s.set("fontSize", .Null)?
+    assert s.font.size is .None && s.font.size_em is .None
+    s.set("fontWeight", .Number(700.0))?
+    s.set("fontWeight", .Null)?
+    assert s.font.weight is .None
+    s.set("lineHeight", .Text("1.5"))?
+    s.set("lineHeight", .Null)?
+    assert s.font.line_height is .None && s.font.line_height_multiple is .None
+    s.set("letterSpacing", .Text("0.1em"))?
+    s.set("letterSpacing", .Null)?
+    assert s.font.letter_spacing is .None && s.font.letter_spacing_em is .None
+    s.set("fontStyle", .Text("italic"))?
+    s.set("fontStyle", .Null)?
+    assert s.font.italic is .None
+    s.set("color", .Text("red"))?
+    s.set("color", .Null)?
+    assert s.font.color is .None
+    s.set("backgroundColor", .Text("red"))?
+    s.set("backgroundColor", .Null)?
+    assert s.paint.background is .None
+    s.set("borderTopColor", .Text("red"))?
+    s.set("borderColor", .Null)?
+    assert s.paint.border_color == .Some(bsh.color.black())
+    assert s.paint.border_color_of(0u8) == .Some(bsh.color.black())
+    s.set("textAlign", .Text("left"))?
+    s.set("textAlign", .Null)?
+    assert s.font.align is .None && !s.font.align_physical
+}

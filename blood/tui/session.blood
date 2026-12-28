@@ -1,0 +1,172 @@
+/// Terminal session lifecycle: raw mode, alternate screen, input modes and
+/// ordered, idempotent restoration for normal and error exits.
+///
+/// The sequence builders are pure and take a capability snapshot, so host
+/// choices and teardown ordering are testable without a real terminal.
+namespace bsh.tui
+
+/// Enter the alternate screen.
+pub const ALT_SCREEN_ENTER: str = "\u{1b}[?1049h"
+/// Leave the alternate screen.
+pub const ALT_SCREEN_LEAVE: str = "\u{1b}[?1049l"
+/// Alternative-scroll mode on/off.
+pub const ALTERNATE_SCROLL_ON: str = "\u{1b}[?1007h"
+pub const ALTERNATE_SCROLL_OFF: str = "\u{1b}[?1007l"
+/// Cursor hide/show.
+pub const CURSOR_HIDE: str = "\u{1b}[?25l"
+pub const CURSOR_SHOW: str = "\u{1b}[?25h"
+pub const CURSOR_DEFAULT: str = "\u{1b}[0 q"
+/// Bracketed paste on/off.
+pub const BRACKETED_PASTE_ON: str = "\u{1b}[?2004h"
+pub const BRACKETED_PASTE_OFF: str = "\u{1b}[?2004l"
+/// Focus reporting on/off.
+pub const FOCUS_ON: str = "\u{1b}[?1004h"
+pub const FOCUS_OFF: str = "\u{1b}[?1004l"
+/// Any-event mouse tracking with SGR coordinates.
+pub const MOUSE_ON: str = "\u{1b}[?1003h\u{1b}[?1006h"
+pub const MOUSE_OFF: str = "\u{1b}[?1003l\u{1b}[?1006l"
+/// Kitty keyboard push/pop; flags 7 are disambiguate, event types and
+/// alternate keys, matching the development TUI host.
+pub const KEYBOARD_PUSH: str = "\u{1b}[>7u"
+pub const KEYBOARD_POP: str = "\u{1b}[<u"
+/// End a synchronized update in case the session exits while one is open.
+pub const SYNC_OFF: str = "\u{1b}[?2026l"
+/// Reset SGR attributes.
+pub const SGR_RESET: str = "\u{1b}[0m"
+
+/// Per-surface terminal mode state that teardown must undo.
+@derive(Copy, Eq, Show, std.Default)
+pub struct SessionState {
+    pub active: bool = false
+    pub mouse: bool = false
+    pub keyboard: bool = false
+}
+
+/// The state recorded when a session enters.
+pub fn SessionState.entered(caps: TerminalCapabilities, mouse: bool) -> SessionState {
+    SessionState {
+        active: true
+        mouse: mouse
+        keyboard: caps.keyboard
+    }
+}
+
+/// The bytes turning on alternate screen, cursor hiding and the input modes
+/// for `caps`. `mouse` enables any-event SGR mouse capture.
+pub fn enter_sequence(caps: TerminalCapabilities, mouse: bool) -> str {
+    let out = ALT_SCREEN_ENTER.clone()
+    out.push(ALTERNATE_SCROLL_ON)
+    out.push(CURSOR_HIDE)
+    out.push(BRACKETED_PASTE_ON)
+    out.push(FOCUS_ON)
+    if caps.keyboard {
+        out.push(KEYBOARD_PUSH)
+    }
+    if mouse {
+        out.push(MOUSE_ON)
+    }
+    out
+}
+
+/// The bytes restoring every mode in `state`; empty when no session is
+/// active. Does not mutate `state`: use `SessionState.take_leave` for the
+/// idempotent consuming form.
+pub fn leave_sequence(state: SessionState) -> str {
+    if !state.active {
+        return ""
+    }
+    let out = ""
+    if state.keyboard {
+        out.push(KEYBOARD_POP)
+    }
+    out.push(SYNC_OFF)
+    if state.mouse {
+        out.push(MOUSE_OFF)
+    }
+    out.push(BRACKETED_PASTE_OFF)
+    out.push(FOCUS_OFF)
+    out.push(ALTERNATE_SCROLL_OFF)
+    out.push(CURSOR_DEFAULT)
+    out.push(ALT_SCREEN_LEAVE)
+    out.push(CURSOR_SHOW)
+    out.push(SGR_RESET)
+    out
+}
+
+/// Marks the state inactive and returns the restoration bytes once; later
+/// calls return an empty string. Teardown request is recorded before bytes
+/// are written so a failed write can never leave duplicate cleanup pending.
+pub fn SessionState.take_leave(mut state: SessionState) -> str {
+    if !state.active {
+        return ""
+    }
+    let bytes = leave_sequence(state)
+    state.active = false
+    bytes
+}
+
+/// The live terminal session: owns the saved line discipline and mode state.
+/// `restore` writes the leave sequence as best it can and always puts the
+/// saved terminal mode back, even when writing the restoration fails.
+pub struct Session {
+    pub state: SessionState
+    priv saved: Option<std.sys.TtyMode>
+}
+
+/// Enters raw mode and the alternate screen. If writing the enter sequence
+/// fails, raw mode is restored before the error is returned.
+pub fn Session.enter(
+    input: std.os.Fd,
+    caps: TerminalCapabilities,
+    mouse: bool,
+) -> Session needs { std.sys.Tty, std.sys.Stdio } fails { std.sys.IoError } {
+    let raw = match try std.sys.Tty.raw_mode(input) {
+        .Ok(mode) => mode,
+        .Err(err) => fail err,
+    }
+    let state = SessionState.entered(caps, mouse)
+    let bytes = enter_sequence(caps, mouse)
+    let written = try std.sys.Stdio.write_out(bytes)
+    match written {
+        .Ok(_) => {}
+        .Err(err) => {
+            let restored = try std.sys.Tty.restore(input, raw)
+            match restored {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            fail err
+        }
+    }
+    Session { state: state, saved: .Some(raw) }
+}
+
+/// Writes bytes to the terminal through this session.
+pub fn Session.write(session: Session, bytes: [u8]) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(bytes)?
+}
+
+/// Restores the terminal once: leave sequence first, then the saved raw mode
+/// even if the output write fails. Safe to call on an already restored
+/// session.
+pub fn Session.restore(mut session: Session, input: std.os.Fd) needs { std.sys.Stdio, std.sys.Tty } {
+    let saved = std.mem.replace<Option<std.sys.TtyMode>>(mut session.saved, .None)
+    let bytes = session.state.take_leave()
+    if bytes.len() > 0u64 {
+        let wrote = try std.sys.Stdio.write_out(bytes)
+        match wrote {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    match move saved {
+        .Some(mode) => {
+            let restored = try std.sys.Tty.restore(input, mode)
+            match restored {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+        .None => {}
+    }
+}

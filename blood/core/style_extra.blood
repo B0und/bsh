@@ -1,0 +1,1211 @@
+/// Extra style properties decoded from real NSH semantics.
+namespace bsh.render
+
+// --- Small value helpers ---------------------------------------------------
+
+priv fn extra_f32(v: StyleValue) -> Option<f32> {
+    match v {
+        .Number(n) => style_f32(n),
+        _ => .None,
+    }
+}
+
+priv fn extra_length_value(v: StyleValue) -> Option<f32> {
+    match v {
+        .Number(n) => style_f32(n),
+        .Text(s) => style_css_length(s),
+        _ => .None,
+    }
+}
+
+priv fn extra_border_width(v: StyleValue) -> Option<f32> {
+    match v {
+        .Null => .Some(0.0),
+        .Number(n) => {
+            let x = match style_f32(n) {
+                .Some(value) => value
+                .None => return .None
+            }
+            .Some(std.f32.max(x, 0.0))
+        }
+        _ => .None,
+    }
+}
+
+priv fn extra_color_value(v: StyleValue) -> Option<Option<bsh.color.Hsla>> {
+    match v {
+        .Null => .Some(.None),
+        .Text(s) => match style_parse_color(s) {
+            .Some(c) => .Some(.Some(c)),
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn extra_color_required(v: StyleValue) -> Option<bsh.color.Hsla> {
+    match extra_color_value(v) {
+        .Some(.Some(c)) => .Some(c),
+        _ => .None,
+    }
+}
+
+priv fn extra_opt_radius(v: StyleValue) -> Option<Option<bsh.geometry.Points>> {
+    match v {
+        .Null => .Some(.None),
+        .Number(n) => {
+            let x = match style_f32(n) {
+                .Some(value) => value
+                .None => return .None
+            }
+            if x < 0.0 { return .None }
+            .Some(.Some(bsh.geometry.px(x)))
+        }
+        _ => .None,
+    }
+}
+
+priv fn extra_opt_lpa(v: StyleValue) -> Option<Option<bsh.geometry.Length>> {
+    match v {
+        .Null => .Some(.None),
+        _ => match style_parse_lpa(v) {
+            .Some(x) => .Some(.Some(x)),
+            .None => .None,
+        },
+    }
+}
+
+priv fn extra_opt_padding(v: StyleValue) -> Option<Option<bsh.geometry.Length>> {
+    match v {
+        .Null => .Some(.None),
+        _ => match style_parse_padding_len(v) {
+            .Some(x) => .Some(.Some(x)),
+            .None => .None,
+        },
+    }
+}
+
+// --- Borders, corners and logical sides ------------------------------------
+
+priv fn extra_set_border_side_width(mut style: Style, key: str, value: StyleValue) -> Option<()> {
+    let w = extra_border_width(value)?
+    let width = bsh.geometry.px(w)
+    if key == "borderTopWidth" {
+        style.paint.border_widths.top = .Some(width)
+    } else if key == "borderRightWidth" {
+        style.paint.border_widths.right = .Some(width)
+        style.logical_overrides.border_width = logical_override_side(style.logical_overrides.border_width, false)
+    } else if key == "borderBottomWidth" {
+        style.paint.border_widths.bottom = .Some(width)
+    } else {
+        style.paint.border_widths.left = .Some(width)
+        style.logical_overrides.border_width = logical_override_side(style.logical_overrides.border_width, true)
+    }
+    .Some(())
+}
+
+priv fn extra_set_border_side_color(mut style: Style, key: str, value: StyleValue) -> Option<()> {
+    let c = match extra_color_value(value)? {
+        .Some(c) => c,
+        .None => bsh.color.black(),
+    }
+    if key == "borderTopColor" {
+        style.paint.border_colors.top = .Some(c)
+    } else if key == "borderRightColor" {
+        style.paint.border_colors.right = .Some(c)
+        style.logical_overrides.border_color = logical_override_side(style.logical_overrides.border_color, false)
+    } else if key == "borderBottomColor" {
+        style.paint.border_colors.bottom = .Some(c)
+    } else {
+        style.paint.border_colors.left = .Some(c)
+        style.logical_overrides.border_color = logical_override_side(style.logical_overrides.border_color, true)
+    }
+    .Some(())
+}
+
+priv fn extra_set_corner_radius(mut style: Style, key: str, value: StyleValue) -> Option<()> {
+    let r = extra_opt_radius(value)?
+    if key == "borderTopLeftRadius" {
+        style.paint.corner_radii.top_left = r
+        style.logical_overrides.radius_top = logical_override_side(style.logical_overrides.radius_top, true)
+    } else if key == "borderTopRightRadius" {
+        style.paint.corner_radii.top_right = r
+        style.logical_overrides.radius_top = logical_override_side(style.logical_overrides.radius_top, false)
+    } else if key == "borderBottomRightRadius" {
+        style.paint.corner_radii.bottom_right = r
+        style.logical_overrides.radius_bottom = logical_override_side(style.logical_overrides.radius_bottom, false)
+    } else {
+        style.paint.corner_radii.bottom_left = r
+        style.logical_overrides.radius_bottom = logical_override_side(style.logical_overrides.radius_bottom, true)
+    }
+    .Some(())
+}
+
+// --- Font families ---------------------------------------------------------
+
+priv fn extra_family_generic(name: str) -> Option<FontFamilyName> {
+    if name.eq_ignore_ascii_case("system-ui") || name.eq_ignore_ascii_case("sans-serif")
+        || name.eq_ignore_ascii_case("ui-sans-serif") || name.eq_ignore_ascii_case("-apple-system")
+        || name.eq_ignore_ascii_case("BlinkMacSystemFont") {
+        return .Some(FontFamilyName.System)
+    }
+    if name.eq_ignore_ascii_case("serif") || name.eq_ignore_ascii_case("ui-serif") {
+        return .Some(FontFamilyName.Serif)
+    }
+    if name.eq_ignore_ascii_case("monospace") || name.eq_ignore_ascii_case("ui-monospace") {
+        return .Some(FontFamilyName.Monospace)
+    }
+    if name.eq_ignore_ascii_case("ui-rounded") {
+        return .Some(FontFamilyName.Rounded)
+    }
+    .None
+}
+
+priv fn extra_parse_font_families(raw: str) -> Option<Vec<FontFamilyName>> {
+    let s = raw.trim()
+    let out: Vec<FontFamilyName> = []
+    let i = 0u64
+    while i < s.len() {
+        while i < s.len() {
+            let b = s.byte(i)
+            if std.text.is_ascii_space(b) || b == ',' { i += 1u64 } else { break }
+        }
+        if i >= s.len() { break }
+        let q = s.byte(i)
+        if q == '\'' || q == '"' {
+            i += 1u64
+            let buf = std.bytes.Bytes.new()
+            let closed = false
+            while i < s.len() {
+                let b = s.byte(i)
+                if b == q {
+                    closed = true
+                    i += 1u64
+                    break
+                }
+                if b == '\\' && i + 1u64 < s.len() {
+                    i += 1u64
+                    let d = std.text.decode_char(s, i)
+                    buf.push_str(s[i..i + d.len].clone())
+                    i += d.len
+                } else {
+                    buf.push_byte(b)
+                    i += 1u64
+                }
+            }
+            if !closed { return .None }
+            while i < s.len() {
+                let b = s.byte(i)
+                if b == ',' { i += 1u64; break }
+                i += 1u64
+            }
+            let decoded = try { buf.to_str()? } catch {
+                std.Malformed { .. } => return .None
+            }
+            let name = decoded.trim()
+            if name.len() > 0u64 { out.push(FontFamilyName.Named(name.clone())) }
+        } else {
+            let start = i
+            while i < s.len() && s.byte(i) != ',' { i += 1u64 }
+            let name = s[start..i].trim()
+            if i < s.len() { i += 1u64 }
+            if name.len() > 0u64 {
+                match extra_family_generic(name) {
+                    .Some(g) => out.push(g)
+                    .None => out.push(FontFamilyName.Named(name.clone()))
+                }
+            }
+        }
+    }
+    .Some(out)
+}
+
+// --- Transforms ------------------------------------------------------------
+
+priv fn extra_parse_angle_loose(raw: str) -> Option<f32> {
+    let s = raw.trim()
+    match style_angle_deg(s) {
+        .Some(v) => .Some(v),
+        .None => style_number_f32(s),
+    }
+}
+
+priv fn extra_scale_amount(raw: str) -> Option<f32> {
+    let s = raw.trim()
+    if s.ends_with("%") {
+        let n = match style_number_f32(s[0..s.len() - 1u64]) {
+            .Some(v) => v
+            .None => return .None
+        }
+        .Some(n / 100.0)
+    } else {
+        style_number_f32(s)
+    }
+}
+
+priv fn extra_transform_step_value(kind: bsh.transform.TransformKind, value: StyleValue) -> Option<f32> {
+    match value {
+        .Number(n) => style_f32(n),
+        .Text(s) => {
+            if kind.is_angle() {
+                extra_parse_angle_loose(s)
+            } else {
+                style_number_f32(s)
+            }
+        }
+        _ => .None,
+    }
+}
+
+priv fn extra_transform_list(items: Vec<StyleValue>) -> Option<Vec<bsh.transform.TransformOp>> {
+    let out: Vec<bsh.transform.TransformOp> = []
+    for item in items {
+        let fields = match item {
+            .Object(fs) => fs
+            _ => return .None
+        }
+        if fields.len() == 0u64 { return .None }
+        for field in fields {
+            let kind = match bsh.transform.TransformKind.parse(field.key) {
+                .Some(k) => k
+                .None => return .None
+            }
+            let value = match extra_transform_step_value(kind, field.value) {
+                .Some(v) => v
+                .None => return .None
+            }
+            out.push(bsh.transform.TransformOp { kind: kind, value: value })
+        }
+    }
+    .Some(out)
+}
+
+priv fn extra_translate_list(items: Vec<StyleValue>) -> Option<Vec<bsh.transform.TransformOp>> {
+    if items.len() < 1u64 || items.len() > 2u64 { return .None }
+    let out: Vec<bsh.transform.TransformOp> = []
+    let i = 0u64
+    while i < items.len() {
+        let vertical = i == 1u64
+        let op = match items[i].clone() {
+            .Number(n) => {
+                let v = match style_f32(n) {
+                    .Some(x) => x
+                    .None => return .None
+                }
+                let kind: bsh.transform.TransformKind = if vertical {
+                    bsh.transform.TransformKind.TranslateY
+                } else {
+                    bsh.transform.TransformKind.TranslateX
+                }
+                bsh.transform.TransformOp { kind: kind, value: v }
+            }
+            .Text(s) => match bsh.transform.translation(vertical, s) {
+                .Some(v) => v
+                .None => return .None
+            },
+            _ => return .None
+        }
+        out.push(op)
+        i += 1u64
+    }
+    .Some(out)
+}
+
+priv fn extra_scale_list(items: Vec<StyleValue>) -> Option<Vec<bsh.transform.TransformOp>> {
+    if items.len() < 1u64 || items.len() > 2u64 { return .None }
+    let out: Vec<bsh.transform.TransformOp> = []
+    let i = 0u64
+    while i < items.len() {
+        let value = match items[i].clone() {
+            .Number(n) => match style_f32(n) {
+                .Some(x) => x
+                .None => return .None
+            },
+            .Text(s) => match extra_scale_amount(s) {
+                .Some(v) => v
+                .None => return .None
+            },
+            _ => return .None
+        }
+        let kind: bsh.transform.TransformKind = if items.len() == 1u64 {
+            bsh.transform.TransformKind.Scale
+        } else if i == 0u64 {
+            bsh.transform.TransformKind.ScaleX
+        } else {
+            bsh.transform.TransformKind.ScaleY
+        }
+        out.push(bsh.transform.TransformOp { kind: kind, value: value })
+        i += 1u64
+    }
+    .Some(out)
+}
+
+priv fn extra_transform_ops(key: str, value: StyleValue) -> Option<Vec<bsh.transform.TransformOp>> {
+    match value {
+        .Null => .Some([]),
+        .Text(s) => {
+            if key == "transform" { bsh.transform.parse_css(s) }
+            else if key == "translate" { bsh.transform.parse_translate(s) }
+            else if key == "rotate" { bsh.transform.parse_rotate(s) }
+            else { bsh.transform.parse_scale(s) }
+        }
+        .Number(n) => {
+            if key == "transform" { return .None }
+            let v = match style_f32(n) {
+                .Some(x) => x
+                .None => return .None
+            }
+            let kind: bsh.transform.TransformKind = if key == "translate" {
+                bsh.transform.TransformKind.TranslateX
+            } else if key == "rotate" {
+                bsh.transform.TransformKind.Rotate
+            } else {
+                bsh.transform.TransformKind.Scale
+            }
+            let out: Vec<bsh.transform.TransformOp> = []
+            out.push(bsh.transform.TransformOp { kind: kind, value: v })
+            .Some(out)
+        }
+        .List(items) => {
+            if key == "transform" { extra_transform_list(items) }
+            else if key == "translate" { extra_translate_list(items) }
+            else if key == "scale" { extra_scale_list(items) }
+            else { .None }
+        }
+        _ => .None,
+    }
+}
+
+priv fn extra_apply_transform(mut style: Style, which: u8, ops: Vec<bsh.transform.TransformOp>) -> bool {
+    let t = bsh.transform.Transform.IDENTITY
+    let count = ops.len()
+    for op in ops {
+        if t.push(op.kind, op.value) is .None { return false }
+    }
+    let current = style.transforms
+    let other = 0u64
+    if which != 0u8 { other += current.translate.ops().len() }
+    if which != 1u8 { other += current.rotate.ops().len() }
+    if which != 2u8 { other += current.scale.ops().len() }
+    if which != 3u8 { other += current.transform.ops().len() }
+    if other + count > bsh.transform.MAX_TRANSFORMS { return false }
+    if which == 0u8 {
+        style.transforms.translate = t
+    } else if which == 1u8 {
+        style.transforms.rotate = t
+    } else if which == 2u8 {
+        style.transforms.scale = t
+    } else {
+        style.transforms.transform = t
+    }
+    true
+}
+
+// --- Transform origin ------------------------------------------------------
+
+priv fn extra_origin_len(raw: str) -> Option<bsh.geometry.DefiniteLength> {
+    let s = raw.trim()
+    if s.ends_with("%") {
+        let n = match style_number_f32(s[0..s.len() - 1u64]) {
+            .Some(v) => v
+            .None => return .None
+        }
+        return .Some(bsh.geometry.DefiniteLength.from_percentage(bsh.geometry.percentage(n / 100.0)))
+    }
+    let n = if style_has_unit(s, "px") {
+        match style_unit_number(s, "px") {
+            .Some(v) => v
+            .None => return .None
+        }
+    } else {
+        match style_number_f32(s) {
+            .Some(v) => v
+            .None => return .None
+        }
+    }
+    if !std.f32.is_finite(n) { return .None }
+    .Some(bsh.geometry.DefiniteLength.from_points(bsh.geometry.px(n)))
+}
+
+priv fn extra_parse_origin_string(raw: str) -> Option<TransformOrigin> {
+    let parts = style_words(raw)
+    if parts.len() == 0u64 || parts.len() > 3u64 { return .None }
+    let x: Option<bsh.geometry.DefiniteLength> = .None
+    let y: Option<bsh.geometry.DefiniteLength> = .None
+    let free: Vec<bsh.geometry.DefiniteLength> = []
+    let count = if parts.len() < 2u64 { parts.len() } else { 2u64 }
+    let i = 0u64
+    while i < count {
+        let p = parts[i].clone()
+        if p == "left" {
+            x = .Some(bsh.geometry.relative(0.0))
+        } else if p == "right" {
+            x = .Some(bsh.geometry.relative(1.0))
+        } else if p == "top" {
+            y = .Some(bsh.geometry.relative(0.0))
+        } else if p == "bottom" {
+            y = .Some(bsh.geometry.relative(1.0))
+        } else if p == "center" {
+            free.push(bsh.geometry.relative(0.5))
+        } else {
+            let l = match extra_origin_len(p) {
+                .Some(v) => v
+                .None => return .None
+            }
+            free.push(l)
+        }
+        i += 1u64
+    }
+    for v in free {
+        if x is .None {
+            x = .Some(v)
+        } else if y is .None {
+            y = .Some(v)
+        } else {
+            return .None
+        }
+    }
+    let z = if parts.len() == 3u64 {
+        let p = parts[2].clone()
+        let n = if style_has_unit(p, "px") {
+            match style_unit_number(p, "px") {
+                .Some(v) => v
+                .None => return .None
+            }
+        } else {
+            match style_number_f32(p) {
+                .Some(v) => v
+                .None => return .None
+            }
+        }
+        bsh.geometry.px(n)
+    } else {
+        bsh.geometry.px(0.0)
+    }
+    let fx = match x {
+        .Some(v) => v
+        .None => bsh.geometry.relative(0.5)
+    }
+    let fy = match y {
+        .Some(v) => v
+        .None => bsh.geometry.relative(0.5)
+    }
+    .Some(TransformOrigin { x: fx, y: fy, z: z })
+}
+
+priv fn extra_parse_origin(value: StyleValue) -> Option<TransformOrigin> {
+    match value {
+        .Null => .Some(TransformOrigin {})
+        .Text(s) => extra_parse_origin_string(s),
+        .List(items) => {
+            if items.len() == 0u64 || items.len() > 3u64 { return .None }
+            let joined = ""
+            let first = true
+            for item in items {
+                if !first { joined.push(" ") }
+                first = false
+                match item {
+                    .Number(n) => {
+                        if !std.f64.is_finite(n) { return .None }
+                        std.text.push_f64_shortest(mut joined, n)
+                    }
+                    .Text(s) => joined.push(s),
+                    _ => return .None,
+                }
+            }
+            extra_parse_origin_string(joined)
+        }
+        _ => .None,
+    }
+}
+
+// --- Text keys -------------------------------------------------------------
+
+priv fn extra_text_option(value: StyleValue) -> Option<Option<str>> {
+    match value {
+        .Null => .Some(.None),
+        .Text(s) => .Some(.Some(s.trim().clone())),
+        _ => .None,
+    }
+}
+
+priv fn extra_bool_option_from_text(value: StyleValue, yes: str, no: str) -> Option<Option<bool>> {
+    match extra_text_option(value)? {
+        .None => .Some(.None),
+        .Some(s) => {
+            if s == yes { .Some(.Some(true)) }
+            else if s == no { .Some(.Some(false)) }
+            else { .None }
+        }
+    }
+}
+
+priv fn extra_text_decoration(value: StyleValue) -> Option<Option<TextDecoration>> {
+    match value {
+        .Null => .Some(.None),
+        .Text(s) => {
+            let d = TextDecoration {}
+            let t = s.trim()
+            if t.len() == 0u64 { return .None }
+            for word in std.text.split_whitespace(t) {
+                if word == "none" {
+                    // `none` alone clears; mixed with a line is invalid.
+                    if std.text.split_whitespace(t).len() != 1u64 { return .None }
+                } else if word == "underline" {
+                    d.underline = true
+                } else if word == "line-through" {
+                    d.line_through = true
+                } else {
+                    return .None
+                }
+            }
+            .Some(.Some(d))
+        }
+        _ => .None,
+    }
+}
+
+priv fn extra_text_transform(value: StyleValue) -> Option<Option<TextTransform>> {
+    match value {
+        .Null => .Some(.None),
+        .Text(s) => match s.trim() {
+            "none" => .Some(.Some(TextTransform.None))
+            "uppercase" => .Some(.Some(TextTransform.Uppercase))
+            "lowercase" => .Some(.Some(TextTransform.Lowercase))
+            "capitalize" => .Some(.Some(TextTransform.Capitalize))
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn extra_align_vertical(value: StyleValue) -> Option<TextAlignVertical> {
+    match value {
+        .Null => .Some(TextAlignVertical.Auto)
+        .Text(s) => match s.trim() {
+            "auto" => .Some(TextAlignVertical.Auto)
+            "top" => .Some(TextAlignVertical.Top)
+            "center" => .Some(TextAlignVertical.Center)
+            "bottom" => .Some(TextAlignVertical.Bottom)
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn extra_text_overflow(value: StyleValue) -> Option<TextOverflow> {
+    match value {
+        .Null => .Some(TextOverflow.Ellipsis)
+        .Text(s) => match s.trim() {
+            "ellipsis" => .Some(TextOverflow.Ellipsis)
+            "clip" => .Some(TextOverflow.Clip)
+            "ellipsis-start" => .Some(TextOverflow.EllipsisStart)
+            "ellipsis-middle" => .Some(TextOverflow.EllipsisMiddle)
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn extra_pointer_events(value: StyleValue) -> Option<Option<PointerEvents>> {
+    match value {
+        .Null => .Some(.None),
+        .Text(s) => match s.trim() {
+            "auto" => .Some(.Some(PointerEvents.Auto))
+            "none" => .Some(.Some(PointerEvents.None))
+            "box-none" => .Some(.Some(PointerEvents.BoxNone))
+            "box-only" => .Some(.Some(PointerEvents.BoxOnly))
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn extra_align_items_keyword(raw: str) -> Option<Align> {
+    match raw.trim() {
+        "flex-start" | "start" | "self-start" => .Some(Align.Start)
+        "flex-end" | "end" | "self-end" => .Some(Align.End)
+        "center" => .Some(Align.Center)
+        "stretch" | "normal" => .Some(Align.Stretch)
+        "baseline" => .Some(Align.Baseline)
+        _ => .None,
+    }
+}
+
+// --- Outlines --------------------------------------------------------------
+
+priv fn extra_parse_outline_style(value: StyleValue) -> Option<(BorderStyle, bool)> {
+    match value {
+        .Null => .Some((BorderStyle.Solid, false)),
+        .Text(s) => match s.trim() {
+            "solid" => .Some((BorderStyle.Solid, false))
+            "dashed" => .Some((BorderStyle.Dashed, false))
+            "dotted" => .Some((BorderStyle.Dotted, false))
+            "none" | "hidden" => .Some((BorderStyle.Solid, true))
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn extra_parse_border_style(value: StyleValue) -> Option<(BorderStyle, bool)> {
+    extra_parse_outline_style(value)
+}
+
+// --- Grid dispatch helpers --------------------------------------------------
+
+priv fn extra_assign_grid_template(mut style: Style, key: str, value: StyleValue) -> Option<()> {
+    let parsed: GridTemplate = match value {
+        .Null => GridTemplate {}
+        .Text(s) => grid_template_parse(s)?,
+        _ => return .None,
+    }
+    if key == "gridTemplateColumns" {
+        style.grid_template_columns = parsed
+    } else {
+        style.grid_template_rows = parsed
+    }
+    .Some(())
+}
+
+priv fn extra_assign_grid_auto_tracks(mut style: Style, key: str, value: StyleValue) -> Option<()> {
+    let parsed: Vec<TrackSizing> = match value {
+        .Null => []
+        .Text(s) => grid_auto_tracks_parse(s)?,
+        _ => return .None,
+    }
+    if key == "gridAutoColumns" {
+        style.grid_auto_columns = parsed
+    } else {
+        style.grid_auto_rows = parsed
+    }
+    .Some(())
+}
+
+priv fn extra_grid_placement_from_value(value: StyleValue) -> Option<GridPlacement> {
+    match value {
+        .Null => .Some(GridPlacement.Auto),
+        .Number(n) => grid_line_index(n),
+        .Text(s) => grid_placement_parse(s),
+        _ => .None,
+    }
+}
+
+priv fn extra_grid_line_from_value(value: StyleValue) -> Option<GridLine> {
+    match value {
+        .Null => .Some(GridLine {})
+        .Number(n) => {
+            let start = grid_line_index(n)?
+            .Some(grid_line_from(move start))
+        }
+        .Text(s) => grid_line_parse(s),
+        _ => .None,
+    }
+}
+
+// --- The key dispatch ------------------------------------------------------
+
+priv fn style_extra_set(mut style: Style, key: str, value: StyleValue) fails { StyleError } {
+    match key {
+        // Physical edges and corners.
+        "borderTopWidth" | "borderRightWidth" | "borderBottomWidth" | "borderLeftWidth" => {
+            match extra_set_border_side_width(mut style, key, value) {
+                .Some(_) => ()
+                .None => fail style_invalid(key, value, "a non-negative number"),
+            }
+        }
+        "borderTopColor" | "borderRightColor" | "borderBottomColor" | "borderLeftColor" => {
+            match extra_set_border_side_color(mut style, key, value) {
+                .Some(_) => ()
+                .None => fail style_invalid(key, value, "a CSS color"),
+            }
+        }
+        "borderTopLeftRadius" | "borderTopRightRadius" | "borderBottomRightRadius"
+        | "borderBottomLeftRadius" => {
+            match extra_set_corner_radius(mut style, key, value) {
+                .Some(_) => ()
+                .None => fail style_invalid(key, value, "a non-negative number"),
+            }
+        }
+        "borderStyle" => {
+            let parsed = match extra_parse_border_style(value) {
+                .Some(v) => v
+                .None => fail style_invalid(key, value, "'solid', 'dashed', 'dotted', 'none' or 'hidden'"),
+            }
+            style.paint.border_style = parsed.0
+            style.paint.border_hidden = parsed.1
+        }
+        "borderCurve" => {
+            let continuous = match value {
+                .Null => false,
+                .Text(s) => {
+                    let t = s.trim()
+                    if t == "circular" { false }
+                    else if t == "continuous" { true }
+                    else { fail style_invalid(key, value, "'circular' or 'continuous'") }
+                }
+                _ => fail style_invalid(key, value, "'circular' or 'continuous'"),
+            }
+            style.paint.border_curve_continuous = continuous
+        }
+
+        // Layout direction and logical edges.
+        "direction" => {
+            let dir = match value {
+                .Null => LayoutDirection.Inherit,
+                .Text(s) => match s.trim() {
+                    "inherit" => LayoutDirection.Inherit
+                    "ltr" => LayoutDirection.Ltr
+                    "rtl" => LayoutDirection.Rtl
+                    _ => fail style_invalid(key, value, "'inherit', 'ltr' or 'rtl'"),
+                },
+                _ => fail style_invalid(key, value, "'inherit', 'ltr' or 'rtl'"),
+            }
+            style.layout_direction = dir
+        }
+        "marginStart" | "marginEnd" => {
+            let parsed = match extra_opt_lpa(value) {
+                .Some(v) => v
+                .None => fail style_invalid(key, value, "a number, percentage, 'auto' or null"),
+            }
+            if key == "marginStart" {
+                style.logical.margin_start = parsed
+                style.logical_overrides.margin = logical_clear_slot(style.logical_overrides.margin, 0u64)
+            } else {
+                style.logical.margin_end = parsed
+                style.logical_overrides.margin = logical_clear_slot(style.logical_overrides.margin, 1u64)
+            }
+        }
+        "paddingStart" | "paddingEnd" => {
+            let parsed = match extra_opt_padding(value) {
+                .Some(v) => v
+                .None => fail style_invalid(key, value, "a non-negative number, percentage or null"),
+            }
+            if key == "paddingStart" {
+                style.logical.padding_start = parsed
+                style.logical_overrides.padding = logical_clear_slot(style.logical_overrides.padding, 0u64)
+            } else {
+                style.logical.padding_end = parsed
+                style.logical_overrides.padding = logical_clear_slot(style.logical_overrides.padding, 1u64)
+            }
+        }
+        "start" | "end" => {
+            let parsed = match extra_opt_lpa(value) {
+                .Some(v) => v
+                .None => fail style_invalid(key, value, "a number, percentage, 'auto' or null"),
+            }
+            if key == "start" {
+                style.logical.inset_start = parsed
+                style.logical_overrides.inset = logical_clear_slot(style.logical_overrides.inset, 0u64)
+            } else {
+                style.logical.inset_end = parsed
+                style.logical_overrides.inset = logical_clear_slot(style.logical_overrides.inset, 1u64)
+            }
+        }
+        "borderStartWidth" | "borderEndWidth" => {
+            let parsed: Option<bsh.geometry.Points> = match value {
+                .Null => .None,
+                _ => match extra_border_width(value) {
+                    .Some(w) => .Some(bsh.geometry.px(w)),
+                    .None => fail style_invalid(key, value, "a non-negative number or null"),
+                }
+            }
+            if key == "borderStartWidth" {
+                style.logical.border_start_width = parsed
+                style.logical_overrides.border_width = logical_clear_slot(style.logical_overrides.border_width, 0u64)
+            } else {
+                style.logical.border_end_width = parsed
+                style.logical_overrides.border_width = logical_clear_slot(style.logical_overrides.border_width, 1u64)
+            }
+        }
+        "borderStartColor" | "borderEndColor" => {
+            let parsed = match extra_color_value(value) {
+                .Some(v) => v
+                .None => fail style_invalid(key, value, "a CSS color or null"),
+            }
+            if key == "borderStartColor" {
+                style.logical.border_start_color = parsed
+                style.logical_overrides.border_color = logical_clear_slot(style.logical_overrides.border_color, 0u64)
+            } else {
+                style.logical.border_end_color = parsed
+                style.logical_overrides.border_color = logical_clear_slot(style.logical_overrides.border_color, 1u64)
+            }
+        }
+        "borderTopStartRadius" | "borderTopEndRadius" | "borderBottomEndRadius"
+        | "borderBottomStartRadius" => {
+            let parsed = match extra_opt_radius(value) {
+                .Some(v) => v
+                .None => fail style_invalid(key, value, "a non-negative number or null"),
+            }
+            if key == "borderTopStartRadius" {
+                style.logical.radius_top_start = parsed
+                style.logical_overrides.radius_top = logical_clear_slot(style.logical_overrides.radius_top, 0u64)
+            } else if key == "borderTopEndRadius" {
+                style.logical.radius_top_end = parsed
+                style.logical_overrides.radius_top = logical_clear_slot(style.logical_overrides.radius_top, 1u64)
+            } else if key == "borderBottomEndRadius" {
+                style.logical.radius_bottom_end = parsed
+                style.logical_overrides.radius_bottom = logical_clear_slot(style.logical_overrides.radius_bottom, 1u64)
+            } else {
+                style.logical.radius_bottom_start = parsed
+                style.logical_overrides.radius_bottom = logical_clear_slot(style.logical_overrides.radius_bottom, 0u64)
+            }
+        }
+
+        // Font family and text.
+        "fontFamily" => {
+            let parsed: Option<Option<Vec<FontFamilyName>>> = match value {
+                .Null => Option.Some(Option.None),
+                .Text(s) => match extra_parse_font_families(s) {
+                    .Some(v) => Option.Some(Option.Some(v)),
+                    .None => Option.None,
+                },
+                _ => Option.None,
+            }
+            style.font_family = match parsed {
+                .Some(v) => v,
+                .None => fail style_invalid(key, value, "a CSS font-family list or null"),
+            }
+        }
+        "textIndent" => {
+            let points: Option<f32> = .None
+            let em: Option<f32> = .None
+            match value {
+                .Null => ()
+                .Number(n) => {
+                    let x = match style_f32(n) {
+                        .Some(v) => v
+                        .None => fail style_invalid(key, value, "a number, px/pt/rem length, em or null"),
+                    }
+                    points = .Some(x)
+                }
+                .Text(s) => {
+                    let t = s.trim()
+                    if style_is_em(t) {
+                        let n = match style_unit_number(t, "em") {
+                            .Some(v) => v
+                            .None => fail style_invalid(key, value, "a number, px/pt/rem length, em or null"),
+                        }
+                        if !std.f32.is_finite(n) {
+                            fail style_invalid(key, value, "a number, px/pt/rem length, em or null")
+                        }
+                        em = .Some(n)
+                    } else {
+                        let x = match style_css_length(t) {
+                            .Some(v) => v
+                            .None => fail style_invalid(key, value, "a number, px/pt/rem length, em or null"),
+                        }
+                        points = .Some(x)
+                    }
+                }
+                _ => fail style_invalid(key, value, "a number, px/pt/rem length, em or null"),
+            }
+            style.text_indent = points
+            style.text_indent_em = em
+        }
+        "textAlignVertical" => {
+            style.text_align_vertical = match extra_align_vertical(value) {
+                .Some(v) => v
+                .None => fail style_invalid(key, value, "'auto', 'top', 'center' or 'bottom'"),
+            }
+        }
+        "textTransform" => {
+            style.text_transform = match extra_text_transform(value) {
+                .Some(v) => v
+                .None => fail style_invalid(key, value, "'none', 'uppercase', 'lowercase' or 'capitalize'"),
+            }
+        }
+        "textDecorationLine" => {
+            style.text_decoration = match extra_text_decoration(value) {
+                .Some(v) => v
+                .None => fail style_invalid(key, value, "'none', 'underline', 'line-through' or both"),
+            }
+        }
+        "textDecorationColor" => {
+            style.text_decoration_color = match extra_color_value(value) {
+                .Some(v) => v,
+                .None => fail style_invalid(key, value, "a CSS color or null"),
+            }
+        }
+        "textDecorationStyle" => {
+            style.text_decoration_style = match value {
+                .Null => DecorationStyle.Solid,
+                .Text(s) => match s.trim() {
+                    "solid" => DecorationStyle.Solid
+                    "double" => DecorationStyle.Double
+                    "dotted" => DecorationStyle.Dotted
+                    "dashed" => DecorationStyle.Dashed
+                    "wavy" => DecorationStyle.Wavy
+                    _ => fail style_invalid(key, value, "'solid', 'double', 'dotted', 'dashed' or 'wavy'"),
+                },
+                _ => fail style_invalid(key, value, "'solid', 'double', 'dotted', 'dashed' or 'wavy'"),
+            }
+        }
+        "textDecorationThickness" => {
+            style.text_decoration_thickness = match value {
+                .Null | .Text("auto") | .Text("from-font") => .None,
+                _ => {
+                    let x = match extra_length_value(value) {
+                        .Some(v) => v
+                        .None => fail style_invalid(key, value, "a number, CSS length, 'auto', 'from-font' or null"),
+                    }
+                    .Some(std.f32.max(x, 0.0))
+                }
+            }
+        }
+        "underlineOffset" => {
+            style.underline_offset = match value {
+                .Null | .Text("auto") => .None,
+                _ => match extra_length_value(value) {
+                    .Some(v) => .Some(v),
+                    .None => fail style_invalid(key, value, "a number, CSS length, 'auto' or null"),
+                }
+            }
+        }
+        "writingDirection" => {
+            style.writing_direction = match extra_bool_option_from_text(value, "rtl", "ltr") {
+                .Some(v) => v,
+                .None => fail style_invalid(key, value, "'auto', 'ltr', 'rtl' or null"),
+            }
+        }
+        "textShadow" => {
+            style.font.text_shadow = match fx_parse_text_shadows(value) {
+                .Some(v) => v,
+                .None => fail style_invalid(key, value, "a CSS text-shadow list, text shadow layers or null"),
+            }
+        }
+        "placeholderColor" | "selectionColor" | "caretColor" => {
+            let c = match extra_color_value(value) {
+                .Some(v) => v,
+                .None => fail style_invalid(key, value, "a CSS color or null"),
+            }
+            if key == "placeholderColor" {
+                style.font.placeholder_color = c
+            } else if key == "selectionColor" {
+                style.font.selection_color = c
+            } else {
+                style.font.caret_color = c
+            }
+        }
+        "numberOfLines" => {
+            style.number_of_lines = match value {
+                .Null => .None,
+                .Number(n) => {
+                    if !std.f64.is_finite(n) || n < 0.0 {
+                        fail style_invalid(key, value, "a non-negative number or null")
+                    }
+                    let clamped = if n > 4294967295.0 { 4294967295.0 } else { n }
+                    .Some(clamped.to_u32())
+                }
+                _ => fail style_invalid(key, value, "a non-negative number or null"),
+            }
+        }
+        "textOverflow" => {
+            style.text_overflow = match extra_text_overflow(value) {
+                .Some(v) => v,
+                .None => fail style_invalid(key, value, "'ellipsis', 'clip', 'ellipsis-start' or 'ellipsis-middle'"),
+            }
+        }
+        "userSelect" => {
+            style.user_select = match value {
+                .Null => .None,
+                .Text(s) => match s.trim() {
+                    "auto" => .None
+                    "none" => .Some(false)
+                    "text" => .Some(true)
+                    _ => fail style_invalid(key, value, "'auto', 'none' or 'text'"),
+                },
+                _ => fail style_invalid(key, value, "'auto', 'none' or 'text'"),
+            }
+        }
+        "pointerEvents" => {
+            style.pointer_events = match extra_pointer_events(value) {
+                .Some(v) => v,
+                .None => fail style_invalid(key, value, "'auto', 'none', 'box-none' or 'box-only'"),
+            }
+        }
+
+        // Transforms.
+        "transform" | "translate" | "rotate" | "scale" => {
+            let ops = match extra_transform_ops(key, value) {
+                .Some(v) => v
+                .None => fail style_invalid(key, value, "a CSS transform value or structured steps"),
+            }
+            let which: u8 = if key == "translate" { 0u8 }
+                else if key == "rotate" { 1u8 }
+                else if key == "scale" { 2u8 }
+                else { 3u8 }
+            if !extra_apply_transform(mut style, which, ops) {
+                fail style_invalid(key, value, "at most 16 transform steps")
+            }
+        }
+        "transformOrigin" => {
+            style.transform_origin = match extra_parse_origin(value) {
+                .Some(v) => v,
+                .None => fail style_invalid(key, value, "CSS transform-origin keywords/lengths, coordinates or null"),
+            }
+        }
+
+        // Shadows, gradients and filters.
+        "boxShadow" => {
+            style.effects.box_shadows = match fx_parse_box_shadows(value) {
+                .Some(v) => v,
+                .None => fail style_invalid(key, value, "a CSS box-shadow list, shadow layers or null"),
+            }
+        }
+        "backgroundImage" => {
+            style.effects.background_images = match fx_parse_gradients(value) {
+                .Some(v) => v,
+                .None => fail style_invalid(key, value, "CSS linear/radial/conic gradients or null"),
+            }
+        }
+        "maskImage" => {
+            style.effects.mask_images = match fx_parse_gradients(value) {
+                .Some(v) => v,
+                .None => fail style_invalid(key, value, "CSS gradients, 'none' or null"),
+            }
+        }
+        "backgroundClip" => {
+            style.effects.background_clip_text = match value {
+                .Null => false,
+                .Text(s) => match s.trim() {
+                    "border-box" => false
+                    "text" => true
+                    _ => fail style_invalid(key, value, "'border-box' or 'text'"),
+                },
+                _ => fail style_invalid(key, value, "'border-box' or 'text'"),
+            }
+        }
+        "filter" => {
+            style.effects.filters = match fx_parse_filters(value) {
+                .Some(v) => v,
+                .None => fail style_invalid(key, value, "CSS filter functions, 'none' or null"),
+            }
+        }
+        "backdropFilter" => {
+            style.effects.backdrop_filters = match fx_parse_filters(value) {
+                .Some(v) => v,
+                .None => fail style_invalid(key, value, "CSS filter functions, 'none' or null"),
+            }
+        }
+
+        // Outlines.
+        "outlineWidth" => {
+            style.paint.outline.width = match value {
+                .Null => bsh.geometry.px(0.0),
+                _ => match extra_length_value(value) {
+                    .Some(v) => bsh.geometry.px(std.f32.max(v, 0.0)),
+                    .None => fail style_invalid(key, value, "a non-negative number, CSS length or null"),
+                }
+            }
+        }
+        "outlineColor" => {
+            style.paint.outline.color = match extra_color_value(value) {
+                .Some(v) => v,
+                .None => fail style_invalid(key, value, "a CSS color or null"),
+            }
+        }
+        "outlineStyle" => {
+            let parsed = match extra_parse_outline_style(value) {
+                .Some(v) => v
+                .None => fail style_invalid(key, value, "'solid', 'dashed', 'dotted', 'none' or 'hidden'"),
+            }
+            style.paint.outline.style = parsed.0
+            style.paint.outline.hidden = parsed.1
+        }
+        "outlineOffset" => {
+            style.paint.outline.offset = match value {
+                .Null => bsh.geometry.px(0.0),
+                _ => match extra_length_value(value) {
+                    .Some(v) => bsh.geometry.px(v),
+                    .None => fail style_invalid(key, value, "a number, CSS length or null"),
+                }
+            }
+        }
+
+        // Grid.
+        "gridTemplateColumns" | "gridTemplateRows" => {
+            match extra_assign_grid_template(mut style, key, value) {
+                .Some(_) => ()
+                .None => fail style_invalid(key, value, "a CSS grid track template or null"),
+            }
+        }
+        "gridAutoColumns" | "gridAutoRows" => {
+            match extra_assign_grid_auto_tracks(mut style, key, value) {
+                .Some(_) => ()
+                .None => fail style_invalid(key, value, "CSS grid track sizes or null"),
+            }
+        }
+        "gridAutoFlow" => {
+            style.grid_auto_flow = match value {
+                .Null => GridAutoFlow.Row,
+                .Text(s) => match grid_auto_flow_parse(s) {
+                    .Some(v) => v,
+                    .None => fail style_invalid(key, value, "'row', 'column', 'dense', 'row dense' or 'column dense'"),
+                },
+                _ => fail style_invalid(key, value, "'row', 'column', 'dense', 'row dense' or 'column dense'"),
+            }
+        }
+        "gridColumn" | "gridRow" => {
+            let line = match extra_grid_line_from_value(value) {
+                .Some(v) => v
+                .None => fail style_invalid(key, value, "a grid line, number, span or named placement"),
+            }
+            if key == "gridColumn" {
+                style.grid_column = line
+            } else {
+                style.grid_row = line
+            }
+        }
+        "gridColumnStart" | "gridColumnEnd" | "gridRowStart" | "gridRowEnd" => {
+            let place = match extra_grid_placement_from_value(value) {
+                .Some(v) => v
+                .None => fail style_invalid(key, value, "a grid line number, name, span, 'auto' or null"),
+            }
+            if key == "gridColumnStart" {
+                style.grid_column.start = place
+            } else if key == "gridColumnEnd" {
+                style.grid_column.end = place
+            } else if key == "gridRowStart" {
+                style.grid_row.start = place
+            } else {
+                style.grid_row.end = place
+            }
+        }
+        "justifyItems" => {
+            style.justify_items = match options_align(value) {
+                .Some(v) => v,
+                .None => fail style_invalid(key, value, "a grid item alignment keyword"),
+            }
+        }
+        "justifySelf" => {
+            style.justify_self = match value {
+                .Null => .None,
+                .Text(s) if s.trim() == "auto" => .None,
+                _ => match extra_align_items_keyword_value(value) {
+                    .Some(v) => .Some(v),
+                    .None => fail style_invalid(key, value, "'auto' or a grid item alignment keyword"),
+                }
+            }
+        }
+        _ => fail style_unknown(key),
+    }
+}
+
+priv fn extra_align_items_keyword_value(value: StyleValue) -> Option<Align> {
+    match value {
+        .Text(s) => extra_align_items_keyword(s),
+        _ => .None,
+    }
+}
+
+priv fn options_align(value: StyleValue) -> Option<Option<Align>> {
+    match value {
+        .Null => .Some(.Some(Align.Stretch)),
+        .Text(s) => match extra_align_items_keyword(s) {
+            .Some(a) => .Some(.Some(a)),
+            .None => .None,
+        },
+        _ => .None,
+    }
+}

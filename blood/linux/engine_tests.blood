@@ -1,0 +1,84 @@
+namespace bsh.linux
+
+priv const LINUX_ENGINE_SOURCE: str = r#"
+import { append, component, element, insert, prop, setup } from "nsh:rt";
+import { mount, signal } from "nsh";
+import { Window } from "nsh/desktop";
+setup(null, null, null, null, "{\"id\":\"test.linux\",\"name\":\"Linux\",\"version\":null,\"build\":null,\"development\":true}");
+function App() {
+    const count = signal(0);
+    setTimeout(() => count.update((c) => c + 10), 40);
+    return (() => {
+        const root = element("view");
+        prop(root, "testID", "root");
+        const label = element("text");
+        prop(label, "testID", "label");
+        insert(label, () => count());
+        const button = element("view");
+        prop(button, "testID", "button");
+        prop(button, "onPress", () => count.update((c) => c + 1));
+        append(root, label);
+        append(root, button);
+        return root;
+    })();
+}
+mount(() => component(Window, { id: "main", get children() { return App; } }));
+"#
+
+priv fn batch_items(move batch: bsh.render.Batch) -> Vec<bsh.render.Mount> {
+    let bsh.render.Batch { items } = move batch
+    items
+}
+
+priv fn state_node_id(state: UiState, test_id: str) -> u32 {
+    let i = 0u64
+    while i < state.slots.len() {
+        if state.slots[i].live && state.slots[i].test_id == test_id {
+            return state.slots[i].id
+        }
+        i += 1u64
+    }
+    0u32
+}
+
+test "linux incremental host consumes timer, click and empty engine batches" {
+    provide { bsh.js.Native } {
+        let engine = bsh.js.Engine.open(bsh.geometry.size(320.0, 480.0))?
+        defer bsh.js.Engine.close(move engine)
+        let state = UiState.new(bsh.geometry.size(320.0, 480.0))
+
+        let initial = batch_items(engine.eval(LINUX_ENGINE_SOURCE)?)
+        assert initial.len() > 0u64
+        let _ = state.apply_items(move initial)
+        let label_id = state_node_id(state, "label")
+        let button_id = state_node_id(state, "button")
+        assert label_id > 0u32 && button_id > 0u32
+        assert state.slots[label_id.to_u64()].content == "0"
+
+        let early = batch_items(engine.advance(10u64)?)
+        assert early.len() == 0u64
+        let empty_updates = state.apply_items(move early)
+        assert empty_updates.len() == 0u64
+
+        let timed = batch_items(engine.advance(50u64)?)
+        assert timed.len() > 0u64
+        let _ = state.apply_items(move timed)
+        assert state.slots[label_id.to_u64()].content == "10"
+
+        let clicked = batch_items(engine.press(button_id)?)
+        assert clicked.len() > 0u64
+        let _ = state.apply_items(move clicked)
+        assert state.slots[label_id.to_u64()].content == "11"
+
+        let noop = batch_items(engine.eval("globalThis.__linuxNoop = 1")?)
+        assert noop.len() == 0u64
+        let noop_updates = state.apply_items(move noop)
+        assert noop_updates.len() == 0u64
+        let post = state.postorder()
+        assert post.len() > 1u64 && post[post.len() - 1u64] == 1u32
+
+        let after = batch_items(engine.advance(1u64)?)
+        assert after.len() == 0u64
+        let _ = state.apply_items(move after)
+    }
+}

@@ -1,0 +1,810 @@
+namespace bsh.package
+
+/// Package contents used by trust and verification tests.
+priv struct TrSpec {
+    app_id: str
+    name: str
+    version: str
+    build: u64
+    created_at: u64
+    min_runtime: str
+    bytecode_version: str
+    source: str
+    capabilities_json: str
+    bytecode: Option<Vec<u8>>
+    source_map: Option<str>
+    assets: Vec<(str, Vec<u8>)>
+    /// Raw header fields appended after `files` (already comma-prefixed).
+    extra_json: str
+}
+
+priv fn tr_spec(app_id: str, build: u64) -> TrSpec {
+    TrSpec {
+        app_id: app_id.clone(),
+        name: "Demo",
+        version: "1.0.0",
+        build: build,
+        created_at: 150u64,
+        min_runtime: "0.8.0",
+        bytecode_version: "bc-1",
+        source: "console.log('hi')",
+        capabilities_json: "null",
+        bytecode: .None,
+        source_map: .None,
+        assets: [],
+        extra_json: "",
+    }
+}
+
+priv fn tr_seed_key(byte: u8) -> SecretKey needs { Sodium } fails { KeyError } {
+    let seed: Vec<u8> = []
+    for _ in 0..32u64 {
+        seed.push(byte)
+    }
+    SecretKey.from_base64(std.enc.base64_str(seed, .Standard))?
+}
+
+priv fn tr_cert(
+    root: SecretKey,
+    release: SecretKey,
+    apps: Vec<str>,
+    not_before: u64,
+    not_after: u64,
+) -> Certificate needs { Sodium } {
+    certify(root, release.public(), apps.view_of(), not_before, not_after)
+}
+
+priv fn tr_push_file(
+    mut files: std.bytes.Bytes,
+    path: str,
+    kind: str,
+    offset: u64,
+    size: u64,
+    digest: str,
+) {
+    files.push_str("{\"path\":")
+    std.json.push_str(mut files, path)
+    files.push_str(",\"kind\":")
+    std.json.push_str(mut files, kind)
+    files.push_str(",\"offset\":")
+    files.push_u64(offset)
+    files.push_str(",\"size\":")
+    files.push_u64(size)
+    files.push_str(",\"sha256\":")
+    std.json.push_str(mut files, digest)
+    files.push_str("}")
+}
+
+priv fn tr_package_with_context(
+    spec: TrSpec,
+    release: SecretKey,
+    cert: Certificate,
+    context: str,
+) -> Vec<u8> needs { Sodium } {
+    let files: std.bytes.Bytes = std.bytes.Bytes.new()
+    let payload: Vec<u8> = []
+
+    let source_bytes: [u8] = spec.source
+    let source_digest: str = hex(sha256(source_bytes))
+    let source_offset: u64 = payload.len()
+    tr_push_file(
+        mut files,
+        "bundle.js",
+        "source",
+        source_offset,
+        source_bytes.len(),
+        source_digest,
+    )
+    payload.push_bytes(source_bytes)
+
+    let bytecode: Option<Vec<u8>> = spec.bytecode.clone()
+    match bytecode {
+        .Some(bytes) => {
+            let digest: str = hex(sha256(bytes.view_of()))
+            let offset: u64 = payload.len()
+            files.push_str(",")
+            tr_push_file(
+                mut files,
+                "bundle.nshc",
+                "bytecode",
+                offset,
+                bytes.len(),
+                digest,
+            )
+            payload.push_bytes(bytes.view_of())
+        }
+        .None => ()
+    }
+
+    let source_map: Option<str> = spec.source_map.clone()
+    match source_map {
+        .Some(text) => {
+            let bytes: [u8] = text
+            let digest: str = hex(sha256(bytes))
+            let offset: u64 = payload.len()
+            files.push_str(",")
+            tr_push_file(
+                mut files,
+                "bundle.js.map",
+                "sourceMap",
+                offset,
+                bytes.len(),
+                digest,
+            )
+            payload.push_bytes(bytes)
+        }
+        .None => ()
+    }
+
+    let assets: Vec<(str, Vec<u8>)> = spec.assets.clone()
+    for asset in assets {
+        let path: str = asset.0
+        let bytes: Vec<u8> = asset.1
+        let digest: str = hex(sha256(bytes.view_of()))
+        let offset: u64 = payload.len()
+        files.push_str(",")
+        tr_push_file(mut files, path, "asset", offset, bytes.len(), digest)
+        payload.push_bytes(bytes.view_of())
+    }
+
+    let header: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    header.push_str("{\"app\":{\"id\":")
+    std.json.push_str(mut header, spec.app_id)
+    header.push_str(",\"name\":")
+    std.json.push_str(mut header, spec.name)
+    header.push_str(",\"version\":")
+    std.json.push_str(mut header, spec.version)
+    header.push_str(",\"build\":")
+    header.push_u64(spec.build)
+    header.push_str("},\"capabilities\":")
+    header.push_str(spec.capabilities_json)
+    header.push_str(",\"bytecodeVersion\":")
+    std.json.push_str(mut header, spec.bytecode_version)
+    header.push_str(",\"minRuntime\":")
+    std.json.push_str(mut header, spec.min_runtime)
+    header.push_str(",\"createdAt\":")
+    header.push_u64(spec.created_at)
+    header.push_str(",\"certificate\":")
+    header.push_str(SignedEnvelope.to_json_compact(cert.envelope))
+    header.push_str(",\"files\":[")
+    let files_bytes: Vec<u8> = files.into_vec()
+    header.push_bytes(files_bytes.view_of())
+    header.push_str("]")
+    if spec.extra_json.len() > 0u64 {
+        header.push_str(spec.extra_json)
+    }
+    header.push_str("}")
+    let header_bytes: Vec<u8> = header.into_vec()
+
+    let prefix: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        12u64 + header_bytes.len() + payload.len() + 64u64
+    )
+    prefix.push_bytes([78u8, 83u8, 72u8, 80u8])
+    prefix.push_u16_le(1u16)
+    prefix.push_u16_le(0u16)
+    prefix.push_u32_le(header_bytes.len().to_u32())
+    prefix.push_bytes(header_bytes.view_of())
+    prefix.push_bytes(payload.view_of())
+    let signed_bytes: Vec<u8> = prefix.into_vec()
+    let signature: [u8; 64] = release.sign(context, signed_bytes.view_of())
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(signed_bytes.len() + 64u64)
+    out.push_bytes(signed_bytes.view_of())
+    out.push_bytes(signature)
+    out.into_vec()
+}
+
+priv fn tr_package(spec: TrSpec, release: SecretKey, cert: Certificate) -> Vec<u8> needs { Sodium } {
+    tr_package_with_context(spec, release, cert, PACKAGE_CONTEXT_V1)
+}
+
+priv fn tr_store(root: PublicKey) -> TrustStore {
+    let store: TrustStore = TrustStore.new()
+    store.add_root(root)
+    store
+}
+
+priv fn tr_verify(store: TrustStore, bytes: [u8], bytecode_version: str) -> Result<VerifiedPackage, TrustError> needs { Sodium } {
+    try {
+        let package = TrustStore.verify_format1(store, bytes, bytecode_version)?
+        .Ok(package)
+    } catch {
+        error => .Err(error)
+    }
+}
+
+priv fn tr_host_ok(
+    store: TrustStore,
+    bytes: [u8],
+    bytecode_version: str,
+    host: HostProfile,
+) -> bool needs { Sodium } {
+    try {
+        let _ = TrustStore.verify_format1_for_host(
+            store, bytes, bytecode_version, host,
+        )?
+        true
+    } catch {
+        error => {
+            let _ = error
+            false
+        }
+    }
+}
+
+priv fn tr_host_failure(
+    host: HostProfile,
+    requirements: Requirements,
+) -> Result<(), Unsatisfied> {
+    try {
+        host.check(requirements)?
+        .Ok(())
+    } catch {
+        error => .Err(error)
+    }
+}
+
+priv fn tr_some_u64(value: Option<u64>, wanted: u64) -> bool {
+    match value {
+        .Some(found) => found == wanted,
+        .None => false,
+    }
+}
+
+test "a package verifies with authenticated content and identity" {
+    provide { Sodium } {
+        let root = tr_seed_key(1u8)?
+        let release = tr_seed_key(2u8)?
+        let apps: Vec<str> = ["com.longbridge.*"]
+        let cert = tr_cert(root, release, apps, 0u64, std.u64.MAX)
+        let asset_bytes: Vec<u8> = []
+        for _ in 0..100u64 {
+            asset_bytes.push(9u8)
+        }
+        let spec = TrSpec {
+            source: "console.log('hi')",
+            capabilities_json: "{\"network\":{\"hosts\":[\"api.example.com\"]}}",
+            bytecode: .Some([1u8, 2u8, 3u8]),
+            bytecode_version: "bc-1",
+            source_map: .Some("{}"),
+            assets: [("img/logo.png", asset_bytes)],
+            ..tr_spec("com.longbridge.demo", 3u64)
+        }
+        let bytes = tr_package(spec, release, cert)
+        let store = tr_store(root.public())
+        let package: VerifiedPackage = store.verify_format1(bytes.view_of(), "bc-1")?
+        assert package.app.id == "com.longbridge.demo"
+        assert package.app.build == 3u64
+        assert package.source == "console.log('hi')"
+        assert package.bytecode is .Some(_)
+        match package.bytecode {
+            .Some(data) => {
+                assert data.len() == 3u64
+                assert data[0] == 1u8
+                assert data[1] == 2u8
+                assert data[2] == 3u8
+            }
+            .None => assert false
+        }
+        assert package.assets.len() == 1u64
+        assert package.assets[0].0 == "img/logo.png"
+        assert package.assets[0].1.len() == 100u64
+        assert package.assets[0].1[0] == 9u8
+        assert package.source_map is .Some("{}")
+        assert package.capabilities is .Some(_)
+        assert package.key_id == release.public().id()
+        assert package.root_id == root.public().id()
+        assert package.created_at == 150u64
+        assert package.sha256 == hex(sha256(bytes.view_of()))
+        assert package.ignored.len() == 0u64
+        let receipt: PackageReceipt = package.receipt()
+        assert receipt.app.id == "com.longbridge.demo"
+        assert receipt.app.build == 3u64
+        assert receipt.sha256 == package.sha256
+        assert receipt.key_id == package.key_id
+        assert receipt.root_id == package.root_id
+
+        // Bytecode for another runtime is dropped; the source still runs.
+        let other: VerifiedPackage = store.verify_format1(bytes.view_of(), "bc-2")?
+        assert other.bytecode is .None
+        assert other.source == "console.log('hi')"
+    }
+}
+
+test "only trusted roots and certified apps pass certificate checks" {
+    provide { Sodium } {
+        let root = tr_seed_key(1u8)?
+        let release = tr_seed_key(2u8)?
+        let stranger = tr_seed_key(3u8)?
+        let apps: Vec<str> = ["com.longbridge.*"]
+        let cert = tr_cert(root, release, apps, 0u64, std.u64.MAX)
+        let bytes = tr_package(tr_spec("com.longbridge.demo", 1u64), release, cert)
+        let good_store = tr_store(root.public())
+
+        // The certificate says which apps the release key may sign.
+        let wrong_app = tr_package(tr_spec("com.evil.app", 1u64), release, cert)
+        let wrong = tr_verify(good_store, wrong_app.view_of(), "bc-1")
+        assert wrong.is_err()
+        let .Err(wrong_error) = wrong else { return }
+        assert wrong_error is .Certificate { reason, .. }
+            && reason.contains("com.evil.app")
+
+        // `com.longbridge.*` is not `com.longbridgex`.
+        let prefix_like = tr_package(tr_spec("com.longbridgex.app", 1u64), release, cert)
+        assert tr_verify(good_store, prefix_like.view_of(), "bc-1").is_err()
+
+        // An untrusted root refuses before considering the package.
+        let stranger_store = tr_store(stranger.public())
+        let untrusted = tr_verify(stranger_store, bytes.view_of(), "bc-1")
+        assert untrusted.is_err()
+        let .Err(untrusted_error) = untrusted else { return }
+        assert untrusted_error is .UntrustedKey { signer, .. }
+            && signer == root.public().id()
+
+        // Another key using the same certificate cannot sign as the release key.
+        let thief = tr_seed_key(4u8)?
+        let stolen = tr_package(tr_spec("com.longbridge.demo", 1u64), thief, cert)
+        let bad_sig = tr_verify(good_store, stolen.view_of(), "bc-1")
+        assert bad_sig.is_err()
+        let .Err(sig_error) = bad_sig else { return }
+        assert sig_error is .BadSignature
+
+        // Exact, wildcard and prefix patterns.
+        let exact_cert = tr_cert(root, release, ["com.example.demo"], 0u64, std.u64.MAX)
+        let exact_ok = tr_package(tr_spec("com.example.demo", 1u64), release, exact_cert)
+        assert tr_verify(good_store, exact_ok.view_of(), "bc-1").is_ok()
+        let exact_bad = tr_package(tr_spec("com.example.demo2", 1u64), release, exact_cert)
+        assert tr_verify(good_store, exact_bad.view_of(), "bc-1").is_err()
+        let star_cert = tr_cert(root, release, ["*"], 0u64, std.u64.MAX)
+        let star_ok = tr_package(tr_spec("any.app", 1u64), release, star_cert)
+        assert tr_verify(good_store, star_ok.view_of(), "bc-1").is_ok()
+        assert app_matches("*", "any.app")
+        assert app_matches("com.example.*", "com.example.demo")
+        assert !app_matches("com.example.*", "com.example")
+        assert !app_matches("com.example.*", "com.examplex.demo")
+    }
+}
+
+test "certificate validity windows are inclusive and enforced by devices" {
+    provide { Sodium } {
+        let root = tr_seed_key(1u8)?
+        let release = tr_seed_key(2u8)?
+        let apps: Vec<str> = ["*"]
+        let cert = tr_cert(root, release, apps, 100u64, 200u64)
+        let store = tr_store(root.public())
+
+        let at_start = tr_package(
+            TrSpec { created_at: 100u64, ..tr_spec("a.b", 1u64) },
+            release,
+            cert,
+        )
+        assert tr_verify(store, at_start.view_of(), "bc-1").is_ok()
+        let at_end = tr_package(
+            TrSpec { created_at: 200u64, ..tr_spec("a.b", 1u64) },
+            release,
+            cert,
+        )
+        assert tr_verify(store, at_end.view_of(), "bc-1").is_ok()
+
+        let early = tr_package(
+            TrSpec { created_at: 99u64, ..tr_spec("a.b", 1u64) },
+            release,
+            cert,
+        )
+        let early_result = tr_verify(store, early.view_of(), "bc-1")
+        assert early_result.is_err()
+        let .Err(early_error) = early_result else { return }
+        assert early_error is .Certificate { reason, .. }
+            && reason.contains("outside 100..200")
+
+        let late = tr_package(
+            TrSpec { created_at: 201u64, ..tr_spec("a.b", 1u64) },
+            release,
+            cert,
+        )
+        let late_result = tr_verify(store, late.view_of(), "bc-1")
+        assert late_result.is_err()
+        let .Err(late_error) = late_result else { return }
+        assert late_error is .Certificate { reason, .. }
+            && reason.contains("outside 100..200")
+    }
+}
+
+test "minimum runtime and host requirements are checked before returning content" {
+    provide { Sodium } {
+        let root = tr_seed_key(1u8)?
+        let release = tr_seed_key(2u8)?
+        let apps: Vec<str> = ["*"]
+        let cert = tr_cert(root, release, apps, 0u64, std.u64.MAX)
+        let store = tr_store(root.public())
+
+        let too_new = tr_package(
+            TrSpec { min_runtime: "999.0.0", ..tr_spec("a.b", 1u64) },
+            release,
+            cert,
+        )
+        let newest = tr_verify(store, too_new.view_of(), "bc-1")
+        assert newest.is_err()
+        let .Err(newest_error) = newest else { return }
+        assert newest_error is .RuntimeTooOld { needs, runtime, .. }
+            && needs == "999.0.0"
+            && runtime == RUNTIME_VERSION
+
+        let unreadable = tr_package(
+            TrSpec { min_runtime: "abc", ..tr_spec("a.b", 1u64) },
+            release,
+            cert,
+        )
+        let bad_min = tr_verify(store, unreadable.view_of(), "bc-1")
+        assert bad_min.is_err()
+        let .Err(bad_min_error) = bad_min else { return }
+        assert bad_min_error is .RuntimeTooOld { needs, .. } && needs == "abc"
+
+        let with_needs = tr_package(
+            TrSpec {
+                extra_json: ",\"requires\":{\"acme-ui\":{\"version\":\"0.3.0\"},\"acme-chart\":{\"version\":\"1.2.0-beta.1\",\"optional\":true}},\"parts\":[\"plot\",\"rich-editor\"]",
+                ..tr_spec("a.b", 1u64)
+            },
+            release,
+            cert,
+        )
+        assert tr_verify(store, with_needs.view_of(), "bc-1").is_ok()
+        let good_host = HostProfile.new("0.11.1")
+            .link(LinkedNshm.new("acme-ui", "0.3.2"))
+            .part("plot")
+            .part("rich-editor")
+        assert tr_host_ok(store, with_needs.view_of(), "bc-1", good_host)
+
+        let base_pkg: VerifiedPackage = store.verify_format1(with_needs.view_of(), "bc-1")?
+        let needed: Requirements = base_pkg.requirements.clone()
+        let host_result = tr_host_failure(HostProfile.new("0.11.1"), needed)
+        assert host_result.is_err()
+        let .Err(unsatisfied) = host_result else { return }
+        assert unsatisfied.unmet.len() == 3u64
+        assert unsatisfied.unmet[0] is .NshmMissing { name, .. } && name == "acme-ui"
+        assert unsatisfied.unmet[1] is .PartMissing { part, .. } && part == "plot"
+        assert unsatisfied.unmet[2] is .PartMissing { part, .. } && part == "rich-editor"
+        assert !tr_host_ok(
+            store, with_needs.view_of(), "bc-1", HostProfile.new("0.11.1"),
+        )
+        assert !tr_host_ok(
+            store, with_needs.view_of(), "bc-1",
+            HostProfile.new("0.11.1")
+                .link(LinkedNshm.new("acme-ui", "0.3.2"))
+                .part("plot"),
+        )
+
+        // A host whose runtime predates the package's minimum fails with the
+        // package's runtime error, before the host requirement check.
+        let old_host = HostProfile.new("0.7.0")
+        let old_result: Result<VerifiedPackage, TrustError> = try {
+            let package = TrustStore.verify_format1_with_runtime(
+                store, with_needs.view_of(), "bc-1", "0.7.0",
+            )?
+            .Ok(package)
+        } catch {
+            error => .Err(error),
+        }
+        assert old_result.is_err()
+        let .Err(old_error) = old_result else { return }
+        assert old_error is .RuntimeTooOld { needs, .. } && needs == "0.8.0"
+        assert !tr_host_ok(store, with_needs.view_of(), "bc-1", old_host)
+    }
+}
+
+test "revocations are root-signed, monotonic and enforced for packages and keys" {
+    provide { Sodium } {
+        let root = tr_seed_key(1u8)?
+        let release = tr_seed_key(2u8)?
+        let stranger = tr_seed_key(3u8)?
+        let apps: Vec<str> = ["*"]
+        let cert = tr_cert(root, release, apps, 0u64, std.u64.MAX)
+        let bytes = tr_package(tr_spec("a.b", 1u64), release, cert)
+        let store = tr_store(root.public())
+        let package: VerifiedPackage = store.verify_format1(bytes.view_of(), "bc-1")?
+        let sha: str = package.sha256.clone()
+
+        // A list from an untrusted key is refused.
+        let foreign = revoke(stranger, 9u64, [], [sha.clone()])
+        let foreign_result: Result<u64, TrustError> = try {
+            let sequence = store.update_revocations(foreign)?
+            .Ok(sequence)
+        } catch {
+            error => .Err(error),
+        }
+        assert foreign_result.is_err()
+        let .Err(foreign_error) = foreign_result else { return }
+        assert foreign_error is .UntrustedKey { signer, .. }
+            && signer == stranger.public().id()
+
+        // Revoking the package identity.
+        let list_one = revoke(root, 1u64, [], [sha.clone()])
+        assert store.update_revocations(list_one)? == 1u64
+        let revoked_pkg = tr_verify(store, bytes.view_of(), "bc-1")
+        assert revoked_pkg.is_err()
+        let .Err(pkg_error) = revoked_pkg else { return }
+        assert pkg_error is .Revoked { what, .. } && what.contains(sha)
+
+        // Same or older sequence cannot replace it.
+        let same = revoke(root, 1u64, [], [])
+        let stale_same: Result<u64, TrustError> = try {
+            let sequence = store.update_revocations(same)?
+            .Ok(sequence)
+        } catch {
+            error => .Err(error)
+        }
+        assert stale_same.is_err()
+        let .Err(same_error) = stale_same else { return }
+        assert same_error is .StaleRevocations { got, have } && got == 1u64 && have == 1u64
+        assert tr_verify(store, bytes.view_of(), "bc-1").is_err()
+
+        // A newer empty list restores the package.
+        let list_two = revoke(root, 2u64, [], [])
+        assert store.update_revocations(list_two)? == 2u64
+        assert tr_verify(store, bytes.view_of(), "bc-1").is_ok()
+        let older = revoke(root, 1u64, [], [])
+        let stale_old: Result<u64, TrustError> = try {
+            let sequence = store.update_revocations(older)?
+            .Ok(sequence)
+        } catch {
+            error => .Err(error)
+        }
+        assert stale_old.is_err()
+        let .Err(old_error) = stale_old else { return }
+        assert old_error is .StaleRevocations { got, have } && got == 1u64 && have == 2u64
+
+        // Revoking the release key refuses everything it signed.
+        let list_three = revoke(root, 3u64, [release.public().id()], [])
+        assert store.update_revocations(list_three)? == 3u64
+        let revoked_key = tr_verify(store, bytes.view_of(), "bc-1")
+        assert revoked_key.is_err()
+        let .Err(key_error) = revoked_key else { return }
+        assert key_error is .Revoked { what, .. } && what.contains("release key")
+
+        // A first sequence of 0 is accepted; a second 0 is stale.
+        let fresh = tr_store(root.public())
+        let zero = revoke(root, 0u64, [], [])
+        assert fresh.update_revocations(zero)? == 0u64
+        let zero_again = revoke(root, 0u64, [], [])
+        let zero_result: Result<u64, TrustError> = try {
+            let sequence = fresh.update_revocations(zero_again)?
+            .Ok(sequence)
+        } catch {
+            error => .Err(error)
+        }
+        assert zero_result.is_err()
+        let .Err(zero_error) = zero_result else { return }
+        assert zero_error is .StaleRevocations { got, have } && got == 0u64 && have == 0u64
+    }
+}
+
+test "builds are accepted through receipts and roll back older builds" {
+    provide { Sodium } {
+        let root = tr_seed_key(1u8)?
+        let release = tr_seed_key(2u8)?
+        let apps: Vec<str> = ["*"]
+        let cert = tr_cert(root, release, apps, 0u64, std.u64.MAX)
+        let v0 = tr_package(tr_spec("a.b", 0u64), release, cert)
+        let v1 = tr_package(tr_spec("a.b", 1u64), release, cert)
+        let v2 = tr_package(tr_spec("a.b", 2u64), release, cert)
+        let other = tr_package(tr_spec("c.d", 1u64), release, cert)
+        let store = tr_store(root.public())
+
+        let p1: VerifiedPackage = store.verify_format1(v1.view_of(), "bc-1")?
+        store.accept(p1)?
+        assert tr_some_u64(store.accepted_build("a.b"), 1u64)
+
+        // Build 2 verifies, but is not accepted until its receipt is.
+        let p2: VerifiedPackage = store.verify_format1(v2.view_of(), "bc-1")?
+        let receipt: PackageReceipt = p2.receipt()
+        assert tr_some_u64(store.accepted_build("a.b"), 1u64)
+        assert tr_verify(store, v1.view_of(), "bc-1").is_ok()
+        let under = tr_verify(store, v0.view_of(), "bc-1")
+        assert under.is_err()
+        let .Err(under_error) = under else { return }
+        assert under_error is .Rollback { app, build, accepted, .. }
+            && app == "a.b"
+            && build == 0u64
+            && accepted == 1u64
+
+        store.accept_receipt(receipt)?
+        assert tr_some_u64(store.accepted_build("a.b"), 2u64)
+        let old = tr_verify(store, v1.view_of(), "bc-1")
+        assert old.is_err()
+        let .Err(old_error) = old else { return }
+        assert old_error is .Rollback { app, build, accepted, .. }
+            && app == "a.b"
+            && build == 1u64
+            && accepted == 2u64
+        assert tr_verify(store, v2.view_of(), "bc-1").is_ok()
+        assert tr_verify(store, other.view_of(), "bc-1").is_ok()
+
+        // Accepting again or accepting an older receipt changes nothing.
+        store.accept_receipt(receipt)?
+        let other_store = tr_store(root.public())
+        let older_receipt: PackageReceipt = other_store.verify_format1(v1.view_of(), "bc-1")?.receipt()
+        other_store.accept_receipt(older_receipt)?
+        assert tr_some_u64(other_store.accepted_build("a.b"), 1u64)
+        store.accept_receipt(other_store.verify_format1(v1.view_of(), "bc-1")?.receipt())?
+        assert tr_some_u64(store.accepted_build("a.b"), 2u64)
+    }
+}
+
+test "packages and keys revoked after verification are not accepted" {
+    provide { Sodium } {
+        let root = tr_seed_key(1u8)?
+        let release = tr_seed_key(2u8)?
+        let apps: Vec<str> = ["*"]
+        let cert = tr_cert(root, release, apps, 0u64, std.u64.MAX)
+        let v1 = tr_package(tr_spec("a.b", 1u64), release, cert)
+        let v2 = tr_package(tr_spec("a.b", 2u64), release, cert)
+        let v3 = tr_package(tr_spec("a.b", 3u64), release, cert)
+        let store = tr_store(root.public())
+        store.accept(store.verify_format1(v1.view_of(), "bc-1")?)?
+        let receipt2: PackageReceipt = store.verify_format1(v2.view_of(), "bc-1")?.receipt()
+
+        store.update_revocations(revoke(root, 1u64, [], [receipt2.sha256.clone()]))?
+        let rejected_pkg: Result<(), TrustError> = try {
+            store.accept_receipt(receipt2)?
+            .Ok(())
+        } catch {
+            error => .Err(error)
+        }
+        assert rejected_pkg.is_err()
+        let .Err(pkg_error) = rejected_pkg else { return }
+        assert pkg_error is .Revoked { what, .. } && what.contains(receipt2.sha256)
+        assert tr_some_u64(store.accepted_build("a.b"), 1u64)
+        assert tr_verify(store, v1.view_of(), "bc-1").is_ok()
+
+        let receipt3: PackageReceipt = store.verify_format1(v3.view_of(), "bc-1")?.receipt()
+        store.update_revocations(
+            revoke(root, 2u64, [receipt3.key_id.clone()], []),
+        )?
+        let rejected_key: Result<(), TrustError> = try {
+            store.accept_receipt(receipt3)?
+            .Ok(())
+        } catch {
+            error => .Err(error)
+        }
+        assert rejected_key.is_err()
+        let .Err(key_error) = rejected_key else { return }
+        assert key_error is .Revoked { what, .. } && what.contains("release key")
+        assert tr_some_u64(store.accepted_build("a.b"), 1u64)
+    }
+}
+
+test "accepted builds are recorded per certifying root and legacy builds count" {
+    provide { Sodium } {
+        let old_root = tr_seed_key(11u8)?
+        let old_release = tr_seed_key(12u8)?
+        let new_root = tr_seed_key(13u8)?
+        let new_release = tr_seed_key(14u8)?
+        let apps: Vec<str> = ["*"]
+        let old_cert = tr_cert(old_root, old_release, apps, 0u64, std.u64.MAX)
+        let new_cert = tr_cert(new_root, new_release, apps, 0u64, std.u64.MAX)
+        let old_store = tr_store(old_root.public())
+        let highest = tr_package(tr_spec("a.b", std.u64.MAX), old_release, old_cert)
+        old_store.accept(old_store.verify_format1(highest.view_of(), "bc-1")?)?
+        let state_old: str = TrustStore.to_state_json(old_store)
+
+        // The app replaced its root: the old root's builds do not count.
+        let new_store: TrustStore = TrustStore.from_state_json(state_old)?
+        new_store.add_root(new_root.public())
+        assert new_store.accepted_build("a.b") is .None
+        let next = tr_package(tr_spec("a.b", 20u64), new_release, new_cert)
+        new_store.accept(new_store.verify_format1(next.view_of(), "bc-1")?)?
+        let state_new: str = TrustStore.to_state_json(new_store)
+        let reopened: TrustStore = TrustStore.from_state_json(state_new)?
+        reopened.add_root(new_root.public())
+        assert tr_some_u64(reopened.accepted_build("a.b"), 20u64)
+        let older = tr_package(tr_spec("a.b", 19u64), new_release, new_cert)
+        let older_result = tr_verify(reopened, older.view_of(), "bc-1")
+        assert older_result.is_err()
+        let .Err(older_error) = older_result else { return }
+        assert older_error is .Rollback { accepted, .. } && accepted == 20u64
+        assert tr_verify(reopened, next.view_of(), "bc-1").is_ok()
+
+        // Trusting the old root again restores its higher floor.
+        let both: TrustStore = TrustStore.from_state_json(state_new)?
+        both.add_root(new_root.public())
+        both.add_root(old_root.public())
+        assert tr_some_u64(both.accepted_build("a.b"), std.u64.MAX)
+        let old_only: TrustStore = TrustStore.from_state_json(state_new)?
+        old_only.add_root(old_root.public())
+        assert tr_some_u64(old_only.accepted_build("a.b"), std.u64.MAX)
+        let rollback_new = tr_package(tr_spec("a.b", 21u64), new_release, new_cert)
+        assert tr_verify(both, rollback_new.view_of(), "bc-1").is_err()
+
+        // A state written by an older runtime has only the highest build.
+        let legacy: TrustStore = TrustStore.from_state_json(
+            "{\"revocations\":null,\"builds\":{\"a.b\":7}}",
+        )?
+        legacy.add_root(old_root.public())
+        legacy.add_root(new_root.public())
+        assert tr_some_u64(legacy.accepted_build("a.b"), 7u64)
+        let six = tr_package(tr_spec("a.b", 6u64), new_release, new_cert)
+        assert tr_verify(legacy, six.view_of(), "bc-1").is_err()
+        let eight = tr_package(tr_spec("a.b", 8u64), old_release, old_cert)
+        legacy.accept(legacy.verify_format1(eight.view_of(), "bc-1")?)?
+        let after_eight: str = TrustStore.to_state_json(legacy)
+        let with_old: TrustStore = TrustStore.from_state_json(after_eight)?
+        with_old.add_root(old_root.public())
+        with_old.add_root(new_root.public())
+        assert tr_some_u64(with_old.accepted_build("a.b"), 8u64)
+        let only_new: TrustStore = TrustStore.from_state_json(after_eight)?
+        only_new.add_root(new_root.public())
+        assert tr_some_u64(only_new.accepted_build("a.b"), 7u64)
+        let six_new = tr_package(tr_spec("a.b", 6u64), new_release, new_cert)
+        assert tr_verify(only_new, six_new.view_of(), "bc-1").is_err()
+
+        // An older runtime reads the highest build and drops buildsByRoot.
+        let manual: str = "{\"revocations\":null,\"builds\":{\"a.b\":9}}"
+        let downgraded_store: TrustStore = TrustStore.from_state_json(manual)?
+        downgraded_store.add_root(new_root.public())
+        assert tr_some_u64(downgraded_store.accepted_build("a.b"), 9u64)
+        let nine = tr_package(tr_spec("a.b", 9u64), new_release, new_cert)
+        let p9: VerifiedPackage = downgraded_store.verify_format1(nine.view_of(), "bc-1")?
+        downgraded_store.accept(p9)?
+        let after_nine: str = TrustStore.to_state_json(downgraded_store)
+        let check_new: TrustStore = TrustStore.from_state_json(after_nine)?
+        check_new.add_root(new_root.public())
+        assert tr_some_u64(check_new.accepted_build("a.b"), 9u64)
+        let check_old: TrustStore = TrustStore.from_state_json(after_nine)?
+        check_old.add_root(old_root.public())
+        assert tr_some_u64(check_old.accepted_build("a.b"), 9u64)
+    }
+}
+
+test "trust state snapshots round-trip and reject malformed JSON" {
+    provide { Sodium } {
+        let root = tr_seed_key(1u8)?
+        let release = tr_seed_key(2u8)?
+        let apps: Vec<str> = ["*"]
+        let cert = tr_cert(root, release, apps, 0u64, std.u64.MAX)
+        let bytes = tr_package(tr_spec("a.b", 5u64), release, cert)
+        let store = tr_store(root.public())
+        store.update_revocations(revoke(root, 7u64, [], []))?
+        store.accept(store.verify_format1(bytes.view_of(), "bc-1")?)?
+        let state: str = TrustStore.to_state_json(store)
+        assert state.contains("\"revocations\"")
+        assert state.contains("\"buildsByRoot\"")
+        let back: TrustStore = TrustStore.from_state_json(state)?
+        back.add_root(root.public())
+        assert tr_some_u64(back.accepted_build("a.b"), 5u64)
+        // The stored revocation list (sequence 7) still blocks lower lists.
+        let stale = revoke(root, 3u64, [], [])
+        let stale_result: Result<u64, TrustError> = try {
+            let sequence = back.update_revocations(stale)?
+            .Ok(sequence)
+        } catch {
+            error => .Err(error)
+        }
+        assert stale_result.is_err()
+        let .Err(stale_error) = stale_result else { return }
+        assert stale_error is .StaleRevocations { have, .. } && have == 7u64
+
+        // Missing buildsByRoot defaults to empty; unknown fields are ignored.
+        let legacy: TrustStore = TrustStore.from_state_json(
+            "{\"revocations\":null,\"builds\":{\"a.b\":7},\"future\":true}",
+        )?
+        assert tr_some_u64(legacy.accepted_build("a.b"), 7u64)
+
+        for bad in [
+            "not json",
+            "",
+            "[]",
+            "{\"revocations\":null}",
+            "{\"revocations\":null,\"builds\":[]}",
+            "{\"revocations\":null,\"builds\":{\"a.b\":-1}}",
+            "{\"revocations\":{},\"builds\":{}}",
+            "{\"revocations\":null,\"builds\":{},\"buildsByRoot\":{\"a.b\":[]}}",
+        ] {
+            let result: Result<TrustStore, TrustError> = try {
+                let store_value = TrustStore.from_state_json(bad)?
+                .Ok(store_value)
+            } catch {
+                error => .Err(error)
+            }
+            assert result.is_err()
+        }
+    }
+}

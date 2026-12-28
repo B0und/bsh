@@ -1,0 +1,977 @@
+/// CSS effects decoding: shadows, gradients, filters and outlines.
+namespace bsh.render
+
+// --- Shadows ---------------------------------------------------------------
+
+priv fn fx_shadow_object(value: StyleValue, allow_spread: bool, allow_inset: bool) -> Option<BoxShadow> {
+    let fields = match value {
+        .Object(fs) => fs
+        _ => return .None
+    }
+    let shadow = BoxShadow {}
+    let seen_x = false
+    let seen_y = false
+    let seen_blur = false
+    let seen_spread = false
+    let seen_color = false
+    let seen_inset = false
+    for field in fields {
+        let v = field.value.clone()
+        if field.key == "x" {
+            if seen_x { return .None }
+            seen_x = true
+            shadow.offset_x = bsh.geometry.px(style_f32_from_value(v)?)
+        } else if field.key == "y" {
+            if seen_y { return .None }
+            seen_y = true
+            shadow.offset_y = bsh.geometry.px(style_f32_from_value(v)?)
+        } else if field.key == "blur" {
+            if seen_blur { return .None }
+            seen_blur = true
+            let n = style_f32_from_value(v)?
+            if n < 0.0 { return .None }
+            shadow.blur = bsh.geometry.px(n)
+        } else if field.key == "spread" {
+            if !allow_spread || seen_spread { return .None }
+            seen_spread = true
+            shadow.spread = bsh.geometry.px(style_f32_from_value(v)?)
+        } else if field.key == "color" {
+            if seen_color { return .None }
+            seen_color = true
+            match v {
+                .Text(s) => {
+                    if s.trim().eq_ignore_ascii_case("currentcolor") {
+                        shadow.color = .None
+                    } else {
+                        shadow.color = .Some(style_parse_color(s)?)
+                    }
+                }
+                .Null => shadow.color = .None,
+                _ => return .None
+            }
+        } else if field.key == "inset" {
+            if !allow_inset || seen_inset { return .None }
+            seen_inset = true
+            match v {
+                .Bool(b) => shadow.inset = b
+                .Null => shadow.inset = false
+                _ => return .None
+            }
+        } else {
+            return .None
+        }
+    }
+    if !seen_x || !seen_y { return .None }
+    .Some(shadow)
+}
+
+priv fn fx_shadow_layer(raw: str, allow_inset_spread: bool) -> Option<BoxShadow> {
+    let shadow = BoxShadow {}
+    let inset = false
+    let color_seen = false
+    let lengths: Vec<f32> = []
+    for word in style_words(raw) {
+        if word == "inset" {
+            if !allow_inset_spread || inset { return .None }
+            inset = true
+            shadow.inset = true
+        } else {
+            match style_css_length(word) {
+                .Some(l) => lengths.push(l),
+                .None => {
+                    if color_seen { return .None }
+                    if word.eq_ignore_ascii_case("currentcolor") {
+                        shadow.color = .None
+                        color_seen = true
+                    } else {
+                        let c = match style_parse_color(word) {
+                            .Some(c) => c
+                            .None => return .None
+                        }
+                        shadow.color = .Some(c)
+                        color_seen = true
+                    }
+                }
+            }
+        }
+    }
+    if lengths.len() == 2u64 {
+        shadow.offset_x = bsh.geometry.px(lengths[0])
+        shadow.offset_y = bsh.geometry.px(lengths[1])
+    } else if lengths.len() == 3u64 {
+        if lengths[2] < 0.0 { return .None }
+        shadow.offset_x = bsh.geometry.px(lengths[0])
+        shadow.offset_y = bsh.geometry.px(lengths[1])
+        shadow.blur = bsh.geometry.px(lengths[2])
+    } else if lengths.len() == 4u64 && allow_inset_spread {
+        if lengths[2] < 0.0 { return .None }
+        shadow.offset_x = bsh.geometry.px(lengths[0])
+        shadow.offset_y = bsh.geometry.px(lengths[1])
+        shadow.blur = bsh.geometry.px(lengths[2])
+        shadow.spread = bsh.geometry.px(lengths[3])
+    } else {
+        return .None
+    }
+    .Some(shadow)
+}
+
+priv fn fx_parse_box_shadows(value: StyleValue) -> Option<Vec<BoxShadow>> {
+    match value {
+        .Null => .Some([]),
+        .Text(s) => fx_box_shadows_string(s),
+        .List(items) => {
+            let out: Vec<BoxShadow> = []
+            for item in items {
+                let layer = fx_shadow_object(item, true, true)?
+                out.push(layer)
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+priv fn fx_box_shadows_string(raw: str) -> Option<Vec<BoxShadow>> {
+    let s = raw.trim()
+    if s.is_empty() || s == "none" { return .Some([]) }
+    let out: Vec<BoxShadow> = []
+    for part in style_split_top(s, ',') {
+        if part.is_empty() { return .None }
+        out.push(fx_shadow_layer(part, true)?)
+    }
+    .Some(out)
+}
+
+priv fn fx_parse_text_shadows(value: StyleValue) -> Option<Option<TextShadow>> {
+    match value {
+        .Null => .Some(.None),
+        .Text(s) => {
+            let layers = match fx_text_shadows_string(s) {
+                .Some(v) => v
+                .None => return .None
+            }
+            .Some(fx_widest_text_shadow(layers))
+        }
+        .List(items) => {
+            let layers: Vec<TextShadow> = []
+            for item in items {
+                let layer = fx_shadow_object(item, false, false)?
+                layers.push(TextShadow {
+                    color: layer.color,
+                    offset_x: layer.offset_x,
+                    offset_y: layer.offset_y,
+                    blur: layer.blur,
+                })
+            }
+            .Some(fx_widest_text_shadow(layers))
+        }
+        _ => .None
+    }
+}
+
+priv fn fx_text_shadows_string(raw: str) -> Option<Vec<TextShadow>> {
+    let s = raw.trim()
+    if s.is_empty() || s == "none" { return .Some([]) }
+    let out: Vec<TextShadow> = []
+    for part in style_split_top(s, ',') {
+        if part.is_empty() { return .None }
+        let layer = fx_shadow_layer(part, false)?
+        out.push(TextShadow {
+            color: layer.color,
+            offset_x: layer.offset_x,
+            offset_y: layer.offset_y,
+            blur: layer.blur,
+        })
+    }
+    .Some(out)
+}
+
+priv fn fx_widest_text_shadow(layers: Vec<TextShadow>) -> Option<TextShadow> {
+    let best: Option<TextShadow> = .None
+    let best_radius = 0.0
+    for layer in layers {
+        if best is .None || layer.blur.value >= best_radius {
+            best = .Some(layer)
+            best_radius = layer.blur.value
+        }
+    }
+    best
+}
+
+// --- Filters ---------------------------------------------------------------
+
+priv fn fx_amount(raw: str) -> Option<f32> {
+    let t = raw.trim()
+    if t.ends_with("%") {
+        let n = match style_number_f32(t[0..t.len() - 1u64]) {
+            .Some(v) => v
+            .None => return .None
+        }
+        .Some(n / 100.0)
+    } else {
+        style_number_f32(t)
+    }
+}
+
+priv fn fx_filter_factor(arg: str, default: f32) -> Option<f32> {
+    if arg.is_empty() { return .Some(default) }
+    let n = fx_amount(arg)?
+    if !std.f32.is_finite(n) || n < 0.0 { return .None }
+    .Some(n)
+}
+
+priv fn fx_filter_one(word: str) -> Option<Filter> {
+    let s = word.trim()
+    let open = style_find_byte(s, '(') ?? return .None
+    if !s.ends_with(")") { return .None }
+    let close = s.len() - 1u64
+    if open >= close { return .None }
+    let name = s[0..open]
+    let arg = s[open + 1u64..close].trim()
+    if name == "blur" {
+        if arg.is_empty() { return .Some(Filter.Blur(bsh.geometry.px(0.0))) }
+        let n = match style_css_length(arg) {
+            .Some(v) => v
+            .None => return .None
+        }
+        if !std.f32.is_finite(n) || n < 0.0 { return .None }
+        return .Some(Filter.Blur(bsh.geometry.px(n)))
+    }
+    if name == "brightness" { return .Some(Filter.Brightness(fx_filter_factor(arg, 1.0)?)) }
+    if name == "contrast" { return .Some(Filter.Contrast(fx_filter_factor(arg, 1.0)?)) }
+    if name == "grayscale" { return .Some(Filter.Grayscale(std.f32.min(fx_filter_factor(arg, 1.0)?, 1.0))) }
+    if name == "invert" { return .Some(Filter.Invert(std.f32.min(fx_filter_factor(arg, 1.0)?, 1.0))) }
+    if name == "opacity" { return .Some(Filter.Opacity(std.f32.min(fx_filter_factor(arg, 1.0)?, 1.0))) }
+    if name == "saturate" { return .Some(Filter.Saturate(fx_filter_factor(arg, 1.0)?)) }
+    if name == "sepia" { return .Some(Filter.Sepia(std.f32.min(fx_filter_factor(arg, 1.0)?, 1.0))) }
+    if name == "hue-rotate" {
+        if arg.is_empty() { return .Some(Filter.HueRotate(bsh.geometry.deg(0.0))) }
+        let a = match style_angle_deg(arg) {
+            .Some(v) => v
+            .None => return .None
+        }
+        if !std.f32.is_finite(a) { return .None }
+        return .Some(Filter.HueRotate(bsh.geometry.deg(a)))
+    }
+    if name == "drop-shadow" {
+        let layer = fx_shadow_layer(arg, false)?
+        return .Some(Filter.DropShadow(BoxShadow {
+            offset_x: layer.offset_x,
+            offset_y: layer.offset_y,
+            blur: layer.blur,
+            spread: bsh.geometry.px(0.0),
+            color: layer.color,
+            inset: false,
+        }))
+    }
+    .None
+}
+
+priv fn fx_parse_filters_string(raw: str) -> Option<Vec<Filter>> {
+    let s = raw.trim()
+    if s.is_empty() || s == "none" { return .Some([]) }
+    let out: Vec<Filter> = []
+    for word in style_words(s) {
+        out.push(fx_filter_one(word)?)
+    }
+    .Some(out)
+}
+
+priv fn fx_parse_filters(value: StyleValue) -> Option<Vec<Filter>> {
+    match value {
+        .Null => .Some([]),
+        .Text(s) => fx_parse_filters_string(s),
+        _ => .None,
+    }
+}
+
+// --- Gradients -------------------------------------------------------------
+
+priv fn fx_starts_number(s: str) -> bool {
+    if s.is_empty() { return false }
+    let b = s.byte(0u64)
+    (b >= '0' && b <= '9') || b == '.' || b == '+' || b == '-'
+}
+
+priv fn fx_definite_nonnegative(l: bsh.geometry.DefiniteLength) -> bool {
+    match l {
+        bsh.geometry.DefiniteLength.Absolute(a) => match a {
+            bsh.geometry.AbsoluteLength.Points(p) => p.value >= 0.0,
+            bsh.geometry.AbsoluteLength.Rems(r) => r.value >= 0.0,
+        }
+        bsh.geometry.DefiniteLength.Fraction(f) => f.value >= 0.0,
+    }
+}
+
+priv fn fx_length_or_percent(raw: str) -> Option<bsh.geometry.DefiniteLength> {
+    let t = raw.trim()
+    if t.ends_with("%") {
+        let n = match style_number_f32(t[0..t.len() - 1u64]) {
+            .Some(v) => v
+            .None => return .None
+        }
+        return .Some(bsh.geometry.DefiniteLength.from_percentage(bsh.geometry.percentage(n / 100.0)))
+    }
+    let n = match style_css_length(t) {
+        .Some(v) => v
+        .None => return .None
+    }
+    .Some(bsh.geometry.DefiniteLength.from_points(bsh.geometry.px(n)))
+}
+
+priv fn fx_stop_position(raw: str, conic: bool) -> Option<bsh.geometry.DefiniteLength> {
+    let s = raw.trim()
+    if s.ends_with("%") {
+        let n = match style_number_f32(s[0..s.len() - 1u64]) {
+            .Some(v) => v
+            .None => return .None
+        }
+        return .Some(bsh.geometry.DefiniteLength.from_percentage(bsh.geometry.percentage(n / 100.0)))
+    }
+    if conic {
+        let a = match style_angle_deg(s) {
+            .Some(v) => v
+            .None => return .None
+        }
+        return .Some(bsh.geometry.DefiniteLength.from_percentage(bsh.geometry.percentage(a / 360.0)))
+    }
+    let l = match style_css_length(s) {
+        .Some(v) => v
+        .None => return .None
+    }
+    if l == 0.0 {
+        .Some(bsh.geometry.DefiniteLength.from_percentage(bsh.geometry.percentage(0.0)))
+    } else {
+        .Some(bsh.geometry.DefiniteLength.from_points(bsh.geometry.px(l)))
+    }
+}
+
+priv fn fx_position_h(raw: str) -> Option<f32> {
+    match raw {
+        "left" => .Some(0.0)
+        "center" => .Some(0.5)
+        "right" => .Some(1.0)
+        p => fx_amount(p)
+    }
+}
+
+priv fn fx_position_v(raw: str) -> Option<f32> {
+    match raw {
+        "top" => .Some(0.0)
+        "center" => .Some(0.5)
+        "bottom" => .Some(1.0)
+        p => fx_amount(p)
+    }
+}
+
+priv fn fx_position(words: [str]) -> Option<(f32, f32)> {
+    let n = words.len()
+    if n == 1u64 {
+        let a = words[0]
+        if a == "top" || a == "bottom" {
+            return .Some((0.5, fx_position_v(a)?))
+        }
+        return .Some((fx_position_h(a)?, 0.5))
+    }
+    if n == 2u64 {
+        let a = words[0]
+        let b = words[1]
+        let a_is_v = a == "top" || a == "bottom" || a == "center"
+        let b_is_h = b == "left" || b == "right" || b == "center"
+        if a_is_v && b_is_h {
+            return .Some((fx_position_h(b)?, fx_position_v(a)?))
+        }
+        return .Some((fx_position_h(a)?, fx_position_v(b)?))
+    }
+    .None
+}
+
+priv fn fx_radial_radii(x: str, second: Option<str>) -> Option<GradientSize> {
+    match second {
+        .Some(y) => {
+            let a = fx_length_or_percent(x)?
+            let b = fx_length_or_percent(y)?
+            if !fx_definite_nonnegative(a) || !fx_definite_nonnegative(b) { return .None }
+            .Some(GradientSize.Radii(a, b))
+        }
+        .None => {
+            let n = match style_css_length(x) {
+                .Some(v) => v
+                .None => return .None
+            }
+            if n < 0.0 || !std.f32.is_finite(n) { return .None }
+            let d = bsh.geometry.DefiniteLength.from_points(bsh.geometry.px(n))
+            .Some(GradientSize.Radii(d, d))
+        }
+    }
+}
+
+priv fn fx_configure_gradient(kind: GradientKind, raw: str) -> Option<GradientKind> {
+    let w = style_words(raw)
+    if w.len() == 0u64 { return .Some(kind) }
+    match kind {
+        .Linear(_) | .LinearCorner(_, _) => {
+            if w[0] == "to" {
+                let h = 0i8
+                let v = 0i8
+                let i = 1u64
+                while i < w.len() {
+                    let side = w[i]
+                    if side == "top" && v == 0i8 {
+                        v = -1i8
+                    } else if side == "bottom" && v == 0i8 {
+                        v = 1i8
+                    } else if side == "left" && h == 0i8 {
+                        h = -1i8
+                    } else if side == "right" && h == 0i8 {
+                        h = 1i8
+                    } else {
+                        return .None
+                    }
+                    i += 1u64
+                }
+                if h == 0i8 && v == 0i8 { return .None }
+                return if h == 0i8 && v == -1i8 {
+                    .Some(GradientKind.Linear(bsh.geometry.deg(0.0)))
+                } else if h == 1i8 && v == 0i8 {
+                    .Some(GradientKind.Linear(bsh.geometry.deg(90.0)))
+                } else if h == 0i8 && v == 1i8 {
+                    .Some(GradientKind.Linear(bsh.geometry.deg(180.0)))
+                } else if h == -1i8 && v == 0i8 {
+                    .Some(GradientKind.Linear(bsh.geometry.deg(270.0)))
+                } else {
+                    .Some(GradientKind.LinearCorner(h > 0i8, v > 0i8))
+                }
+            }
+            if w.len() == 1u64 {
+                let a = match style_angle_deg(w[0]) {
+                    .Some(v) => v
+                    .None => return .None
+                }
+                return .Some(GradientKind.Linear(bsh.geometry.deg(a)))
+            }
+            .None
+        }
+        .Radial(circle, size, x, y) => {
+            let next_circle: Option<bool> = .None
+            let next_size: Option<GradientSize> = .None
+            let next_pos: Option<(f32, f32)> = .None
+            let radii_circle: Option<bool> = .None
+            let i = 0u64
+            while i < w.len() {
+                let word = w[i]
+                i += 1u64
+                if word == "circle" && next_circle is .None {
+                    next_circle = .Some(true)
+                } else if word == "ellipse" && next_circle is .None {
+                    next_circle = .Some(false)
+                } else if word == "closest-side" && next_size is .None {
+                    next_size = .Some(GradientSize.ClosestSide)
+                } else if word == "closest-corner" && next_size is .None {
+                    next_size = .Some(GradientSize.ClosestCorner)
+                } else if word == "farthest-side" && next_size is .None {
+                    next_size = .Some(GradientSize.FarthestSide)
+                } else if word == "farthest-corner" && next_size is .None {
+                    next_size = .Some(GradientSize.FarthestCorner)
+                } else if word == "at" {
+                    let rest = w[i..]
+                    let pos = match fx_position(rest) {
+                        .Some(v) => v
+                        .None => return .None
+                    }
+                    next_pos = .Some(pos)
+                    break
+                } else if next_size is .None && fx_starts_number(word) {
+                    let second: Option<str> = if i < w.len() && fx_starts_number(w[i]) {
+                        .Some(w[i].clone())
+                    } else {
+                        .None
+                    }
+                    let radii = match fx_radial_radii(word, second) {
+                        .Some(v) => v
+                        .None => return .None
+                    }
+                    next_size = .Some(radii)
+                    radii_circle = .Some(second is .None)
+                    if second is .Some(_) { i += 1u64 }
+                } else {
+                    return .None
+                }
+            }
+            let final_circle = match radii_circle {
+                .Some(c) => {
+                    match next_circle {
+                        .Some(nc) => if nc != c { return .None } else { () }
+                        .None => ()
+                    }
+                    c
+                }
+                .None => match next_circle {
+                    .Some(v) => v
+                    .None => circle
+                }
+            }
+            let final_size = match next_size {
+                .Some(v) => v
+                .None => size
+            }
+            let final_x = match next_pos {
+                .Some(p) => bsh.geometry.percentage(p.0)
+                .None => x
+            }
+            let final_y = match next_pos {
+                .Some(p) => bsh.geometry.percentage(p.1)
+                .None => y
+            }
+            .Some(GradientKind.Radial(final_circle, final_size, final_x, final_y))
+        }
+        .Conic(from, x, y) => {
+            let next_from = from
+            let rest_start = 0u64
+            if w[0] == "from" {
+                if w.len() < 2u64 { return .None }
+                let a = match style_angle_deg(w[1]) {
+                    .Some(v) => v
+                    .None => return .None
+                }
+                next_from = bsh.geometry.deg(a)
+                rest_start = 2u64
+            }
+            if rest_start == w.len() {
+                return .Some(GradientKind.Conic(next_from, x, y))
+            }
+            if w[rest_start] != "at" { return .None }
+            let pos = match fx_position(w[rest_start + 1u64..]) {
+                .Some(v) => v
+                .None => return .None
+            }
+            .Some(GradientKind.Conic(next_from, bsh.geometry.percentage(pos.0), bsh.geometry.percentage(pos.1)))
+        }
+    }
+}
+
+priv fn fx_method_space(word: str) -> Option<StyleMixSpace> {
+    if word.eq_ignore_ascii_case("srgb") {
+        .Some(StyleMixSpace.Srgb)
+    } else if word.eq_ignore_ascii_case("srgb-linear") || word.eq_ignore_ascii_case("xyz")
+        || word.eq_ignore_ascii_case("xyz-d65") || word.eq_ignore_ascii_case("xyz-d50") {
+        .Some(StyleMixSpace.SrgbLinear)
+    } else if word.eq_ignore_ascii_case("oklab") {
+        .Some(StyleMixSpace.Oklab)
+    } else if word.eq_ignore_ascii_case("oklch") {
+        .Some(StyleMixSpace.Oklch)
+    } else if word.eq_ignore_ascii_case("hsl") {
+        .Some(StyleMixSpace.Hsl)
+    } else {
+        .None
+    }
+}
+
+priv fn fx_method_hue(word: str) -> Option<StyleHueMethod> {
+    if word.eq_ignore_ascii_case("shorter") {
+        .Some(StyleHueMethod.Shorter)
+    } else if word.eq_ignore_ascii_case("longer") {
+        .Some(StyleHueMethod.Longer)
+    } else if word.eq_ignore_ascii_case("increasing") {
+        .Some(StyleHueMethod.Increasing)
+    } else if word.eq_ignore_ascii_case("decreasing") {
+        .Some(StyleHueMethod.Decreasing)
+    } else {
+        .None
+    }
+}
+
+priv fn fx_join_words(words: Vec<str>) -> str {
+    let out = ""
+    let first = true
+    for w in words {
+        if !first { out.push(" ") }
+        out.push(w)
+        first = false
+    }
+    out
+}
+
+priv fn fx_split_method(raw: str) -> Option<(str, bool, StyleMixSpace, Option<StyleHueMethod>)> {
+    let words = style_words(raw)
+    let at = words.len()
+    let i = 0u64
+    while i < words.len() {
+        if words[i].eq_ignore_ascii_case("in") {
+            at = i
+            break
+        }
+        i += 1u64
+    }
+    if at == words.len() {
+        return .Some((raw.clone(), false, StyleMixSpace.Srgb, .None))
+    }
+    if at + 1u64 >= words.len() { return .None }
+    let space = match fx_method_space(words[at + 1u64].clone()) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let end = at + 2u64
+    let hue: Option<StyleHueMethod> = .None
+    let final_end = end
+    if end < words.len() {
+        let polar = space is .Oklch || space is .Hsl
+        if !polar || end + 1u64 >= words.len()
+            || !words[end + 1u64].eq_ignore_ascii_case("hue") {
+            return .None
+        }
+        hue = match fx_method_hue(words[end].clone()) {
+            .Some(v) => .Some(v)
+            .None => return .None
+        }
+        final_end = end + 2u64
+    }
+    let geometry: Vec<str> = []
+    let j = 0u64
+    while j < words.len() {
+        if j < at || j >= final_end {
+            geometry.push(words[j].clone())
+        }
+        j += 1u64
+    }
+    .Some((fx_join_words(geometry), true, space, hue))
+}
+
+@derive(Copy, Eq)
+priv struct FxInterp {
+    priv space: StyleMixSpace
+    priv hue: Option<StyleHueMethod>
+}
+
+priv fn fx_mix(a: bsh.color.Hsla, b: bsh.color.Hsla, t: f32, method: FxInterp) -> bsh.color.Hsla {
+    let mixed = style_mix_coords(a, b, 1.0 - t, method.space, method.hue)
+    style_from_mix_space(mixed.0, mixed.1, method.space)
+}
+
+priv fn fx_is_legacy_color(raw: str) -> bool {
+    let s = raw.trim()
+    let prefixes = ["oklch(", "oklab(", "lab(", "lch(", "color(", "color-mix("]
+    for p in prefixes {
+        if s.len() >= p.len() && s.is_char_boundary(p.len())
+            && s[0..p.len()].eq_ignore_ascii_case(p) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fx_fraction_pos(pos: Option<bsh.geometry.DefiniteLength>) -> Option<f32> {
+    match pos {
+        .Some(v) => match v {
+            bsh.geometry.DefiniteLength.Fraction(f) => .Some(f.value),
+            _ => .None,
+        },
+        .None => .Some(f32_nan())
+    }
+}
+
+priv fn f32_nan() -> f32 {
+    0.0 / 0.0
+}
+
+priv fn fx_spread_positions(mut stops: Vec<ColorStop>) {
+    let n = stops.len()
+    if n == 0u64 { return }
+    let i = 0u64
+    while i < n {
+        if stops[i].position is .Some(_) {
+            let is_frac = match stops[i].position {
+                .Some(v) => match v {
+                    bsh.geometry.DefiniteLength.Fraction(_) => true
+                    _ => false,
+                },
+                .None => true,
+            }
+            if !is_frac { return }
+        }
+        i += 1u64
+    }
+    if stops[0].position is .None {
+        stops[0].position = .Some(bsh.geometry.DefiniteLength.from_percentage(bsh.geometry.percentage(0.0)))
+    }
+    if stops[n - 1u64].position is .None {
+        stops[n - 1u64].position = .Some(bsh.geometry.DefiniteLength.from_percentage(bsh.geometry.percentage(1.0)))
+    }
+    let max = match stops[0].position {
+        .Some(bsh.geometry.DefiniteLength.Fraction(f)) => f.value,
+        _ => return,
+    }
+    let i = 1u64
+    while i < n {
+        let placed = stops[i].position is .Some(_)
+        if placed {
+            let p = match stops[i].position {
+                .Some(bsh.geometry.DefiniteLength.Fraction(f)) => f.value,
+                _ => return,
+            }
+            if p > max { max = p }
+            stops[i].position = .Some(bsh.geometry.DefiniteLength.from_percentage(bsh.geometry.percentage(max)))
+            i += 1u64
+        } else {
+            let start = i - 1u64
+            let end = i
+            while end < n && stops[end].position is .None {
+                end += 1u64
+            }
+            let end_index = if end < n { end } else { n - 1u64 }
+            let b = match stops[end_index].position {
+                .Some(bsh.geometry.DefiniteLength.Fraction(f)) => f.value,
+                _ => 1.0,
+            }
+            let bmax = if b > max { b } else { max }
+            let j = i
+            while j < end_index {
+                let t = (j - start).to_f32() / (end_index - start).to_f32()
+                let val = max + (bmax - max) * t
+                stops[j].position = .Some(bsh.geometry.DefiniteLength.from_percentage(bsh.geometry.percentage(val)))
+                j += 1u64
+            }
+            i = end_index
+        }
+    }
+}
+
+priv fn fx_abs_points(l: bsh.geometry.AbsoluteLength) -> f32 {
+    match l {
+        bsh.geometry.AbsoluteLength.Points(p) => p.value,
+        bsh.geometry.AbsoluteLength.Rems(r) => r.value * 16.0,
+    }
+}
+
+priv fn fx_at_pos(from: f32, to: f32, t: f32, fraction: bool) -> Option<bsh.geometry.DefiniteLength> {
+    let p = from + (to - from) * t
+    if fraction {
+        .Some(bsh.geometry.DefiniteLength.from_percentage(bsh.geometry.percentage(p)))
+    } else {
+        .Some(bsh.geometry.DefiniteLength.from_points(bsh.geometry.px(p)))
+    }
+}
+
+priv fn fx_subdivide(
+    method: FxInterp,
+    a: bsh.color.Hsla,
+    b: bsh.color.Hsla,
+    lo_t: f32,
+    lo_color: bsh.color.Hsla,
+    hi_t: f32,
+    hi_color: bsh.color.Hsla,
+    depth: u8,
+    min_depth: u8,
+    from: f32,
+    to: f32,
+    fraction: bool,
+    mut out: Vec<ColorStop>,
+) {
+    if depth >= 5u8 { return }
+    let t = (lo_t + hi_t) / 2.0
+    let mid = fx_mix(a, b, t, method)
+    let m = mid.to_rgb()
+    let l = lo_color.to_rgb()
+    let h = hi_color.to_rgb()
+    let off0 = std.f32.abs((m.r * m.a) - (l.r * l.a + h.r * h.a) / 2.0)
+    let off1 = std.f32.abs((m.g * m.a) - (l.g * l.a + h.g * h.a) / 2.0)
+    let off2 = std.f32.abs((m.b * m.a) - (l.b * l.a + h.b * h.a) / 2.0)
+    let off3 = std.f32.abs(m.a - (l.a + h.a) / 2.0)
+    let off = std.f32.max(std.f32.max(off0, off1), std.f32.max(off2, off3))
+    if depth >= min_depth && off * 255.0 <= 1.0 { return }
+    fx_subdivide(method, a, b, lo_t, lo_color, t, mid, depth + 1u8, min_depth, from, to, fraction, mut out)
+    out.push(ColorStop { color: mid, position: fx_at_pos(from, to, t, fraction) })
+    fx_subdivide(method, a, b, t, mid, hi_t, hi_color, depth + 1u8, min_depth, from, to, fraction, mut out)
+}
+
+priv fn fx_interpolate_stops(stops_in: Vec<ColorStop>, method: FxInterp) -> Vec<ColorStop> {
+    if method.space is .Srgb && method.hue is .None { return stops_in.clone() }
+    let any = false
+    let i = 0u64
+    while i + 1u64 < stops_in.len() {
+        let a = stops_in[i].color
+        let b = stops_in[i + 1u64].color
+        let longer = method.hue is .Some(StyleHueMethod.Longer)
+        if a != b || (longer && fx_mix(a, b, 0.5, method) != a) {
+            any = true
+            break
+        }
+        i += 1u64
+    }
+    if !any { return stops_in.clone() }
+    let stops = stops_in.clone()
+    fx_spread_positions(mut stops)
+    let out: Vec<ColorStop> = []
+    let i = 0u64
+    while i < stops.len() {
+        out.push(stops[i])
+        if i + 1u64 >= stops.len() { break }
+        let next = stops[i + 1u64]
+        let longer = method.hue is .Some(StyleHueMethod.Longer)
+        let needs = stops[i].color != next.color || (longer && fx_mix(stops[i].color, next.color, 0.5, method) != stops[i].color)
+        if needs {
+            let place: Option<(f32, f32, bool)> = match (stops[i].position, next.position) {
+                (.Some(a), .Some(b)) => match (a, b) {
+                    (bsh.geometry.DefiniteLength.Fraction(fa), bsh.geometry.DefiniteLength.Fraction(fb)) => {
+                        if fb.value > fa.value { .Some((fa.value, fb.value, true)) } else { .None }
+                    }
+                    (bsh.geometry.DefiniteLength.Absolute(aa), bsh.geometry.DefiniteLength.Absolute(ab)) => {
+                        let av = fx_abs_points(aa)
+                        let bv = fx_abs_points(ab)
+                        if bv > av { .Some((av, bv, false)) } else { .None }
+                    }
+                    (bsh.geometry.DefiniteLength.Fraction(fa), bsh.geometry.DefiniteLength.Absolute(ab)) => {
+                        if fa.value == 0.0 {
+                            let bv = fx_abs_points(ab)
+                            if bv > 0.0 { .Some((0.0, bv, false)) } else { .None }
+                        } else { .None }
+                    }
+                    (bsh.geometry.DefiniteLength.Absolute(aa), bsh.geometry.DefiniteLength.Fraction(fb)) => {
+                        if fb.value == 0.0 {
+                            let av = fx_abs_points(aa)
+                            if av < 0.0 { .Some((av, 0.0, false)) } else { .None }
+                        } else { .None }
+                    }
+                },
+                _ => .None,
+            }
+            match place {
+                .Some(p) => {
+                    let polar = method.hue is .Some(_) || method.space is .Oklch || method.space is .Hsl
+                    let min_depth: u8 = if polar { 2u8 } else { 0u8 }
+                    fx_subdivide(method, stops[i].color, next.color, 0.0, stops[i].color,
+                        1.0, next.color, 0u8, min_depth, p.0, p.1, p.2, mut out)
+                }
+                .None => ()
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn fx_gradient_parse(raw: str) -> Option<Gradient> {
+    let s = raw.trim()
+    let open = style_find_byte(s, '(') ?? return .None
+    if !s.ends_with(")") { return .None }
+    let close = s.len() - 1u64
+    if open >= close { return .None }
+    let name = s[0..open].trim()
+    let args = s[open + 1u64..close].clone()
+    let repeating = false
+    let base = name.clone()
+    if name.starts_with("repeating-") {
+        repeating = true
+        base = name[10u64..].clone()
+    }
+    let kind: GradientKind = if base == "linear-gradient" {
+        GradientKind.Linear(bsh.geometry.deg(180.0))
+    } else if base == "radial-gradient" {
+        GradientKind.Radial(false, GradientSize.FarthestCorner,
+            bsh.geometry.percentage(0.5), bsh.geometry.percentage(0.5))
+    } else if base == "conic-gradient" {
+        GradientKind.Conic(bsh.geometry.deg(0.0),
+            bsh.geometry.percentage(0.5), bsh.geometry.percentage(0.5))
+    } else {
+        return .None
+    }
+    let parts = style_split_top(args, ',')
+    let kind_final = kind
+    let start = 0u64
+    let interp = FxInterp { space: StyleMixSpace.Srgb, hue: .None }
+    let explicit = false
+    if parts.len() > 0u64 {
+        let first = parts[0].clone()
+        let split = match fx_split_method(first) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let has_method = split.1
+        if has_method {
+            interp = FxInterp { space: split.2, hue: split.3 }
+            explicit = true
+            kind_final = match fx_configure_gradient(kind_final, split.0) {
+                .Some(k) => k
+                .None => return .None
+            }
+            start = 1u64
+        } else if split.0.trim().len() == 0u64 {
+            start = 1u64
+        } else {
+            match fx_configure_gradient(kind_final, split.0) {
+                .Some(k) => {
+                    kind_final = k
+                    start = 1u64
+                }
+                .None => ()
+            }
+        }
+    }
+    let conic = match kind_final {
+        .Conic(_, _, _) => true
+        _ => false
+    }
+    let stops: Vec<ColorStop> = []
+    let modern = false
+    let i = start
+    while i < parts.len() {
+        let part = parts[i]
+        let w = style_words(part)
+        if w.len() == 0u64 { return .None }
+        let color_token = w[0].clone()
+        let color = match style_parse_color(color_token) {
+            .Some(c) => c
+            .None => return .None
+        }
+        modern = modern || !fx_is_legacy_color(color_token)
+        if w.len() > 3u64 { return .None }
+        if w.len() == 1u64 {
+            stops.push(ColorStop { color: color, position: .None })
+        } else {
+            let j = 1u64
+            while j < w.len() {
+                let pos = match fx_stop_position(w[j].clone(), conic) {
+                    .Some(v) => v
+                    .None => return .None
+                }
+                stops.push(ColorStop { color: color, position: .Some(pos) })
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+    if stops.len() == 0u64 { return .None }
+    let single = stops.len() == 1u64
+    if single {
+        stops.push(stops[0])
+    }
+    if !explicit && modern {
+        interp = FxInterp { space: StyleMixSpace.Oklab, hue: .None }
+    }
+    let final_stops: Vec<ColorStop> = if single { stops } else { fx_interpolate_stops(stops, interp) }
+    .Some(Gradient { kind: kind_final, stops: final_stops, repeating: repeating })
+}
+
+priv fn fx_parse_gradients(value: StyleValue) -> Option<Vec<Gradient>> {
+    match value {
+        .Null => .Some([]),
+        .Text(s) => {
+            let raw = s.trim()
+            if raw.is_empty() || raw == "none" { return .Some([]) }
+            let out: Vec<Gradient> = []
+            for part in style_split_top(raw, ',') {
+                if part.is_empty() { return .None }
+                out.push(fx_gradient_parse(part)?)
+            }
+            .Some(out)
+        }
+        _ => .None,
+    }
+}
+
+priv fn style_f32_from_value(v: StyleValue) -> Option<f32> {
+    match v {
+        .Number(n) => style_f32(n),
+        _ => .None,
+    }
+}

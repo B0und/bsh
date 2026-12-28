@@ -63,8 +63,7 @@ priv struct OldState {
 priv struct OldText {
     priv content: str
     priv spans: Vec<Span>
-    priv was_block: bool
-    priv has_children: bool
+    priv own: str
 }
 
 priv struct ApplyState {
@@ -74,6 +73,7 @@ priv struct ApplyState {
     priv old_states: Map<u32, OldState>
     priv fresh: Map<u32, bool>
     priv created_this: Map<u32, bool>
+    priv direct_text: Map<u32, bool>
 }
 
 pub fn Tree.commit(
@@ -92,17 +92,16 @@ pub fn Tree.commit(
         old_states: Map.new(),
         fresh: Map.new(),
         created_this: Map.new(),
+        direct_text: Map.new(),
     }
     renderer_apply_ops(mut tree, ops, mut st)?
-    renderer_fold_all_text(mut tree, old_text, st.attached)
+    renderer_fold_all_text(mut tree, old_text, st.attached, st.direct_text)
     tree.layout(viewport)
     renderer_emit_rest(
         mut tree,
         mut st,
-        old_attached,
         old_frames,
         old_text,
-        old_len,
     )
     renderer_finalize_frames(mut tree, st, old_frames)
     Batch { items: move st.items }
@@ -638,6 +637,70 @@ priv fn renderer_old_frames(
     out
 }
 
+priv fn renderer_spans_content(spans: Vec<Span>) -> str {
+    let out = ""
+    let i = 0u64
+    while i < spans.len() {
+        out.push(spans[i].text)
+        i += 1
+    }
+    out
+}
+
+/// The text a live node contributed before this commit's ops: literals hold
+/// their raw text; a nested text holds its own direct text plus its children.
+/// A folded block already holds its whole flattened text.
+priv fn renderer_old_rendered(tree: Tree, id: u32, depth: u32) -> str {
+    if depth > RENDERER_MAX_DEPTH {
+        return ""
+    }
+    let idx = id.to_u64()
+    if idx >= tree.nodes.len() || !tree.nodes[idx].live {
+        return ""
+    }
+    let kind = tree.nodes[idx].kind
+    if kind == .Literal {
+        return tree.nodes[idx].content.clone()
+    }
+    if kind != .Text {
+        return ""
+    }
+    let parent = tree.nodes[idx].parent
+    let is_block = if parent == 0u32 {
+        true
+    } else {
+        let pi = parent.to_u64()
+        !(pi < tree.nodes.len()
+            && tree.nodes[pi].live
+            && tree.nodes[pi].kind == .Text)
+    }
+    if is_block
+        && tree.nodes[idx].children.len() > 0
+        && tree.nodes[idx].spans.len() > 0
+    {
+        let joined = renderer_spans_content(tree.nodes[idx].spans)
+        if joined == tree.nodes[idx].content {
+            return tree.nodes[idx].content.clone()
+        }
+    }
+    let out = tree.nodes[idx].content.clone()
+    let kids = tree.nodes[idx].children
+    let i = 0u64
+    while i < kids.len() {
+        let child = kids[i]
+        let ci = child.to_u64()
+        if ci < tree.nodes.len() && tree.nodes[ci].live {
+            let ck = tree.nodes[ci].kind
+            if ck == .Text || ck == .Literal {
+                let inner = renderer_old_rendered(tree, child, depth + 1u32)
+                out.push(inner)
+            }
+        }
+        i += 1
+    }
+    out
+}
+
 priv fn renderer_capture_old_text(tree: Tree) -> Map<u32, OldText> {
     let old: Map<u32, OldText> = Map.new()
     let i = 0u64
@@ -657,11 +720,38 @@ priv fn renderer_capture_old_text(tree: Tree) -> Map<u32, OldText> {
                     true
                 }
             }
+            let content = tree.nodes[i].content.clone()
+            let has_children = tree.nodes[i].children.len() > 0
+            let own = content.clone()
+            if was_block
+                && has_children
+                && tree.nodes[i].spans.len() > 0
+                && renderer_spans_content(tree.nodes[i].spans) == content
+            {
+                let kids = tree.nodes[i].children
+                let rendered = ""
+                let k = 0u64
+                while k < kids.len() {
+                    let child = kids[k]
+                    let ci = child.to_u64()
+                    if ci < tree.nodes.len() && tree.nodes[ci].live {
+                        let ck = tree.nodes[ci].kind
+                        if ck == .Text || ck == .Literal {
+                            let inner = renderer_old_rendered(tree, child, 1u32)
+                            rendered.push(inner)
+                        }
+                    }
+                    k += 1
+                }
+                if rendered.len() <= content.len() && content.ends_with(rendered) {
+                    let end = content.len() - rendered.len()
+                    own = content[0..end].clone()
+                }
+            }
             let entry = OldText {
-                content: tree.nodes[i].content.clone(),
+                content: content,
                 spans: tree.nodes[i].spans.clone(),
-                was_block: was_block,
-                has_children: tree.nodes[i].children.len() > 0,
+                own: move own,
             }
             old.insert(i.to_u32(), move entry)
         }
@@ -791,6 +881,8 @@ priv fn renderer_apply_ops(
                 }
                 let value = text.clone()
                 tree.nodes[id].content = move value
+                tree.nodes[id].spans.clear()
+                st.direct_text.insert(id, true)
             }
             .Press(id, value) => {
                 renderer_capture_old(mut tree, mut st, id)
@@ -1078,6 +1170,7 @@ priv fn renderer_append_spans(mut out: Vec<Span>, spans: Vec<Span>) {
 priv fn renderer_fold_text(
     tree: Tree,
     old_text: Map<u32, OldText>,
+    direct: Map<u32, bool>,
     id: u32,
     inherited: Font,
 ) -> Vec<Span> {
@@ -1091,27 +1184,16 @@ priv fn renderer_fold_text(
     if kind != .Text {
         return out
     }
-    let child_count = tree.nodes[id].children.len()
-    let use_own = true
-    if child_count == 0 {
-        use_own = true
+    let own = if direct.lookup(id) is .Some(true) {
+        tree.nodes[id].content.clone()
     } else {
         match old_text.lookup(id) {
-            .Some(old) => {
-                if old.was_block && old.has_children {
-                    use_own = tree.nodes[id].content != old.content
-                } else {
-                    use_own = true
-                }
-            }
-            .None => {
-                use_own = true
-            }
+            .Some(old) => old.own.clone(),
+            .None => tree.nodes[id].content.clone(),
         }
     }
-    if use_own {
-        renderer_push_span(mut out, tree.nodes[id].content, font)
-    }
+    renderer_push_span(mut out, own, font)
+    let child_count = tree.nodes[id].children.len()
     let i = 0u64
     while i < child_count {
         let child = tree.nodes[id].children[i]
@@ -1122,6 +1204,7 @@ priv fn renderer_fold_text(
                 let inner = renderer_fold_text(
                     tree,
                     old_text,
+                    direct,
                     child,
                     font,
                 )
@@ -1134,7 +1217,10 @@ priv fn renderer_fold_text(
 }
 
 priv fn renderer_fold_all_text(
-    mut tree: Tree, old_text: Map<u32, OldText>, attached: Vec<bool>,
+    mut tree: Tree,
+    old_text: Map<u32, OldText>,
+    attached: Vec<bool>,
+    direct: Map<u32, bool>,
 ) {
     let i = 0u64
     while i < tree.nodes.len() {
@@ -1157,7 +1243,13 @@ priv fn renderer_fold_all_text(
             }
             if is_block {
                 let id = i.to_u32()
-                let spans = renderer_fold_text(tree, old_text, id, Font {})
+                let spans = renderer_fold_text(
+                    tree,
+                    old_text,
+                    direct,
+                    id,
+                    Font {},
+                )
                 let content = ""
                 let j = 0u64
                 while j < spans.len() {
@@ -1199,161 +1291,148 @@ priv fn renderer_attached_order(tree: Tree) -> Vec<u32> {
     out
 }
 
-priv fn renderer_style_is_default(style: Style) -> bool {
-    let default_style: Style = Style {}
-    style == default_style
+priv fn renderer_view_style_is_default(style: Style) -> bool {
+    let default_paint: Paint = Paint {}
+    style.paint == default_paint
+}
+
+priv fn renderer_view_style_changed(old: Style, new: Style) -> bool {
+    old.paint != new.paint
+}
+
+priv fn renderer_emit_new_props(tree: Tree, mut st: ApplyState, id: u32) {
+    if !renderer_view_style_is_default(tree.nodes[id].style) {
+        let style = tree.nodes[id].style.clone()
+        renderer_emit(mut st, .Style {
+            id: id,
+            style: move style,
+        })
+    }
+    if tree.nodes[id].on_press {
+        renderer_emit(mut st, .Press {
+            id: id,
+            on_press: true,
+        })
+    }
+    if tree.nodes[id].test_id.len() > 0 {
+        let value = tree.nodes[id].test_id.clone()
+        renderer_emit(mut st, .TestId {
+            id: id,
+            test_id: move value,
+        })
+    }
+    if tree.nodes[id].label.len() > 0 {
+        let value = tree.nodes[id].label.clone()
+        renderer_emit(mut st, .Label {
+            id: id,
+            label: move value,
+        })
+    }
+    if tree.nodes[id].max_lines > 0 {
+        renderer_emit(mut st, .MaxLines {
+            id: id,
+            max_lines: tree.nodes[id].max_lines,
+        })
+    }
+    if tree.nodes[id].pointer_events != .Auto {
+        renderer_emit(mut st, .Pointer {
+            id: id,
+            pointer_events: tree.nodes[id].pointer_events,
+        })
+    }
+}
+
+priv fn renderer_emit_changed_props(
+    tree: Tree, mut st: ApplyState, id: u32, old: OldState,
+) {
+    if renderer_view_style_changed(old.style, tree.nodes[id].style) {
+        let style = tree.nodes[id].style.clone()
+        renderer_emit(mut st, .Style {
+            id: id,
+            style: move style,
+        })
+    }
+    if tree.nodes[id].on_press != old.on_press {
+        renderer_emit(mut st, .Press {
+            id: id,
+            on_press: tree.nodes[id].on_press,
+        })
+    }
+    if tree.nodes[id].test_id != old.test_id {
+        let value = tree.nodes[id].test_id.clone()
+        renderer_emit(mut st, .TestId {
+            id: id,
+            test_id: move value,
+        })
+    }
+    if tree.nodes[id].label != old.label {
+        let value = tree.nodes[id].label.clone()
+        renderer_emit(mut st, .Label {
+            id: id,
+            label: move value,
+        })
+    }
+    if tree.nodes[id].max_lines != old.max_lines {
+        renderer_emit(mut st, .MaxLines {
+            id: id,
+            max_lines: tree.nodes[id].max_lines,
+        })
+    }
+    if tree.nodes[id].pointer_events != old.pointer_events {
+        renderer_emit(mut st, .Pointer {
+            id: id,
+            pointer_events: tree.nodes[id].pointer_events,
+        })
+    }
 }
 
 priv fn renderer_emit_rest(
     mut tree: Tree,
     mut st: ApplyState,
-    old_attached: Vec<bool>,
     old_frames: Vec<bsh.geometry.Bounds>,
     old_text: Map<u32, OldText>,
-    old_len: u64,
 ) {
     let order = renderer_attached_order(tree)
     let i = 0u64
     while i < order.len() {
         let id = order[i]
-        let idx = id.to_u64()
-        if !renderer_is_native(tree, id) {
-            i += 1u64
-            continue
-        }
-        let is_new = st.created_this.lookup(id) is .Some(true)
-        let was_attached = if idx < old_len && idx < old_attached.len() {
-            old_attached[idx]
-        } else {
-            false
-        }
-        if is_new {
-            if !renderer_style_is_default(tree.nodes[id].style) {
-                let style = tree.nodes[id].style.clone()
-                renderer_emit(mut st, .Style {
-                    id: id,
-                    style: move style,
-                })
-            }
-            if tree.nodes[id].on_press {
-                renderer_emit(mut st, .Press {
-                    id: id,
-                    on_press: true,
-                })
-            }
-            if tree.nodes[id].test_id.len() > 0 {
-                let value = tree.nodes[id].test_id.clone()
-                renderer_emit(mut st, .TestId {
-                    id: id,
-                    test_id: move value,
-                })
-            }
-            if tree.nodes[id].label.len() > 0 {
-                let value = tree.nodes[id].label.clone()
-                renderer_emit(mut st, .Label {
-                    id: id,
-                    label: move value,
-                })
-            }
-            if tree.nodes[id].max_lines > 0 {
-                renderer_emit(mut st, .MaxLines {
-                    id: id,
-                    max_lines: tree.nodes[id].max_lines,
-                })
-            }
-            if tree.nodes[id].pointer_events != .Auto {
-                renderer_emit(mut st, .Pointer {
-                    id: id,
-                    pointer_events: tree.nodes[id].pointer_events,
-                })
-            }
-        } else if !was_attached {
-            if !renderer_style_is_default(tree.nodes[id].style) {
-                let style = tree.nodes[id].style.clone()
-                renderer_emit(mut st, .Style {
-                    id: id,
-                    style: move style,
-                })
-            }
-            if tree.nodes[id].on_press {
-                renderer_emit(mut st, .Press {
-                    id: id,
-                    on_press: true,
-                })
-            }
-            if tree.nodes[id].test_id.len() > 0 {
-                let test_id = tree.nodes[id].test_id.clone()
-                renderer_emit(mut st, .TestId {
-                    id: id,
-                    test_id: move test_id,
-                })
-            }
-            if tree.nodes[id].label.len() > 0 {
-                let label = tree.nodes[id].label.clone()
-                renderer_emit(mut st, .Label {
-                    id: id,
-                    label: move label,
-                })
-            }
-            if tree.nodes[id].max_lines > 0 {
-                renderer_emit(mut st, .MaxLines {
-                    id: id,
-                    max_lines: tree.nodes[id].max_lines,
-                })
-            }
-            if tree.nodes[id].pointer_events != .Auto {
-                renderer_emit(mut st, .Pointer {
-                    id: id,
-                    pointer_events: tree.nodes[id].pointer_events,
-                })
-            }
-        } else {
-            match st.old_states.lookup(id) {
-                .Some(old) => {
-                    if tree.nodes[id].style != old.style {
-                        let style = tree.nodes[id].style.clone()
-                        renderer_emit(mut st, .Style {
-                            id: id,
-                            style: move style,
-                        })
+        if renderer_is_native(tree, id) {
+            if st.created_this.lookup(id) is .Some(true) {
+                renderer_emit_new_props(tree, mut st, id)
+            } else {
+                match st.old_states.lookup(id) {
+                    .Some(old) => {
+                        renderer_emit_changed_props(tree, mut st, id, old)
                     }
-                    if tree.nodes[id].on_press != old.on_press {
-                        renderer_emit(mut st, .Press {
-                            id: id,
-                            on_press: tree.nodes[id].on_press,
-                        })
-                    }
-                    if tree.nodes[id].test_id != old.test_id {
-                        let value = tree.nodes[id].test_id.clone()
-                        renderer_emit(mut st, .TestId {
-                            id: id,
-                            test_id: move value,
-                        })
-                    }
-                    if tree.nodes[id].label != old.label {
-                        let value = tree.nodes[id].label.clone()
-                        renderer_emit(mut st, .Label {
-                            id: id,
-                            label: move value,
-                        })
-                    }
-                    if tree.nodes[id].max_lines != old.max_lines {
-                        renderer_emit(mut st, .MaxLines {
-                            id: id,
-                            max_lines: tree.nodes[id].max_lines,
-                        })
-                    }
-                    if tree.nodes[id].pointer_events != old.pointer_events {
-                        renderer_emit(mut st, .Pointer {
-                            id: id,
-                            pointer_events: tree.nodes[id].pointer_events,
-                        })
-                    }
+                    .None => ()
                 }
-                .None => ()
             }
         }
         i += 1u64
+    }
+    let d = 2u64
+    while d < tree.nodes.len() {
+        if tree.nodes[d].live {
+            let id = d.to_u32()
+            let created = if d < st.created.len() {
+                st.created[d]
+            } else {
+                false
+            }
+            if created
+                && renderer_is_native(tree, id)
+                && !renderer_attached_value(st, id)
+                && !(st.created_this.lookup(id) is .Some(true))
+            {
+                match st.old_states.lookup(id) {
+                    .Some(old) => {
+                        renderer_emit_changed_props(tree, mut st, id, old)
+                    }
+                    .None => ()
+                }
+            }
+        }
+        d += 1u64
     }
     let f = 0u64
     while f < order.len() {
@@ -1381,24 +1460,33 @@ priv fn renderer_emit_rest(
     let t = 0u64
     while t < order.len() {
         let id = order[t]
-        if renderer_is_native(tree, id) && tree.nodes[id].kind == .Text {
-            let is_new = st.created_this.lookup(id) is .Some(true)
-            let emit = false
-            if is_new {
-                emit = true
-            } else {
-                match old_text.lookup(id) {
-                    .Some(old) => {
-                        if old.content != tree.nodes[id].content
-                            || old.spans != tree.nodes[id].spans
-                        {
-                            emit = true
-                        }
-                    }
-                    .None => {
-                        emit = true
-                    }
+        if renderer_is_native(tree, id)
+            && tree.nodes[id].kind == .Text
+            && st.created_this.lookup(id) is .Some(true)
+        {
+            let content = tree.nodes[id].content.clone()
+            let spans = tree.nodes[id].spans.clone()
+            renderer_emit(mut st, .Text {
+                id: id,
+                content: move content,
+                spans: move spans,
+            })
+        }
+        t += 1u64
+    }
+    let t2 = 0u64
+    while t2 < order.len() {
+        let id = order[t2]
+        if renderer_is_native(tree, id)
+            && tree.nodes[id].kind == .Text
+            && !(st.created_this.lookup(id) is .Some(true))
+        {
+            let emit = match old_text.lookup(id) {
+                .Some(old) => {
+                    old.content != tree.nodes[id].content
+                        || old.spans != tree.nodes[id].spans
                 }
+                .None => true
             }
             if emit {
                 let content = tree.nodes[id].content.clone()
@@ -1410,7 +1498,7 @@ priv fn renderer_emit_rest(
                 })
             }
         }
-        t += 1u64
+        t2 += 1u64
     }
 }
 

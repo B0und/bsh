@@ -1,0 +1,90 @@
+/// Press hit testing over a laid-out renderer tree.
+///
+/// Mirrors the terminal host's press target rules: display:none and
+/// pointerEvents:none subtrees are skipped, clipping views only look inside
+/// their own bounds, children are tested last painted first, and only nodes
+/// that listen to `onPress` become targets. Points are root-local points.
+namespace bsh.tui
+
+/// Whether a node clips pointer input to its own frame.
+priv fn hit_clips(tree: bsh.render.Tree, idx: u64) -> bool {
+    if tree.nodes[idx].style.paint.clip {
+        return true
+    }
+    match tree.nodes[idx].kind {
+        .Scroll | .Image | .Input => true
+        _ => false,
+    }
+}
+
+priv fn hit_node(
+    tree: bsh.render.Tree,
+    id: u32,
+    x: f32,
+    y: f32,
+    depth: u64,
+) -> u32 {
+    if depth > 512u64 {
+        return 0u32
+    }
+    let idx = id.to_u64()
+    if idx == 0u64 || idx >= tree.nodes.len() {
+        return 0u32
+    }
+    let node = tree.nodes[idx]
+    if !node.live {
+        return 0u32
+    }
+    if node.style.display is .None {
+        return 0u32
+    }
+    let pe = node.pointer_events
+    if pe is .None {
+        return 0u32
+    }
+    let frame = node.frame
+    let inside = x >= 0.0
+        && y >= 0.0
+        && x < frame.size.width
+        && y < frame.size.height
+    if hit_clips(tree, idx) && !inside {
+        return 0u32
+    }
+    if !(pe is .BoxOnly) {
+        let i = node.children.len()
+        while i > 0u64 {
+            i -= 1u64
+            let child = node.children[i]
+            let cidx = child.to_u64()
+            if cidx < tree.nodes.len()
+                && tree.nodes[cidx].live
+                && tree.nodes[cidx].parent == id
+            {
+                let child_frame = tree.nodes[cidx].frame
+                let hit = hit_node(
+                    tree,
+                    child,
+                    x - child_frame.origin.x,
+                    y - child_frame.origin.y,
+                    depth + 1u64,
+                )
+                if hit != 0u32 {
+                    return hit
+                }
+            }
+        }
+    }
+    if node.on_press && !(pe is .BoxNone) && inside {
+        return id
+    }
+    0u32
+}
+
+/// The innermost pressable node under `(x, y)` in root-local points, or `0`
+/// when no press listener is hit.
+pub fn press_target_at(tree: bsh.render.Tree, x: f32, y: f32) -> u32 {
+    if tree.nodes.len() <= 1u64 {
+        return 0u32
+    }
+    hit_node(tree, 1u32, x, y, 0u64)
+}

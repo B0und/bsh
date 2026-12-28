@@ -1,0 +1,285 @@
+/// One standalone interactive terminal surface: its own JS engine, cell
+/// grid, diffing terminal, input decoder and clock. No state is shared
+/// between surfaces; every buffer and hit test is bounded by the surface's
+/// cell grid.
+namespace bsh.tui
+
+pub const DEFAULT_COLUMNS: u64 = 80
+pub const DEFAULT_ROWS: u64 = 24
+/// Upper bounds for a terminal-reported grid, protecting cell allocation and
+/// painting from implausible or corrupt winsize values.
+pub const MAX_COLUMNS: u64 = 1000
+pub const MAX_ROWS: u64 = 1000
+
+/// Settings for one surface.
+@derive(Copy, Eq, Show)
+pub struct SurfaceOptions {
+    /// Point size of one terminal cell.
+    pub cells: CellSize = CellSize {}
+    /// Terminal color depth.
+    pub depth: ColorDepth = .TrueColor
+    /// Whether frames are wrapped in synchronized updates.
+    pub synchronized: bool = false
+}
+
+/// Clamp a terminal cell grid. A zero dimension falls back to the default
+/// 80 × 24 grid; non-zero dimensions are bounded to `MAX_COLUMNS` ×
+/// `MAX_ROWS`.
+pub fn clamp_grid(cols: u64, rows: u64) -> (u64, u64) {
+    if cols == 0u64 || rows == 0u64 {
+        return (DEFAULT_COLUMNS, DEFAULT_ROWS)
+    }
+    let bounded_cols = if cols > MAX_COLUMNS { MAX_COLUMNS } else { cols }
+    let bounded_rows = if rows > MAX_ROWS { MAX_ROWS } else { rows }
+    (bounded_cols, bounded_rows)
+}
+
+/// A valid cell size, falling back to the adapter's default 8 × 16 points.
+pub fn valid_cells(cells: CellSize) -> CellSize {
+    match CellSize.new(cells.width, cells.height) {
+        .Some(valid) => valid
+        .None => CellSize {}
+    }
+}
+
+/// One rendered terminal surface.
+pub struct Surface {
+    priv engine: bsh.js.Engine
+    pub cols: u64
+    pub rows: u64
+    pub cells: CellSize
+    pub depth: ColorDepth
+    priv buffer: Buffer
+    priv ansi: AnsiTerminal
+    priv decoder: Decoder
+    priv dirty: bool
+    /// Set when the user asks to leave (Ctrl+C or Ctrl+Q).
+    pub quit: bool
+    /// Frames whose diff wrote terminal bytes.
+    pub frames: u64
+}
+
+/// Creates a surface at `cols` × `rows` with a fresh engine and blank
+/// terminal buffers.
+pub fn Surface.new(
+    cols: u64,
+    rows: u64,
+    options: SurfaceOptions,
+) -> Surface needs { bsh.js.Native } fails { bsh.js.JsError } {
+    let grid = clamp_grid(cols, rows)
+    let width = grid.0
+    let height = grid.1
+    let cells = valid_cells(options.cells)
+    let viewport = bsh.geometry.size(
+        width.to_f32() * cells.width,
+        height.to_f32() * cells.height,
+    )
+    let engine = match try bsh.js.Engine.open(viewport) {
+        .Ok(opened) => opened
+        .Err(err) => fail err,
+    }
+    let ansi_options = AnsiOptions {
+        depth: options.depth
+        synchronized: options.synchronized
+    }
+    Surface {
+        engine: engine
+        cols: width
+        rows: height
+        cells: cells
+        depth: options.depth
+        buffer: Buffer.new(width, height)
+        ansi: AnsiTerminal.new(width, height, ansi_options)
+        decoder: Decoder.new()
+        dirty: true
+        quit: false
+        frames: 0u64
+    }
+}
+
+/// Opens a surface and evaluates the bundle source. On failure the engine is
+/// closed before returning the error.
+pub fn Surface.open(
+    cols: u64,
+    rows: u64,
+    options: SurfaceOptions,
+    source: str,
+) -> Surface needs { bsh.js.Native } fails { bsh.js.JsError } {
+    let surface = match try Surface.new(cols, rows, options) {
+        .Ok(created) => created
+        .Err(err) => fail err,
+    }
+    let evaluated = try surface.eval(source)
+    match evaluated {
+        .Ok(_) => surface
+        .Err(err) => {
+            Surface.close(move surface)
+            fail err
+        }
+    }
+}
+
+/// Closes the surface's JavaScript engine.
+pub fn Surface.close(move surface: Surface) needs { bsh.js.Native } {
+    let Surface { engine, .. } = move surface
+    bsh.js.Engine.close(move engine)
+}
+
+/// Evaluates bundle source, replacing the surface's tree.
+pub fn Surface.eval(mut surface: Surface, source: str) -> bsh.render.Batch needs { bsh.js.Native } fails { bsh.js.JsError } {
+    let batch = match try surface.engine.eval(source) {
+        .Ok(batch) => batch
+        .Err(err) => fail err,
+    }
+    surface.dirty = true
+    batch
+}
+
+/// Resizes the surface grid and viewport, relayouting the tree. Returns
+/// whether the size changed; both dimensions are clamped by `clamp_grid`.
+pub fn Surface.resize(mut surface: Surface, cols: u64, rows: u64) -> bool needs { bsh.js.Native } fails { bsh.js.JsError } {
+    let grid = clamp_grid(cols, rows)
+    if grid.0 == surface.cols && grid.1 == surface.rows {
+        return false
+    }
+    let width = grid.0
+    let height = grid.1
+    let viewport = bsh.geometry.size(
+        width.to_f32() * surface.cells.width,
+        height.to_f32() * surface.cells.height,
+    )
+    let resized = try surface.engine.resize(viewport)
+    match resized {
+        .Ok(_) => {}
+        .Err(err) => fail err,
+    }
+    surface.cols = width
+    surface.rows = height
+    surface.buffer = Buffer.new(width, height)
+    surface.dirty = true
+    true
+}
+
+/// The pressable node at terminal cell `(column, row)`, or `0` when outside
+/// the surface, on empty space, or over a non-pressable view.
+pub fn Surface.press_target_at(surface: Surface, column: u64, row: u64) -> u32 {
+    if column >= surface.cols || row >= surface.rows {
+        return 0u32
+    }
+    let x = (column.to_f32() + 0.5) * surface.cells.width
+    let y = (row.to_f32() + 0.5) * surface.cells.height
+    press_target_at(surface.engine.tree, x, y)
+}
+
+priv fn surface_handle_event(mut surface: Surface, event: Input) -> () needs { bsh.js.Native } fails { bsh.js.JsError } {
+    match event {
+        .Mouse(mouse) => {
+            let is_primary_down = match mouse.kind {
+                .Down(button) => match button {
+                    .Left => true
+                    _ => false
+                }
+                _ => false
+            }
+            if !is_primary_down {
+                return
+            }
+            let target = surface.press_target_at(
+                mouse.column.to_u64(),
+                mouse.row.to_u64(),
+            )
+            if target == 0u32 {
+                return
+            }
+            let pressed = try surface.engine.press(target)
+            match pressed {
+                .Ok(batch) => {
+                    if batch.items.len() > 0u64 {
+                        surface.dirty = true
+                    }
+                }
+                .Err(err) => fail err,
+            }
+        }
+        .Key { key, modifiers, release } => {
+            if !release && modifiers.ctrl && (key == "c" || key == "q") {
+                surface.quit = true
+            }
+        }
+        .KeyRepeat { .. } => {}
+        .Paste(_) => {}
+        .Focus(_) => {}
+    }
+}
+
+/// Feeds terminal input bytes through the streaming decoder, dispatching
+/// presses and recording quit requests. Returns the number of decoded input
+/// events.
+pub fn Surface.feed(mut surface: Surface, bytes: [u8]) -> u64 needs { bsh.js.Native } fails { bsh.js.JsError } {
+    let events = surface.decoder.feed(bytes)
+    let count = events.len()
+    for event in events {
+        surface_handle_event(mut surface, event)?
+    }
+    count
+}
+
+/// Feeds a flush of pending input (for example a lone Escape after a short
+/// timeout).
+pub fn Surface.flush_input(mut surface: Surface) -> u64 needs { bsh.js.Native } fails { bsh.js.JsError } {
+    let events = surface.decoder.flush()
+    let count = events.len()
+    for event in events {
+        surface_handle_event(mut surface, event)?
+    }
+    count
+}
+
+/// Advances the surface clock by `millis`, running timers and animation
+/// frames. Returns whether the tree changed.
+pub fn Surface.tick(mut surface: Surface, millis: u64) -> bool needs { bsh.js.Native } fails { bsh.js.JsError } {
+    let advanced = try surface.engine.advance(millis)
+    match advanced {
+        .Ok(batch) => {
+            if batch.items.len() > 0u64 {
+                surface.dirty = true
+                true
+            } else {
+                false
+            }
+        }
+        .Err(err) => fail err,
+    }
+}
+
+/// Paints the current tree into the surface grid, clipped to the surface,
+/// and returns only the diffed ANSI bytes for changed cells. Unchanged frames
+/// return an empty string. A resize repaints the full new grid.
+pub fn Surface.render(mut surface: Surface) -> str {
+    if !surface.dirty {
+        return ""
+    }
+    surface.buffer.clear()
+    let area = Rect.new(0, 0, surface.cols.to_i64(), surface.rows.to_i64())
+    let options = PaintOptions {
+        cells: surface.cells
+        depth: surface.depth
+    }
+    let _ = surface.buffer.paint_tree(surface.engine.tree, area, options)
+    let bytes = surface.ansi.present(surface.buffer.clone())
+    surface.dirty = false
+    if bytes.len() > 0u64 {
+        surface.frames += 1u64
+    }
+    bytes
+}
+
+/// Whether the surface has changes waiting for `render`.
+pub fn Surface.is_dirty(surface: Surface) -> bool {
+    surface.dirty
+}
+
+/// A copy of the current cell buffer, for assertions and tests.
+pub fn Surface.buffer(surface: Surface) -> Buffer {
+    surface.buffer.clone()
+}

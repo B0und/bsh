@@ -1,0 +1,89 @@
+/// Authenticated package content and the public typed format-1 verification
+/// entry, wired to the format parser's [`VerificationHandoff`] and the trust
+/// checks in `trust.blood`.
+///
+/// A [`VerifiedPackage`] is only returned after the certificate chain,
+/// signing contexts, app scope, validity window, minimum runtime, file
+/// hashes, revocations and rollback floor have all passed. Never load or run
+/// source or bytecode from a raw parse before obtaining one here.
+namespace bsh.package
+
+/// A verified package's identity: what [[TrustStore.accept_receipt]] records
+/// once the embedding app decided to keep the package.
+pub struct PackageReceipt {
+    /// The app.
+    pub app: App
+    /// The package's identity (SHA-256 hex of its raw encoding).
+    pub sha256: str
+    /// The release key's id.
+    pub key_id: str
+    /// The id of the root that certified the release key.
+    pub root_id: str
+}
+
+/// A package whose certificate, signature, hashes and trust checks passed.
+pub struct VerifiedPackage {
+    /// The app.
+    pub app: App
+    /// Its declared capabilities (JSON form), if any.
+    pub capabilities: Option<std.json.Value>
+    /// The bundle's JS source.
+    pub source: str
+    /// Bytecode for this runtime (`None` when compiled for another runtime).
+    pub bytecode: Option<Vec<u8>>
+    /// The source map.
+    pub source_map: Option<str>
+    /// Assets: path and bytes.
+    pub assets: Vec<(str, Vec<u8>)>
+    /// Its identity for revocation: the SHA-256 (hex) of its raw encoding.
+    pub sha256: str
+    /// The release key's id.
+    pub key_id: str
+    /// The id of the root that certified the release key.
+    pub root_id: str
+    /// When it was signed (Unix seconds).
+    pub created_at: u64
+    /// Set when it is an extension, not an app.
+    pub extension: Option<Extension>
+    /// Its requirements of its host (minimum runtime, nshm and parts).
+    pub requirements: Requirements
+    /// What this runtime left unused, as a newer signer wrote it.
+    pub ignored: Vec<str>
+}
+
+/// The receipt accepted by [[TrustStore.accept_receipt]].
+pub fn VerifiedPackage.receipt(package: VerifiedPackage) -> PackageReceipt {
+    PackageReceipt {
+        app: App {
+            id: package.app.id.clone(),
+            name: package.app.name.clone(),
+            version: package.app.version.clone(),
+            build: package.app.build,
+        },
+        sha256: package.sha256.clone(),
+        key_id: package.key_id.clone(),
+        root_id: package.root_id.clone(),
+    }
+}
+
+/// Verifies a format 1 package against the store's roots and
+/// [[RUNTIME_VERSION]], returning authenticated content only after every
+/// required check passes.
+pub fn verify_format1(
+    store: TrustStore,
+    bytes: [u8],
+    bytecode_version: str,
+) -> VerifiedPackage needs { Sodium } fails { TrustError } {
+    TrustStore.verify_format1(store, bytes, bytecode_version)?
+}
+
+/// Verifies a format 1 package and checks every host requirement against
+/// `host` (minimum runtime, linked nshm and runtime parts).
+pub fn verify_format1_for_host(
+    store: TrustStore,
+    bytes: [u8],
+    bytecode_version: str,
+    host: HostProfile,
+) -> VerifiedPackage needs { Sodium } fails { TrustError, Unsatisfied } {
+    TrustStore.verify_format1_for_host(store, bytes, bytecode_version, host)?
+}

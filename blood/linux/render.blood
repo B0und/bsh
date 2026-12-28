@@ -1,73 +1,362 @@
-/// Pure snapshot, style, text-span and press-routing logic for the GTK host.
-/// Nothing here touches GTK or QuickJS, so it runs on the worker or in tests.
+/// Pure incremental UI state, style, text-span and press-routing logic for the
+/// GTK host. Nothing here touches GTK or QuickJS. `UiState.apply_items` consumes
+/// renderer `Mount` deltas so the GTK thread only updates what changed.
 namespace bsh.linux
 
-pub struct RenderStyle {
-    pub display: bsh.render.Display
-    pub wrap: bsh.render.Wrap
-    pub font: bsh.render.Font
-    pub paint: bsh.render.Paint
+pub struct UiNode {
+    pub live: bool = false
+    pub id: u32 = 0u32
+    pub kind: bsh.render.Kind = .View
+    pub parent: u32 = 0u32
+    pub children: Vec<u32> = []
+    pub frame: bsh.geometry.Bounds = bsh.geometry.bounds(bsh.geometry.point(0.0, 0.0), bsh.geometry.size(0.0, 0.0))
+    pub style: bsh.render.Style = bsh.render.Style {}
+    pub pointer_events: bsh.render.PointerEvents = .Auto
+    pub on_press: bool = false
+    pub test_id: str = ""
+    pub label: str = ""
+    pub max_lines: u32 = 0u32
+    pub content: str = ""
+    pub spans: Vec<bsh.render.Span> = []
 }
 
-pub struct RenderRun {
-    pub start: u64
-    pub end: u64
-    pub font: bsh.render.Font
-}
-
-pub struct RenderNode {
-    pub id: u32
-    pub kind: bsh.render.Kind
-    pub parent: u32
-    pub children: Vec<u32>
-    pub frame: bsh.geometry.Bounds
-    pub style: RenderStyle
-    pub pointer_events: bsh.render.PointerEvents
-    pub on_press: bool
-    pub content: str
-    pub runs: Vec<RenderRun>
-    pub max_lines: u32
-}
-
-pub struct Snapshot {
-    pub nodes: Vec<RenderNode>
+pub struct UiState {
+    pub slots: Vec<UiNode>
     pub root: u32
     pub viewport: bsh.geometry.Size
 }
 
-priv fn empty_font() -> bsh.render.Font {
+/// What one `Mount` delta changed. Adapter code uses this to touch only the
+/// affected GTK widget, placement, stylesheet or hit-testing state.
+pub enum UiUpdate {
+    Created { id: u32, kind: bsh.render.Kind }
+    Inserted { parent: u32, child: u32, before: u32, old_parent: u32 }
+    Removed { id: u32, parent: u32 }
+    Deleted { ids: Vec<u32>, parent: u32 }
+    StyleChanged { id: u32, font_changed: bool, wrap_changed: bool }
+    TextChanged { id: u32 }
+    PressChanged { id: u32 }
+    MaxLinesChanged { id: u32 }
+    PointerChanged { id: u32 }
+    TestIdChanged { id: u32 }
+    LabelChanged { id: u32 }
+    FrameChanged { id: u32 }
+    Ignored
+}
+
+/// Native scroll offsets keyed by scroll node id, read lazily from GTK when a
+/// press is hit-tested. The engine has no scroll offset route yet.
+@derive(Copy)
+pub struct ScrollOffset {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+pub fn UiState.new(viewport: bsh.geometry.Size) -> UiState {
+    let slots: Vec<UiNode> = Vec.with_capacity(2u64)
+    slots.push(UiNode {})
+    slots.push(UiNode {
+        live: true
+        id: 1u32
+        kind: .Root
+        frame: bsh.geometry.bounds(bsh.geometry.point(0.0, 0.0), viewport)
+    })
+    UiState { slots: move slots, root: 1u32, viewport }
+}
+
+pub fn UiState.is_live(state: UiState, id: u32) -> bool {
+    let idx = id.to_u64()
+    idx < state.slots.len() && state.slots[idx].live
+}
+
+pub fn UiState.set_viewport(mut state: UiState, viewport: bsh.geometry.Size) {
+    state.viewport = viewport
+    if state.root.to_u64() < state.slots.len() {
+        state.slots[state.root.to_u64()].frame = bsh.geometry.bounds(
+            bsh.geometry.point(0.0, 0.0),
+            viewport,
+        )
+    }
+}
+
+priv fn ui_ensure(mut state: UiState, id: u32) {
+    let need = id.to_u64() + 1u64
+    if state.slots.len() < need {
+        state.slots.reserve(need - state.slots.len())
+        while state.slots.len() < need {
+            state.slots.push(UiNode {})
+        }
+    }
+}
+
+priv fn ui_remove_child(mut state: UiState, parent: u32, child: u32) {
+    let pi = parent.to_u64()
+    if pi >= state.slots.len() || !state.slots[pi].live { return }
+    let kids = state.slots[pi].children.clone()
+    let kept: Vec<u32> = Vec.with_capacity(kids.len())
+    for k in kids {
+        if k != child { kept.push(k) }
+    }
+    state.slots[pi].children = move kept
+}
+
+priv fn ui_contains_child(kids: [u32], child: u32) -> bool {
+    let i = 0u64
+    while i < kids.len() {
+        if kids[i] == child { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn ui_child_index(kids: [u32], child: u32) -> Option<u64> {
+    let i = 0u64
+    while i < kids.len() {
+        if kids[i] == child { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn UiState.apply_items(mut state: UiState, move items: Vec<bsh.render.Mount>) -> Vec<UiUpdate> {
+    let updates: Vec<UiUpdate> = Vec.with_capacity(items.len())
+    for item in move items {
+        let update = state.apply_item(move item)
+        updates.push(move update)
+    }
+    updates
+}
+
+pub fn UiState.apply_item(mut state: UiState, move item: bsh.render.Mount) -> UiUpdate {
+    match move item {
+        .Create { id, kind } => {
+            ui_ensure(mut state, id)
+            let idx = id.to_u64()
+            state.slots[idx] = UiNode {
+                live: true
+                id: id
+                kind: kind
+            }
+            UiUpdate.Created { id: id, kind: kind }
+        }
+        .Insert { parent, child, before } => {
+            ui_ensure(mut state, parent)
+            ui_ensure(mut state, child)
+            let pi = parent.to_u64()
+            let ci = child.to_u64()
+            if !state.slots[pi].live || !state.slots[ci].live {
+                return UiUpdate.Ignored
+            }
+            let old_parent = state.slots[ci].parent
+            if old_parent != 0u32 && old_parent != parent {
+                ui_remove_child(mut state, old_parent, child)
+            } else if old_parent == parent {
+                ui_remove_child(mut state, parent, child)
+            }
+            let mut_kids = state.slots[pi].children.clone()
+            let before_id = match before {
+                .Some(value) => value
+                .None => 0u32
+            }
+            let anchor = 0u32
+            let position: u64 = 0u64
+            if before_id != 0u32 && ui_contains_child(mut_kids, before_id) {
+                anchor = before_id
+                match ui_child_index(mut_kids, before_id) {
+                    .Some(at) => { position = at }
+                    .None => { position = mut_kids.len() }
+                }
+            } else {
+                position = mut_kids.len()
+            }
+            mut_kids.insert(position, child) catch {
+                std.NotFound { .. } => { mut_kids.push(child) }
+            }
+            state.slots[pi].children = move mut_kids
+            state.slots[ci].parent = parent
+            UiUpdate.Inserted { parent: parent, child: child, before: anchor, old_parent: old_parent }
+        }
+        .Remove { id } => {
+            let idx = id.to_u64()
+            if idx >= state.slots.len() || !state.slots[idx].live {
+                return UiUpdate.Ignored
+            }
+            let parent = state.slots[idx].parent
+            if parent != 0u32 { ui_remove_child(mut state, parent, id) }
+            state.slots[idx].parent = 0u32
+            UiUpdate.Removed { id: id, parent: parent }
+        }
+        .Delete { id } => {
+            let idx = id.to_u64()
+            if idx >= state.slots.len() || !state.slots[idx].live {
+                return UiUpdate.Ignored
+            }
+            let parent = state.slots[idx].parent
+            if parent != 0u32 { ui_remove_child(mut state, parent, id) }
+            let ids: Vec<u32> = []
+            let stack: Vec<u32> = [id]
+            while stack.try_pop() is .Some(cur) {
+                let ci = cur.to_u64()
+                if ci >= state.slots.len() || !state.slots[ci].live { continue }
+                ids.push(cur)
+                for child in state.slots[ci].children { stack.push(child) }
+            }
+            for cur in ids {
+                let ci = cur.to_u64()
+                state.slots[ci].live = false
+                state.slots[ci].parent = 0u32
+                state.slots[ci].children = []
+            }
+            UiUpdate.Deleted { ids: move ids, parent: parent }
+        }
+        .Style { id, style } => {
+            let idx = id.to_u64()
+            if idx < state.slots.len() && state.slots[idx].live {
+                let old_font = state.slots[idx].style.font
+                let old_wrap = state.slots[idx].style.wrap
+                state.slots[idx].style = move style
+                let font_changed = old_font != state.slots[idx].style.font
+                let wrap_changed = old_wrap != state.slots[idx].style.wrap
+                UiUpdate.StyleChanged {
+                    id: id
+                    font_changed: font_changed
+                    wrap_changed: wrap_changed
+                }
+            } else {
+                UiUpdate.Ignored
+            }
+        }
+        .Text { id, content, spans } => {
+            let idx = id.to_u64()
+            if idx < state.slots.len() && state.slots[idx].live {
+                state.slots[idx].content = move content
+                state.slots[idx].spans = move spans
+                UiUpdate.TextChanged { id: id }
+            } else {
+                UiUpdate.Ignored
+            }
+        }
+        .Press { id, on_press } => {
+            let idx = id.to_u64()
+            if idx < state.slots.len() && state.slots[idx].live {
+                state.slots[idx].on_press = on_press
+                UiUpdate.PressChanged { id: id }
+            } else {
+                UiUpdate.Ignored
+            }
+        }
+        .MaxLines { id, max_lines } => {
+            let idx = id.to_u64()
+            if idx < state.slots.len() && state.slots[idx].live {
+                state.slots[idx].max_lines = max_lines
+                UiUpdate.MaxLinesChanged { id: id }
+            } else {
+                UiUpdate.Ignored
+            }
+        }
+        .Pointer { id, pointer_events } => {
+            let idx = id.to_u64()
+            if idx < state.slots.len() && state.slots[idx].live {
+                state.slots[idx].pointer_events = pointer_events
+                UiUpdate.PointerChanged { id: id }
+            } else {
+                UiUpdate.Ignored
+            }
+        }
+        .TestId { id, test_id } => {
+            let idx = id.to_u64()
+            if idx < state.slots.len() && state.slots[idx].live {
+                state.slots[idx].test_id = move test_id
+                UiUpdate.TestIdChanged { id: id }
+            } else {
+                UiUpdate.Ignored
+            }
+        }
+        .Label { id, label } => {
+            let idx = id.to_u64()
+            if idx < state.slots.len() && state.slots[idx].live {
+                state.slots[idx].label = move label
+                UiUpdate.LabelChanged { id: id }
+            } else {
+                UiUpdate.Ignored
+            }
+        }
+        .Frame { id, frame } => {
+            let idx = id.to_u64()
+            if idx < state.slots.len() && state.slots[idx].live {
+                state.slots[idx].frame = frame
+                UiUpdate.FrameChanged { id: id }
+            } else {
+                UiUpdate.Ignored
+            }
+        }
+    }
+}
+
+/// Children before their containers, including detached live nodes, so native
+/// widgets can be freed without destroying a still-tracked child.
+pub fn UiState.postorder(state: UiState) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let seen: Map<u32, bool> = Map.new()
+    let i = 0u64
+    while i < state.slots.len() {
+        if state.slots[i].live && state.slots[i].parent == 0u32 {
+            ui_collect_postorder(state, state.slots[i].id, mut out, mut seen)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn ui_collect_postorder(
+    state: UiState,
+    id: u32,
+    mut out: Vec<u32>,
+    mut seen: Map<u32, bool>,
+) {
+    if id == 0u32 || seen.lookup(id).is_some() { return }
+    let idx = id.to_u64()
+    if idx >= state.slots.len() || !state.slots[idx].live { return }
+    seen.insert(id, true)
+    for child in state.slots[idx].children {
+        ui_collect_postorder(state, child, mut out, mut seen)
+    }
+    out.push(id)
+}
+
+fn empty_font() -> bsh.render.Font {
     bsh.render.Font {}
 }
 
-priv fn pick_f32(base: Option<f32>, over: Option<f32>) -> Option<f32> {
+fn pick_f32(base: Option<f32>, over: Option<f32>) -> Option<f32> {
     match over {
         .Some(v) => .Some(v)
         .None => base
     }
 }
 
-priv fn pick_u32(base: Option<u32>, over: Option<u32>) -> Option<u32> {
+fn pick_u32(base: Option<u32>, over: Option<u32>) -> Option<u32> {
     match over {
         .Some(v) => .Some(v)
         .None => base
     }
 }
 
-priv fn pick_color(base: Option<bsh.color.Hsla>, over: Option<bsh.color.Hsla>) -> Option<bsh.color.Hsla> {
+fn pick_color(base: Option<bsh.color.Hsla>, over: Option<bsh.color.Hsla>) -> Option<bsh.color.Hsla> {
     match over {
         .Some(v) => .Some(v)
         .None => base
     }
 }
 
-priv fn pick_bool(base: Option<bool>, over: Option<bool>) -> Option<bool> {
+fn pick_bool(base: Option<bool>, over: Option<bool>) -> Option<bool> {
     match over {
         .Some(v) => .Some(v)
         .None => base
     }
 }
 
-priv fn pick_align(base: Option<bsh.render.TextAlign>, over: Option<bsh.render.TextAlign>) -> Option<bsh.render.TextAlign> {
+fn pick_align(base: Option<bsh.render.TextAlign>, over: Option<bsh.render.TextAlign>) -> Option<bsh.render.TextAlign> {
     match over {
         .Some(v) => .Some(v)
         .None => base
@@ -88,129 +377,30 @@ pub fn merge_font(base: bsh.render.Font, over: bsh.render.Font) -> bsh.render.Fo
     }
 }
 
-/// Build a channel-friendly snapshot from a renderer tree. Node ids stay the
-/// tree slot ids so a host keeps the same native widget across batches. Only
-/// live nodes reachable from root are included, in preorder (parents before
-/// descendants), so disposal can free descendants before their containers.
-pub fn snapshot_tree(tree: bsh.render.Tree, viewport: bsh.geometry.Size) -> Snapshot {
-    let count = tree.nodes.len()
-    let fonts: Vec<Option<bsh.render.Font>> = Vec.with_capacity(count)
-    for _ in 0..count { fonts.push(.None) }
-    let included: Vec<bool> = Vec.filled<bool>(count, false)
-    let parent_out: Vec<u32> = Vec.filled<u32>(count, 0u32)
-    let order: Vec<u32> = []
-    let stack: Vec<(u32, u32)> = []
-    if count > 1u64 && tree.nodes[1].live {
-        stack.push((1u32, 0u32))
+/// Effective font inherited from the node's ancestors and its own style,
+/// matching the renderer's inherited text styling.
+pub fn effective_font(state: UiState, id: u32) -> bsh.render.Font {
+    let chain: Vec<u32> = []
+    let cur = id
+    let guard = 0u64
+    while cur != 0u32 && guard < 65536u64 {
+        let idx = cur.to_u64()
+        if idx >= state.slots.len() || !state.slots[idx].live { break }
+        chain.push(cur)
+        cur = state.slots[idx].parent
+        guard += 1u64
     }
-    while stack.try_pop() is .Some(entry) {
-        let (id, native_parent) = entry
-        let idx = id.to_u64()
-        if idx >= count || !tree.nodes[idx].live { continue }
-        let n = tree.nodes[idx]
-        let base = if n.parent > 0u32 && n.parent.to_u64() < count {
-            match fonts[n.parent.to_u64()] {
-                .Some(f) => f
-                .None => empty_font()
-            }
-        } else {
-            empty_font()
-        }
-        let effective = merge_font(base, n.style.font)
-        fonts[idx] = .Some(effective)
-
-        // Literal nodes and nested Text nodes are folded into their outer
-        // Text label by the renderer; only native views get GTK widgets.
-        let native = true
-        if id != 1u32 {
-            if n.kind is .Literal {
-                native = false
-            } else if n.kind is .Text && n.parent != 0u32 && n.parent.to_u64() < count {
-                let parent_node = tree.nodes[n.parent.to_u64()]
-                if parent_node.live && parent_node.kind is .Text {
-                    native = false
-                }
-            }
-        }
-        let next_parent = native_parent
-        if native {
-            included[idx] = true
-            parent_out[idx] = native_parent
-            order.push(id)
-            next_parent = id
-        }
-        let ci = n.children.len()
-        while ci > 0u64 {
-            ci -= 1u64
-            let child = n.children[ci]
-            stack.push((child, next_parent))
-        }
+    let font = empty_font()
+    let i = chain.len()
+    while i > 0u64 {
+        i -= 1u64
+        let node = state.slots[chain[i].to_u64()]
+        font = merge_font(font, node.style.font)
     }
-
-    let nodes: Vec<RenderNode> = Vec.with_capacity(order.len())
-    for id in order {
-        let idx = id.to_u64()
-        let n = tree.nodes[idx]
-        let effective = match fonts[idx] {
-            .Some(f) => f
-            .None => empty_font()
-        }
-        let content = ""
-        let runs: Vec<RenderRun> = []
-        if n.spans.len() > 0u64 {
-            for span in n.spans {
-                let start = content.len()
-                content.push(span.text)
-                let end = content.len()
-                runs.push(RenderRun { start, end, font: span.font })
-            }
-        } else {
-            content.push(n.content)
-        }
-
-        let children: Vec<u32> = Vec.with_capacity(n.children.len())
-        for child in n.children {
-            let ci = child.to_u64()
-            if ci < count && included[ci] && parent_out[ci] == id {
-                children.push(child)
-            }
-        }
-
-        nodes.push(RenderNode {
-            id
-            kind: n.kind
-            parent: parent_out[idx]
-            children: move children
-            frame: n.frame
-            style: RenderStyle {
-                display: n.style.display
-                wrap: n.style.wrap
-                font: effective
-                paint: n.style.paint
-            }
-            pointer_events: n.pointer_events
-            on_press: n.on_press
-            content: move content
-            runs: move runs
-            max_lines: n.max_lines
-        })
-    }
-    Snapshot { nodes: move nodes, root: 1u32, viewport }
+    font
 }
 
-/// Index in `snapshot.nodes` of the node with stable id `id`, if live.
-pub fn find_node(snapshot: Snapshot, id: u32) -> Option<u32> {
-    for i in 0..snapshot.nodes.len() {
-        if snapshot.nodes[i].id == id { return .Some(i.to_u32()) }
-    }
-    .None
-}
-
-priv fn find_index(snapshot: Snapshot, id: u32) -> Option<u32> {
-    find_node(snapshot, id)
-}
-
-pub fn node_clips(node: RenderNode) -> bool {
+pub fn node_clips(node: UiNode) -> bool {
     if node.style.paint.clip { return true }
     match node.kind {
         .Scroll | .Image | .Input => true
@@ -218,12 +408,16 @@ pub fn node_clips(node: RenderNode) -> bool {
     }
 }
 
-priv fn hit_node(snapshot: Snapshot, id: u32, x: f32, y: f32) -> u32 {
-    let idx = match find_index(snapshot, id) {
-        .Some(i) => i
-        .None => return 0u32
-    }
-    let node = snapshot.nodes[idx.to_u64()]
+fn hit_node(
+    state: UiState,
+    id: u32,
+    x: f32,
+    y: f32,
+    offsets: Map<u32, ScrollOffset>,
+) -> u32 {
+    let idx = id.to_u64()
+    if idx >= state.slots.len() || !state.slots[idx].live { return 0u32 }
+    let node = state.slots[idx]
     if node.style.display is .None { return 0u32 }
     let pe = node.pointer_events
     if pe is .None { return 0u32 }
@@ -231,20 +425,25 @@ priv fn hit_node(snapshot: Snapshot, id: u32, x: f32, y: f32) -> u32 {
         && x < node.frame.size.width && y < node.frame.size.height
     if node_clips(node) && !inside { return 0u32 }
     if !(pe is .BoxOnly) {
+        let offset = if node.kind == .Scroll {
+            match offsets.lookup(id) {
+                .Some(value) => value
+                .None => ScrollOffset {}
+            }
+        } else {
+            ScrollOffset {}
+        }
         let i = node.children.len()
         while i > 0u64 {
             i -= 1u64
             let child_id = node.children[i]
-            match find_index(snapshot, child_id) {
-                .Some(ci) => {
-                    let child = snapshot.nodes[ci.to_u64()]
-                    let child_x = x - child.frame.origin.x
-                    let child_y = y - child.frame.origin.y
-                    let hit = hit_node(snapshot, child_id, child_x, child_y)
-                    if hit != 0u32 { return hit }
-                }
-                .None => {}
-            }
+            let ci = child_id.to_u64()
+            if ci >= state.slots.len() || !state.slots[ci].live { continue }
+            let child = state.slots[ci]
+            let child_x = x - child.frame.origin.x + offset.x
+            let child_y = y - child.frame.origin.y + offset.y
+            let hit = hit_node(state, child_id, child_x, child_y, offsets)
+            if hit != 0u32 { return hit }
         }
     }
     if node.on_press && !(pe is .BoxNone) && inside { return node.id }
@@ -252,8 +451,47 @@ priv fn hit_node(snapshot: Snapshot, id: u32, x: f32, y: f32) -> u32 {
 }
 
 /// Innermost pressable node under a root-local point, or 0 for no target.
-pub fn hit_test_press(snapshot: Snapshot, x: f32, y: f32) -> u32 {
-    hit_node(snapshot, snapshot.root, x, y)
+pub fn hit_test_press(state: UiState, x: f32, y: f32) -> u32 {
+    let offsets: Map<u32, ScrollOffset> = Map.new()
+    hit_node(state, state.root, x, y, offsets)
+}
+
+/// Press hit test with the current native scroll offsets of scroll views.
+pub fn hit_test_press_with(
+    state: UiState,
+    x: f32,
+    y: f32,
+    offsets: Map<u32, ScrollOffset>,
+) -> u32 {
+    hit_node(state, state.root, x, y, offsets)
+}
+
+/// Local content extent of a scroll node's children, clamped to its viewport.
+pub fn content_extent(state: UiState, scroll_id: u32) -> (f32, f32) {
+    let idx = scroll_id.to_u64()
+    if idx >= state.slots.len() || !state.slots[idx].live {
+        return (0.0, 0.0)
+    }
+    let node = state.slots[idx]
+    let mut_w = node.frame.size.width
+    let mut_h = node.frame.size.height
+    let stack: Vec<(u32, f32, f32)> = []
+    for child in node.children { stack.push((child, 0.0, 0.0)) }
+    while stack.try_pop() is .Some(entry) {
+        let (id, ox, oy) = entry
+        let ci = id.to_u64()
+        if ci >= state.slots.len() || !state.slots[ci].live { continue }
+        let child = state.slots[ci]
+        if child.style.display is .None { continue }
+        let x = ox + child.frame.origin.x
+        let y = oy + child.frame.origin.y
+        let right = x + child.frame.size.width
+        let bottom = y + child.frame.size.height
+        if right > mut_w { mut_w = right }
+        if bottom > mut_h { mut_h = bottom }
+        for grand in child.children { stack.push((grand, x, y)) }
+    }
+    (mut_w, mut_h)
 }
 
 pub fn node_class(prefix: str, id: u32) -> str {
@@ -283,70 +521,61 @@ pub fn css_color(c: bsh.color.Hsla) -> str {
     "rgba($r, $g, $b, ${css_num(a)})"
 }
 
-pub fn node_style_css(node: RenderNode, class_name: str) -> str {
-    let css = ".$class_name {"
+pub fn node_style_css(node: UiNode, class_name: str) -> str {
+    let body = ""
     let paint = node.style.paint
     match paint.background {
         .Some(c) => {
-            css.push(" background-color: ")
-            css.push(css_color(c))
-            css.push(";")
+            body.push(" background-color: ")
+            body.push(css_color(c))
+            body.push(";")
         }
         .None => {}
     }
     if paint.radius.value > 0.0 {
-        css.push(" border-radius: ")
-        css.push(css_num(paint.radius.value))
-        css.push("px;")
+        body.push(" border-radius: ")
+        body.push(css_num(paint.radius.value))
+        body.push("px;")
     }
     if paint.border_width.value > 0.0 {
         match paint.border_color {
             .Some(c) => {
-                css.push(" border: ")
-                css.push(css_num(paint.border_width.value))
-                css.push("px solid ")
-                css.push(css_color(c))
-                css.push(";")
+                body.push(" border: ")
+                body.push(css_num(paint.border_width.value))
+                body.push("px solid ")
+                body.push(css_color(c))
+                body.push(";")
             }
             .None => {}
         }
     }
     if paint.opacity < 1.0 {
-        css.push(" opacity: ")
-        css.push(css_num(std.f32.clamp(paint.opacity, 0.0, 1.0)))
-        css.push(";")
+        body.push(" opacity: ")
+        body.push(css_num(std.f32.clamp(paint.opacity, 0.0, 1.0)))
+        body.push(";")
     }
     if node.style.display is .None {
-        css.push(" min-width: 0; min-height: 0;")
+        body.push(" min-width: 0; min-height: 0;")
     }
-    css.push(" }\n")
-    css
+    if body.len() == 0u64 { return "" }
+    ".$class_name {$body }\n"
 }
 
-pub fn snapshot_css(snapshot: Snapshot, prefix: str) -> str {
-    let css = ""
-    for node in snapshot.nodes {
-        let class_name = node_class(prefix, node.id)
-        css.push(node_style_css(node, class_name))
-    }
-    css
-}
-
-priv fn font_size(font: bsh.render.Font) -> f32 {
+fn font_size(font: bsh.render.Font) -> f32 {
     match font.size {
         .Some(v) => if std.f32.is_finite(v) && v > 0.0 { v } else { 16.0 }
         .None => 16.0
     }
 }
 
-priv fn font_weight(font: bsh.render.Font) -> u32 {
+fn font_weight(font: bsh.render.Font) -> u32 {
     match font.weight {
         .Some(w) => std.num.min(std.num.max(w, 1u32), 1000u32)
         .None => 400u32
     }
 }
 
-priv fn font_color(font: bsh.render.Font) -> bsh.color.Hsla {
+fn font_color(font: bsh.render.Font) -> bsh.color.Hsla {
     match font.color {
         .Some(c) => c
         .None => bsh.color.black()
@@ -371,7 +600,7 @@ pub fn align_code(align: Option<bsh.render.TextAlign>) -> u32 {
     }
 }
 
-priv fn run_style(font: bsh.render.Font, start: u64, end: u64) -> SpanStyle {
+fn run_style(font: bsh.render.Font, start: u64, end: u64) -> SpanStyle {
     let fixed = match font.line_height {
         .Some(v) => v
         .None => 0.0
@@ -394,105 +623,163 @@ priv fn run_style(font: bsh.render.Font, start: u64, end: u64) -> SpanStyle {
     }
 }
 
-/// Resolved Pango runs for one text node. The bytes are the node content.
-pub fn label_runs(node: RenderNode) -> Vec<SpanStyle> {
+/// Resolved Pango runs for one text node. The bytes are `node.content`.
+pub fn label_runs(state: UiState, id: u32) -> Vec<SpanStyle> {
     let out: Vec<SpanStyle> = []
+    let idx = id.to_u64()
+    if idx >= state.slots.len() || !state.slots[idx].live { return out }
+    let node = state.slots[idx]
     if node.content.len() == 0u64 { return out }
-    if node.runs.len() > 0u64 {
-        for run in node.runs {
-            let font = merge_font(node.style.font, run.font)
-            let start = std.num.min(run.start, node.content.len())
-            let end = std.num.min(run.end, node.content.len())
-            if end > start { out.push(run_style(font, start, end)) }
+    let base = effective_font(state, id)
+    if node.spans.len() > 0u64 {
+        let offset = 0u64
+        for span in node.spans {
+            let start = offset
+            offset += span.text.len()
+            let end = offset
+            if end > start {
+                let font = merge_font(base, span.font)
+                out.push(run_style(font, start, end))
+            }
         }
     } else {
-        out.push(run_style(node.style.font, 0u64, node.content.len()))
+        out.push(run_style(base, 0u64, node.content.len()))
     }
     out
 }
 
-test "snapshot keeps stable ids, frames, style and inherited font spans" {
-    let tree = bsh.render.Tree.new()
-    let parent_font = bsh.render.Font { size: .Some(18.0), color: .Some(bsh.color.white()) }
-    tree.nodes[1].children.push(2u32)
-    tree.nodes.push(bsh.render.Node {
-        kind: .View
-        parent: 1u32
-        frame: bsh.geometry.bounds(bsh.geometry.point(10.0, 12.0), bsh.geometry.size(80.0, 40.0))
-        style: bsh.render.Style {
-            font: parent_font
-            paint: bsh.render.Paint {
-                background: .Some(bsh.color.hsl(210.0, 20.0, 95.0))
-                radius: bsh.geometry.px(12.0)
-            }
-        }
-        on_press: true
-    })
-    // A live but detached node is not reachable from root and gets no widget.
-    tree.nodes.push(bsh.render.Node { kind: .View })
-    let snapshot = snapshot_tree(tree, bsh.geometry.size(320.0, 200.0))
-    assert snapshot.nodes.len() == 2u64
-    assert snapshot.nodes[1].id == 2u32 && snapshot.nodes[1].parent == 1u32
-    assert snapshot.nodes[1].frame.origin.x == 10.0 && snapshot.nodes[1].frame.size.width == 80.0
-    assert snapshot.nodes[1].style.font.size == .Some(18.0)
-    assert snapshot.nodes[1].style.font.color == .Some(bsh.color.white())
-    let css = snapshot_css(snapshot, "bsh-s1")
-    assert css.contains(".bsh-s1-n2")
-    assert css.contains("background-color:")
-    assert css.contains("border-radius: 12px;")
+test "incremental state consumes empty batches, content changes and structural edits" {
+    let viewport = bsh.geometry.size(320.0, 200.0)
+    let state = UiState.new(viewport)
+    let empty: Vec<bsh.render.Mount> = []
+    let updates = state.apply_items(empty)
+    assert updates.len() == 0u64
+    assert state.slots.len() == 2u64 && state.slots[1u64].live
+
+    let build: Vec<bsh.render.Mount> = [
+        .Create { id: 2u32, kind: .View },
+        .Create { id: 4u32, kind: .Text },
+        .Insert { parent: 1u32, child: 2u32, before: .None },
+        .Insert { parent: 2u32, child: 4u32, before: .None },
+        .Frame { id: 2u32, frame: bsh.geometry.bounds(bsh.geometry.point(0.0, 0.0), bsh.geometry.size(320.0, 200.0)) },
+        .Frame { id: 4u32, frame: bsh.geometry.bounds(bsh.geometry.point(0.0, 0.0), bsh.geometry.size(120.0, 24.0)) },
+        .Text { id: 4u32, content: "hello", spans: [] },
+        .Style { id: 4u32, style: bsh.render.Style { font: bsh.render.Font { size: .Some(18.0), color: .Some(bsh.color.white()) } } },
+    ]
+    let created = state.apply_items(build)
+    assert created.len() == 8u64
+    assert state.slots[4u64].content == "hello"
+    assert state.slots[4u64].style.font.size == .Some(18.0)
+    assert state.apply_items([]).len() == 0u64
+
+    let change: Vec<bsh.render.Mount> = [
+        .Text { id: 4u32, content: "bye", spans: [] },
+    ]
+    let changed = state.apply_items(change)
+    assert changed.len() == 1u64
+    assert state.slots[4u64].content == "bye"
+    let runs = label_runs(state, 4u32)
+    assert runs.len() == 1u64 && runs[0].size == 18.0
+
+    // Insert another node before 4, move it after 4, remove and reinsert it.
+    let moves: Vec<bsh.render.Mount> = [
+        .Create { id: 6u32, kind: .Text },
+        .Insert { parent: 2u32, child: 6u32, before: .Some(4u32) },
+    ]
+    let _ = state.apply_items(moves)
+    assert state.slots[2u64].children.len() == 2u64
+    assert state.slots[2u64].children[0u64] == 6u32
+    let reorder: Vec<bsh.render.Mount> = [
+        .Insert { parent: 2u32, child: 6u32, before: .None },
+    ]
+    let _ = state.apply_items(reorder)
+    assert state.slots[2u64].children[0u64] == 4u32
+    assert state.slots[2u64].children[1u64] == 6u32
+    let remove: Vec<bsh.render.Mount> = [.Remove { id: 6u32 }]
+    let _ = state.apply_items(remove)
+    assert state.slots[2u64].children.len() == 1u64
+    assert state.slots[6u64].live && state.slots[6u64].parent == 0u32
+    let reinsert: Vec<bsh.render.Mount> = [.Insert { parent: 2u32, child: 6u32, before: .None }]
+    let _ = state.apply_items(reinsert)
+    assert state.slots[2u64].children.len() == 2u64
+
+    let delete: Vec<bsh.render.Mount> = [.Delete { id: 2u32 }]
+    let deleted = state.apply_items(delete)
+    assert deleted.len() == 1u64
+    assert !state.slots[2u64].live && !state.slots[4u64].live && !state.slots[6u64].live
+    assert state.slots[1u64].children.len() == 0u64
+    let post = state.postorder()
+    assert post.len() == 1u64 && post[0] == 1u32
 }
 
 test "press hit testing picks the innermost pressable view and skips clipping and disabled targets" {
-    let root_children: Vec<u32> = []
-    root_children.push(2u32)
-    let button_children: Vec<u32> = []
-    button_children.push(3u32)
-    let root = RenderNode {
+    let root_children: Vec<u32> = [2u32]
+    let button_children: Vec<u32> = [3u32]
+    let root = UiNode {
+        live: true
         id: 1u32
         kind: .Root
         parent: 0u32
         children: move root_children
         frame: bsh.geometry.bounds(bsh.geometry.point(0.0, 0.0), bsh.geometry.size(200.0, 100.0))
-        style: RenderStyle { display: .Flex, wrap: .NoWrap, font: empty_font(), paint: bsh.render.Paint {} }
-        pointer_events: .Auto
-        on_press: false
-        content: ""
-        runs: []
-        max_lines: 0u32
     }
-    let button = RenderNode {
+    let button = UiNode {
+        live: true
         id: 2u32
         kind: .View
         parent: 1u32
         children: move button_children
         frame: bsh.geometry.bounds(bsh.geometry.point(10.0, 20.0), bsh.geometry.size(80.0, 40.0))
-        style: RenderStyle { display: .Flex, wrap: .NoWrap, font: empty_font(), paint: bsh.render.Paint {} }
-        pointer_events: .Auto
         on_press: true
-        content: ""
-        runs: []
-        max_lines: 0u32
     }
-    let label = RenderNode {
+    let label = UiNode {
+        live: true
         id: 3u32
         kind: .Text
         parent: 2u32
         children: []
         frame: bsh.geometry.bounds(bsh.geometry.point(4.0, 6.0), bsh.geometry.size(40.0, 20.0))
-        style: RenderStyle { display: .Flex, wrap: .NoWrap, font: empty_font(), paint: bsh.render.Paint {} }
-        pointer_events: .Auto
-        on_press: false
         content: "+1"
-        runs: []
-        max_lines: 0u32
     }
-    let nodes: Vec<RenderNode> = []
-    nodes.push(root)
-    nodes.push(button)
-    nodes.push(label)
-    let snapshot = Snapshot { nodes: move nodes, root: 1u32, viewport: bsh.geometry.size(200.0, 100.0) }
-    assert hit_test_press(snapshot, 20.0, 30.0) == 2u32
-    assert hit_test_press(snapshot, 190.0, 90.0) == 0u32
+    let scrolled_child: Vec<u32> = []
+    let scroll_children: Vec<u32> = [5u32]
+    let scroll = UiNode {
+        live: true
+        id: 4u32
+        kind: .Scroll
+        parent: 1u32
+        children: move scroll_children
+        frame: bsh.geometry.bounds(bsh.geometry.point(0.0, 0.0), bsh.geometry.size(100.0, 50.0))
+    }
+    let inner = UiNode {
+        live: true
+        id: 5u32
+        kind: .View
+        parent: 4u32
+        children: move scrolled_child
+        frame: bsh.geometry.bounds(bsh.geometry.point(0.0, 10.0), bsh.geometry.size(100.0, 20.0))
+        on_press: true
+    }
+    let slots: Vec<UiNode> = []
+    slots.push(UiNode {})
+    slots.push(root)
+    slots.push(button)
+    slots.push(label)
+    slots.push(scroll)
+    slots.push(inner)
+    let state = UiState {
+        slots: move slots
+        root: 1u32
+        viewport: bsh.geometry.size(200.0, 100.0)
+    }
+    assert hit_test_press(state, 20.0, 30.0) == 2u32
+    assert hit_test_press(state, 190.0, 90.0) == 0u32
+    // A scrolled view shifts its children visually by -offset.
+    state.slots[1u64].children = [4u32]
+    let offsets: Map<u32, ScrollOffset> = Map.new()
+    offsets.insert(4u32, ScrollOffset { x: 0.0, y: 10.0 })
+    assert hit_test_press_with(state, 10.0, 5.0, offsets) == 5u32
+    assert hit_test_press(state, 10.0, 5.0) == 0u32
 }
 
 test "resolved label runs inherit the node font and override per span" {
@@ -502,26 +789,29 @@ test "resolved label runs inherit the node font and override per span" {
         color: .Some(bsh.color.hsl(0.0, 0.0, 10.0))
     }
     let span_font = bsh.render.Font { weight: .Some(700u32), color: .Some(bsh.color.red()) }
-    let runs_in: Vec<RenderRun> = []
-    runs_in.push(RenderRun { start: 6u64, end: 11u64, font: span_font })
-    let node = RenderNode {
+    let spans_in: Vec<bsh.render.Span> = [
+        bsh.render.Span { text: "hello ", font: bsh.render.Font {} },
+        bsh.render.Span { text: "world", font: span_font },
+    ]
+    let node = UiNode {
+        live: true
         id: 2u32
         kind: .Text
         parent: 1u32
         children: []
         frame: bsh.geometry.bounds(bsh.geometry.point(0.0, 0.0), bsh.geometry.size(100.0, 20.0))
-        style: RenderStyle { display: .Flex, wrap: .NoWrap, font: base, paint: bsh.render.Paint {} }
-        pointer_events: .Auto
-        on_press: false
+        style: bsh.render.Style { font: base }
         content: "hello world"
-        runs: move runs_in
-        max_lines: 0u32
+        spans: move spans_in
     }
-    let runs = label_runs(node)
-    assert runs.len() == 1u64
-    assert runs[0].start == 6u32 && runs[0].end == 11u32
-    assert runs[0].size == 16.0 && runs[0].weight == 700u32
-    assert runs[0].color == 0xff00_00ffu32
+    let root = UiNode { live: true, id: 1u32, kind: .Root }
+    let slots: Vec<UiNode> = [UiNode {}, root, node]
+    let state = UiState { slots: move slots, root: 1u32, viewport: bsh.geometry.size(100.0, 20.0) }
+    let runs = label_runs(state, 2u32)
+    assert runs.len() == 2u64
+    assert runs[1].start == 6u32 && runs[1].end == 11u32
+    assert runs[1].size == 16.0 && runs[1].weight == 700u32
+    assert runs[1].color == 0xff00_00ffu32
 }
 
 test "css numbers and colors are stable and escape nothing" {

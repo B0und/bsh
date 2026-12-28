@@ -22,6 +22,36 @@ pub enum PointerEvents { Auto, None, BoxOnly, BoxNone }
 @derive(Copy, Eq)
 pub enum TextAlign { Left, Center, Right, Justify }
 
+/// The inherited layout direction (`direction`).
+@derive(Copy, Eq)
+pub enum LayoutDirection { Inherit, Ltr, Rtl }
+
+/// How a border or outline line is drawn.
+@derive(Copy, Eq)
+pub enum BorderStyle { Solid, Dashed, Dotted }
+
+/// The most lines a clamped text shows and where it cuts.
+@derive(Copy, Eq)
+pub enum TextOverflow { Ellipsis, Clip, EllipsisStart, EllipsisMiddle }
+
+/// Where text shorter than its box sits (`textAlignVertical`).
+@derive(Copy, Eq)
+pub enum TextAlignVertical { Auto, Top, Center, Bottom }
+
+/// A text case transformation.
+@derive(Copy, Eq)
+pub enum TextTransform { None, Uppercase, Lowercase, Capitalize }
+
+/// One font family in a `fontFamily` list.
+@derive(Eq, Show)
+pub enum FontFamilyName {
+    System
+    Serif
+    Monospace
+    Rounded
+    Named(str)
+}
+
 /// A point length, for style builders and layout tests.
 pub fn pt(value: f32) -> bsh.geometry.Length {
     bsh.geometry.Length.from_points(bsh.geometry.px(value))
@@ -39,6 +69,300 @@ pub fn Edges.all(length: bsh.geometry.Length) -> Edges {
     Edges { left: length, right: length, top: length, bottom: length }
 }
 
+/// Per-side border widths overriding `Paint.border_width`.
+@derive(Copy, Eq)
+pub struct SideWidths {
+    pub top: Option<bsh.geometry.Points> = .None
+    pub right: Option<bsh.geometry.Points> = .None
+    pub bottom: Option<bsh.geometry.Points> = .None
+    pub left: Option<bsh.geometry.Points> = .None
+}
+
+/// Per-side border colors overriding `Paint.border_color`.
+@derive(Copy, Eq)
+pub struct SideColors {
+    pub top: Option<bsh.color.Hsla> = .None
+    pub right: Option<bsh.color.Hsla> = .None
+    pub bottom: Option<bsh.color.Hsla> = .None
+    pub left: Option<bsh.color.Hsla> = .None
+}
+
+/// Per-corner radii overriding `Paint.radius`.
+@derive(Copy, Eq)
+pub struct CornerRadii {
+    pub top_left: Option<bsh.geometry.Points> = .None
+    pub top_right: Option<bsh.geometry.Points> = .None
+    pub bottom_right: Option<bsh.geometry.Points> = .None
+    pub bottom_left: Option<bsh.geometry.Points> = .None
+}
+
+/// `outline*`: a line outside the border box that takes no space.
+@derive(Copy, Eq)
+pub struct Outline {
+    pub width: bsh.geometry.Points = bsh.geometry.px(0.0)
+    pub color: Option<bsh.color.Hsla> = .None
+    pub style: BorderStyle = .Solid
+    pub offset: bsh.geometry.Points = bsh.geometry.px(0.0)
+    pub hidden: bool = false
+}
+
+pub fn Outline.effective_width(value: Outline) -> bsh.geometry.Points {
+    if value.hidden { bsh.geometry.px(0.0) } else { value.width }
+}
+
+pub fn Outline.is_visible(value: Outline) -> bool {
+    if value.hidden || value.width.value <= 0.0 { return false }
+    match value.color {
+        .Some(c) => c.a > 0.0,
+        .None => true,
+    }
+}
+
+/// One layer of `boxShadow` (`x`, `y`, blur, spread and color).
+@derive(Copy, Eq)
+pub struct BoxShadow {
+    pub offset_x: bsh.geometry.Points = bsh.geometry.px(0.0)
+    pub offset_y: bsh.geometry.Points = bsh.geometry.px(0.0)
+    pub blur: bsh.geometry.Points = bsh.geometry.px(0.0)
+    pub spread: bsh.geometry.Points = bsh.geometry.px(0.0)
+    pub color: Option<bsh.color.Hsla> = .None
+    pub inset: bool = false
+}
+
+/// One `textShadow` layer. A style keeps the widest layer, as NSH does.
+@derive(Copy, Eq)
+pub struct TextShadow {
+    pub color: Option<bsh.color.Hsla> = .None
+    pub offset_x: bsh.geometry.Points = bsh.geometry.px(0.0)
+    pub offset_y: bsh.geometry.Points = bsh.geometry.px(0.0)
+    pub blur: bsh.geometry.Points = bsh.geometry.px(0.0)
+}
+
+/// One function of `filter` / `backdropFilter`.
+@derive(Copy, Eq)
+pub enum Filter {
+    Blur(bsh.geometry.Points)
+    Brightness(f32)
+    Contrast(f32)
+    Grayscale(f32)
+    HueRotate(bsh.geometry.Radians)
+    Invert(f32)
+    Opacity(f32)
+    Saturate(f32)
+    Sepia(f32)
+    DropShadow(BoxShadow)
+}
+
+/// How far a radial gradient reaches.
+@derive(Copy, Eq)
+pub enum GradientSize {
+    ClosestSide
+    ClosestCorner
+    FarthestSide
+    FarthestCorner
+    Radii(bsh.geometry.DefiniteLength, bsh.geometry.DefiniteLength)
+}
+
+/// The geometry of a gradient.
+@derive(Copy, Eq)
+pub enum GradientKind {
+    Linear(bsh.geometry.Radians)
+    LinearCorner(bool, bool)
+    Radial(bool, GradientSize, bsh.geometry.Percentage, bsh.geometry.Percentage)
+    Conic(bsh.geometry.Radians, bsh.geometry.Percentage, bsh.geometry.Percentage)
+}
+
+/// A color at a point of a gradient.
+@derive(Copy, Eq)
+pub struct ColorStop {
+    pub color: bsh.color.Hsla
+    pub position: Option<bsh.geometry.DefiniteLength> = .None
+}
+
+/// A `backgroundImage` / `maskImage` gradient.
+@derive(Eq)
+pub struct Gradient {
+    pub kind: GradientKind
+    pub stops: Vec<ColorStop> = []
+    pub repeating: bool = false
+}
+
+/// Layered effects of a view (shadows, gradients, filters and clip).
+@derive(Eq)
+pub struct Effects {
+    pub box_shadows: Vec<BoxShadow> = []
+    pub background_images: Vec<Gradient> = []
+    pub background_clip_text: bool = false
+    pub filters: Vec<Filter> = []
+    pub backdrop_filters: Vec<Filter> = []
+    pub mask_images: Vec<Gradient> = []
+}
+
+/// `transformOrigin`: the point transforms act around.
+@derive(Copy, Eq)
+pub struct TransformOrigin {
+    pub x: bsh.geometry.DefiniteLength = bsh.geometry.relative(0.5)
+    pub y: bsh.geometry.DefiniteLength = bsh.geometry.relative(0.5)
+    pub z: bsh.geometry.Points = bsh.geometry.px(0.0)
+}
+
+pub fn TransformOrigin.center() -> TransformOrigin {
+    TransformOrigin {}
+}
+
+/// The four transform properties, composed translate -> rotate -> scale ->
+/// transform as CSS does.
+@derive(Copy, Eq)
+pub struct Transforms {
+    pub translate: bsh.transform.Transform = bsh.transform.Transform.IDENTITY
+    pub rotate: bsh.transform.Transform = bsh.transform.Transform.IDENTITY
+    pub scale: bsh.transform.Transform = bsh.transform.Transform.IDENTITY
+    pub transform: bsh.transform.Transform = bsh.transform.Transform.IDENTITY
+}
+
+/// The combined transform list, or `None` when over 16 steps.
+pub fn Transforms.combined(value: Transforms) -> Option<bsh.transform.Transform> {
+    let out = bsh.transform.Transform.IDENTITY
+    let total = value.translate.ops().len()
+        + value.rotate.ops().len()
+        + value.scale.ops().len()
+        + value.transform.ops().len()
+    if total > bsh.transform.MAX_TRANSFORMS { return .None }
+    for op in value.translate.ops() {
+        let _ = out.push(op.kind, op.value)
+    }
+    for op in value.rotate.ops() {
+        let _ = out.push(op.kind, op.value)
+    }
+    for op in value.scale.ops() {
+        let _ = out.push(op.kind, op.value)
+    }
+    for op in value.transform.ops() {
+        let _ = out.push(op.kind, op.value)
+    }
+    .Some(out)
+}
+
+/// Logical `start` / `end` properties, resolved by `Style.resolve_logical`.
+@derive(Copy, Eq)
+pub struct LogicalSides {
+    pub margin_start: Option<bsh.geometry.Length> = .None
+    pub margin_end: Option<bsh.geometry.Length> = .None
+    pub padding_start: Option<bsh.geometry.Length> = .None
+    pub padding_end: Option<bsh.geometry.Length> = .None
+    pub inset_start: Option<bsh.geometry.Length> = .None
+    pub inset_end: Option<bsh.geometry.Length> = .None
+    pub border_start_width: Option<bsh.geometry.Points> = .None
+    pub border_end_width: Option<bsh.geometry.Points> = .None
+    pub border_start_color: Option<bsh.color.Hsla> = .None
+    pub border_end_color: Option<bsh.color.Hsla> = .None
+    pub radius_top_start: Option<bsh.geometry.Points> = .None
+    pub radius_top_end: Option<bsh.geometry.Points> = .None
+    pub radius_bottom_end: Option<bsh.geometry.Points> = .None
+    pub radius_bottom_start: Option<bsh.geometry.Points> = .None
+}
+
+/// Physical writes that came after logical ones, per logical slot.
+@derive(Copy, Eq)
+pub struct LogicalOverrides {
+    pub margin: u8 = 0
+    pub padding: u8 = 0
+    pub inset: u8 = 0
+    pub border_width: u8 = 0
+    pub border_color: u8 = 0
+    pub radius_top: u8 = 0
+    pub radius_bottom: u8 = 0
+}
+
+pub fn logical_clear_slot(mask: u8, slot: u64) -> u8 {
+    let shift = (slot * 2u64).to_u8()
+    let bits: u8 = 3u8 << shift
+    mask & (0xffu8 ^ bits)
+}
+
+pub fn logical_override_side(mask: u8, left: bool) -> u8 {
+    let bit: u8 = if left { 1u8 } else { 2u8 }
+    mask | bit | (bit << 2u8)
+}
+
+pub fn logical_override_both() -> u8 { 15u8 }
+
+pub fn logical_is_overridden(mask: u8, slot: u64, left: bool) -> bool {
+    let bit: u8 = if left { 1u8 } else { 2u8 }
+    let shift = (slot * 2u64).to_u8()
+    (mask & (bit << shift)) != 0u8
+}
+
+// --- Grid values -----------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum TrackMin {
+    Auto
+    MinContent
+    MaxContent
+    Length(bsh.geometry.DefiniteLength)
+}
+
+@derive(Copy, Eq)
+pub enum TrackMax {
+    Auto
+    MinContent
+    MaxContent
+    Length(bsh.geometry.DefiniteLength)
+    Fraction(f32)
+    FitContent(bsh.geometry.DefiniteLength)
+}
+
+@derive(Copy, Eq)
+pub struct TrackSizing {
+    pub min: TrackMin = .Auto
+    pub max: TrackMax = .Auto
+}
+
+@derive(Copy, Eq)
+pub enum RepeatCount { Count(u16), AutoFill, AutoFit }
+
+@derive(Eq)
+pub struct GridTemplateRepetition {
+    pub count: RepeatCount = .AutoFill
+    pub tracks: Vec<TrackSizing> = []
+    pub line_names: Vec<Vec<str>> = []
+}
+
+@derive(Eq)
+pub enum GridTemplateComponent {
+    Single(TrackSizing)
+    Repeat(GridTemplateRepetition)
+}
+
+/// A `gridTemplateColumns` / `gridTemplateRows` track list and line names.
+@derive(Eq)
+pub struct GridTemplate {
+    pub components: Vec<GridTemplateComponent> = []
+    pub line_names: Vec<Vec<str>> = []
+}
+
+/// One end of a grid placement.
+@derive(Eq)
+pub enum GridPlacement {
+    Auto
+    Line(i16)
+    Span(u16)
+    NamedLine(str, i16)
+    NamedSpan(str, u16)
+}
+
+/// A `gridColumn` / `gridRow` start and end.
+@derive(Eq)
+pub struct GridLine {
+    pub start: GridPlacement = .Auto
+    pub end: GridPlacement = .Auto
+}
+
+/// `gridAutoFlow`.
+@derive(Copy, Eq)
+pub enum GridAutoFlow { Row, Column, RowDense, ColumnDense }
+
 /// Only explicitly specified text attributes override enclosing Text spans.
 @derive(Copy, Eq)
 pub struct Font {
@@ -50,6 +374,22 @@ pub struct Font {
     letter_spacing: Option<f32> = .None
     italic: Option<bool> = .None
     align: Option<TextAlign> = .None
+    /// Relative font size (`em` or `%` of the inherited size).
+    size_em: Option<f32> = .None
+    /// Relative line height (`em` or `%` of this font size).
+    line_height_em: Option<f32> = .None
+    /// Relative letter spacing (`em` of this font size).
+    letter_spacing_em: Option<f32> = .None
+    /// Whether `align`'s left/right is physical rather than start/end.
+    align_physical: bool = false
+    /// `textShadow`: the widest layer.
+    text_shadow: Option<TextShadow> = .None
+    /// `placeholderColor`: an input's placeholder (not inherited).
+    placeholder_color: Option<bsh.color.Hsla> = .None
+    /// `selectionColor`: selection highlight (not inherited).
+    selection_color: Option<bsh.color.Hsla> = .None
+    /// `caretColor`: an input's caret (not inherited).
+    caret_color: Option<bsh.color.Hsla> = .None
 }
 
 /// Values a native host paints without running layout.
@@ -62,6 +402,63 @@ pub struct Paint {
     opacity: f32 = 1.0
     clip: bool = false
     z_index: i32 = 0
+    /// Per-side border widths overriding `border_width`.
+    border_widths: SideWidths = SideWidths {}
+    /// Per-side border colors overriding `border_color`.
+    border_colors: SideColors = SideColors {}
+    /// Per-corner radii overriding `radius`.
+    corner_radii: CornerRadii = CornerRadii {}
+    border_style: BorderStyle = .Solid
+    border_hidden: bool = false
+    outline: Outline = Outline {}
+    border_curve_continuous: bool = false
+}
+
+pub fn Paint.border_width_of(value: Paint, side: u8) -> bsh.geometry.Points {
+    if value.border_hidden { return bsh.geometry.px(0.0) }
+    match side {
+        0u8 => value.border_widths.top ?? value.border_width,
+        1u8 => value.border_widths.right ?? value.border_width,
+        2u8 => value.border_widths.bottom ?? value.border_width,
+        _ => value.border_widths.left ?? value.border_width,
+    }
+}
+
+pub fn Paint.border_color_of(value: Paint, side: u8) -> Option<bsh.color.Hsla> {
+    let override = match side {
+        0u8 => value.border_colors.top,
+        1u8 => value.border_colors.right,
+        2u8 => value.border_colors.bottom,
+        _ => value.border_colors.left,
+    }
+    match override {
+        .Some(c) => .Some(c),
+        .None => value.border_color,
+    }
+}
+
+pub fn Paint.corner_radius_of(value: Paint, corner: u8) -> bsh.geometry.Points {
+    match corner {
+        0u8 => value.corner_radii.top_left ?? value.radius,
+        1u8 => value.corner_radii.top_right ?? value.radius,
+        2u8 => value.corner_radii.bottom_right ?? value.radius,
+        _ => value.corner_radii.bottom_left ?? value.radius,
+    }
+}
+
+pub fn Paint.is_border_visible(value: Paint) -> bool {
+    if value.border_hidden { return false }
+    let i: u8 = 0u8
+    while i < 4u8 {
+        if value.border_width_of(i).value > 0.0 {
+            match value.border_color_of(i) {
+                .Some(c) => if c.a > 0.0 { return true } else { () }
+                .None => return true
+            }
+        }
+        i += 1u8
+    }
+    false
 }
 
 @derive(Eq)
@@ -90,6 +487,114 @@ pub struct Style {
     column_gap: bsh.geometry.Length = pt(0.0)
     font: Font = Font {}
     paint: Paint = Paint {}
+    layout_direction: LayoutDirection = .Inherit
+    logical: LogicalSides = LogicalSides {}
+    logical_overrides: LogicalOverrides = LogicalOverrides {}
+    transforms: Transforms = Transforms {}
+    transform_origin: TransformOrigin = TransformOrigin {}
+    font_family: Option<Vec<FontFamilyName>> = .None
+    effects: Effects = Effects {}
+    number_of_lines: Option<u32> = .None
+    text_overflow: TextOverflow = .Ellipsis
+    text_align_vertical: TextAlignVertical = .Auto
+    text_transform: Option<TextTransform> = .None
+    text_decoration: Option<TextDecoration> = .None
+    text_decoration_color: Option<bsh.color.Hsla> = .None
+    text_decoration_style: DecorationStyle = .Solid
+    text_decoration_thickness: Option<f32> = .None
+    underline_offset: Option<f32> = .None
+    text_indent: Option<f32> = .None
+    text_indent_em: Option<f32> = .None
+    writing_direction: Option<bool> = .None
+    user_select: Option<bool> = .None
+    pointer_events: Option<PointerEvents> = .None
+    grid_template_columns: GridTemplate = GridTemplate {}
+    grid_template_rows: GridTemplate = GridTemplate {}
+    grid_auto_columns: Vec<TrackSizing> = []
+    grid_auto_rows: Vec<TrackSizing> = []
+    grid_auto_flow: GridAutoFlow = .Row
+    grid_column: GridLine = GridLine {}
+    grid_row: GridLine = GridLine {}
+    justify_items: Option<Align> = .None
+    justify_self: Option<Align> = .None
+}
+
+/// `textDecorationLine`.
+@derive(Copy, Eq)
+pub struct TextDecoration {
+    pub underline: bool = false
+    pub line_through: bool = false
+}
+
+/// `textDecorationStyle`.
+@derive(Copy, Eq)
+pub enum DecorationStyle { Solid, Double, Dotted, Dashed, Wavy }
+
+/// Resolves logical `start` / `end` properties for direction `rtl`,
+/// respecting physical writes that came later, as NSH's layout does.
+pub fn Style.resolve_logical(style: Style, rtl: bool) -> Style {
+    Style.resolved_for_direction(style, rtl)
+}
+
+/// Applies the logical sides for `rtl` onto a copy of the physical style.
+pub fn Style.resolved_for_direction(style: Style, rtl: bool) -> Style {
+    let out = style.clone()
+    let o = out.logical_overrides
+    let i: u64 = 0
+    while i < 2u64 {
+        let left = if i == 0u64 { !rtl } else { rtl }
+        if !logical_is_overridden(o.margin, i, left) {
+            let mv = if i == 0u64 { out.logical.margin_start } else { out.logical.margin_end }
+            match mv {
+                .Some(v) => if left { out.margin.left = v } else { out.margin.right = v }
+                .None => ()
+            }
+        }
+        if !logical_is_overridden(o.padding, i, left) {
+            let pv = if i == 0u64 { out.logical.padding_start } else { out.logical.padding_end }
+            match pv {
+                .Some(v) => if left { out.padding.left = v } else { out.padding.right = v }
+                .None => ()
+            }
+        }
+        if !logical_is_overridden(o.inset, i, left) {
+            let iv = if i == 0u64 { out.logical.inset_start } else { out.logical.inset_end }
+            match iv {
+                .Some(v) => if left { out.inset.left = v } else { out.inset.right = v }
+                .None => ()
+            }
+        }
+        if !logical_is_overridden(o.border_width, i, left) {
+            let bw = if i == 0u64 { out.logical.border_start_width } else { out.logical.border_end_width }
+            match bw {
+                .Some(v) => if left { out.paint.border_widths.left = .Some(v) } else { out.paint.border_widths.right = .Some(v) }
+                .None => ()
+            }
+        }
+        if !logical_is_overridden(o.border_color, i, left) {
+            let bc = if i == 0u64 { out.logical.border_start_color } else { out.logical.border_end_color }
+            match bc {
+                .Some(v) => if left { out.paint.border_colors.left = .Some(v) } else { out.paint.border_colors.right = .Some(v) }
+                .None => ()
+            }
+        }
+        if !logical_is_overridden(o.radius_top, i, left) {
+            let rt = if i == 0u64 { out.logical.radius_top_start } else { out.logical.radius_top_end }
+            match rt {
+                .Some(v) => if left { out.paint.corner_radii.top_left = .Some(v) } else { out.paint.corner_radii.top_right = .Some(v) }
+                .None => ()
+            }
+        }
+        if !logical_is_overridden(o.radius_bottom, i, left) {
+            let rb = if i == 0u64 { out.logical.radius_bottom_start } else { out.logical.radius_bottom_end }
+            match rb {
+                .Some(v) => if left { out.paint.corner_radii.bottom_left = .Some(v) } else { out.paint.corner_radii.bottom_right = .Some(v) }
+                .None => ()
+            }
+        }
+        i += 1u64
+    }
+    out
 }
 
 @derive(Eq)

@@ -1,0 +1,604 @@
+/// Trust configuration, certificate checking, revocation, rollback and host
+/// checks, ported from `nsh_package::trust` and `nsh_package::package`.
+///
+/// A [`TrustStore`] trusts root keys, remembers the newest revocation list
+/// and the highest accepted build per app (and per certifying root). State is
+/// available as JSON through [[TrustStore.to_state_json]] and
+/// [[TrustStore.load_state_json]]; this package has no filesystem capability,
+/// so hosts persist that snapshot themselves.
+namespace bsh.package
+
+/// The legacy `UNKNOWN_ROOT` key: a build whose certifying root was not
+/// recorded. It always counts.
+priv const UNKNOWN_ROOT: str = ""
+
+/// An app id pattern matches `*` (any), `prefix.*` (ids under `prefix.`) or
+/// an exact app id.
+pub fn app_matches(pattern: str, id: str) -> bool {
+    if pattern == "*" {
+        return true
+    }
+    if pattern.ends_with(".*") {
+        let prefix_len: u64 = pattern.len() - 2u64
+        let prefix: str = pattern[0..prefix_len].clone()
+        if id.len() > prefix_len + 1u64 && id.starts_with(prefix) {
+            let bytes: [u8] = id
+            return bytes[prefix_len] == '.'
+        }
+        return false
+    }
+    pattern == id
+}
+
+/// Checks the certificate's app scope and signing-time window.
+pub fn Certified.covers(certified: Certified, app: str, signed_at: u64) -> () fails { TrustError } {
+    let matched: bool = false
+    for pattern in certified.apps {
+        if app_matches(pattern, app) {
+            matched = true
+        }
+    }
+    if !matched {
+        let joined: str = ""
+        for i in 0..certified.apps.len() {
+            if i > 0u64 { joined.push(", ") }
+            joined.push(certified.apps[i])
+        }
+        fail TrustError.Certificate {
+            reason: "it does not cover app `${app}` (only ${joined})",
+        }
+    }
+    if signed_at < certified.not_before || signed_at > certified.not_after {
+        fail TrustError.Certificate {
+            reason: "the package was signed at ${signed_at}, outside ${certified.not_before}..${certified.not_after}",
+        }
+    }
+}
+
+/// The keys an app trusts, the revocations it knows and the builds it
+/// accepted: verifies packages.
+pub struct TrustStore {
+    priv roots: Vec<PublicKey>
+    priv revoked: Option<Revocations>
+    priv builds: Map<str, u64>
+    priv builds_by_root: Map<str, Map<str, u64>>
+}
+
+/// A store trusting nothing yet.
+pub fn TrustStore.new() -> TrustStore {
+    TrustStore {
+        roots: [],
+        revoked: .None,
+        builds: Map.new(),
+        builds_by_root: Map.new(),
+    }
+}
+
+/// Trusts `root` (certificates and revocation lists it signs).
+pub fn TrustStore.add_root(mut store: TrustStore, root: PublicKey) {
+    for have in store.roots {
+        if have == root {
+            return
+        }
+    }
+    store.roots.push(root)
+}
+
+/// The trusted roots.
+pub fn TrustStore.roots(store: TrustStore) -> Vec<PublicKey> {
+    store.roots.clone()
+}
+
+/// The revocations in force: the stored list, if a trusted root signed it
+/// (roots may be added after opening).
+priv fn current_revocations(store: TrustStore) -> RevocationsBody needs { Sodium } {
+    let stored: Option<Revocations> = store.revoked.clone()
+    match stored {
+        .Some(list) => {
+            let roots: Vec<PublicKey> = store.roots.clone()
+            try {
+                open_revocations(list, roots.view_of())?
+            } catch {
+                TrustError.Format { .. } => RevocationsBody.default(),
+                TrustError.Key { .. } => RevocationsBody.default(),
+                TrustError.UntrustedKey { .. } => RevocationsBody.default(),
+                TrustError.BadSignature => RevocationsBody.default(),
+                TrustError.Certificate { .. } => RevocationsBody.default(),
+                TrustError.Revoked { .. } => RevocationsBody.default(),
+                TrustError.Rollback { .. } => RevocationsBody.default(),
+                TrustError.RuntimeTooOld { .. } => RevocationsBody.default(),
+                TrustError.Integrity { .. } => RevocationsBody.default(),
+                TrustError.StaleRevocations { .. } => RevocationsBody.default(),
+                TrustError.State { .. } => RevocationsBody.default(),
+            }
+        }
+        .None => RevocationsBody.default(),
+    }
+}
+
+/// Accepts a revocation list signed by a trusted root, if it is newer
+/// than the one the store has. Returns its sequence number.
+pub fn TrustStore.update_revocations(
+    mut store: TrustStore,
+    list: Revocations,
+) -> u64 needs { Sodium } fails { TrustError } {
+    let roots: Vec<PublicKey> = store.roots.clone()
+    let body = open_revocations(list, roots.view_of())?
+    let current = current_revocations(store)
+    let have: u64 = current.sequence
+    if body.sequence <= have && store.revoked.is_some() {
+        fail TrustError.StaleRevocations { got: body.sequence, have: have }
+    }
+    store.revoked = .Some(Revocations {
+        envelope: SignedEnvelope {
+            body: list.envelope.body.clone(),
+            signer: list.envelope.signer.clone(),
+            signature: list.envelope.signature.clone(),
+        },
+    })
+    body.sequence
+}
+
+/// The highest build of app `id` accepted so far, of those a root the
+/// store trusts certified: older ones are refused.
+pub fn TrustStore.accepted_build(store: TrustStore, id: str) -> Option<u64> {
+    let highest: u64 = match store.builds.lookup_str(id) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let empty: Map<str, u64> = Map.new()
+    let by_root: Map<str, u64> = match store.builds_by_root.lookup_str(id) {
+        .Some(value) => value,
+        .None => empty,
+    }
+    let known: Option<u64> = map_max(by_root)
+    let known_below: bool = match known {
+        .Some(value) => value < highest,
+        .None => true,
+    }
+    if known_below {
+        return .Some(highest)
+    }
+    let roots: Vec<PublicKey> = store.roots.clone()
+    let best: Option<u64> = .None
+    let root_ids: Vec<str> = by_root.keys()
+    for root_id in root_ids {
+        let trusted: bool = root_id == UNKNOWN_ROOT || roots_contain_id(roots, root_id)
+        if trusted {
+            match by_root.lookup_str(root_id) {
+                .Some(value) => {
+                    match best {
+                        .Some(old) => if value > old { best = .Some(value) },
+                        .None => best = .Some(value),
+                    }
+                }
+                .None => ()
+            }
+        }
+    }
+    best
+}
+
+priv fn roots_contain_id(roots: Vec<PublicKey>, id: str) -> bool {
+    for root in roots {
+        if root.id() == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn map_max(values: Map<str, u64>) -> Option<u64> {
+    let keys: Vec<str> = values.keys()
+    if keys.len() == 0u64 {
+        return .None
+    }
+    let best: u64 = 0u64
+    let have: bool = false
+    for key in keys {
+        match values.lookup_str(key) {
+            .Some(value) => {
+                if !have || value > best {
+                    best = value
+                    have = true
+                }
+            }
+            .None => ()
+        }
+    }
+    if have { .Some(best) } else { .None }
+}
+
+/// Marks `build` as accepted under `root_id` for `app_id`, matching the
+/// per-root recording rules of `TrustStore::accept_receipt`.
+priv fn record_build(
+    mut store: TrustStore,
+    app_id: str,
+    root_id: str,
+    build: u64,
+) -> () {
+    // `entry(..).or_insert(0)` in Rust creates the app entry eagerly.
+    let highest: u64 = match store.builds.lookup_str(app_id) {
+        .Some(value) => value,
+        .None => {
+            store.builds.insert(app_id.clone(), 0u64)
+            0u64
+        }
+    }
+    let empty: Map<str, u64> = Map.new()
+    let by_root: Map<str, u64> = match store.builds_by_root.lookup_str(app_id) {
+        .Some(value) => value,
+        .None => empty,
+    }
+    match by_root.lookup_str(root_id) {
+        .Some(have) => if have >= build { return },
+        .None => ()
+    }
+    let known: u64 = match map_max(by_root) {
+        .Some(value) => value,
+        .None => 0u64,
+    }
+    if highest > known {
+        by_root.insert(UNKNOWN_ROOT.clone(), highest)
+    }
+    by_root.insert(root_id.clone(), build)
+    let next_highest: u64 = if build > highest { build } else { highest }
+    store.builds_by_root.insert(app_id.clone(), by_root)
+    store.builds.insert(app_id.clone(), next_highest)
+}
+
+/// Records that the verified package `receipt` stands for was installed:
+/// older builds of its app are refused from now on.
+pub fn TrustStore.accept_receipt(
+    mut store: TrustStore,
+    receipt: PackageReceipt,
+) -> () needs { Sodium } fails { TrustError } {
+    let revoked = current_revocations(store)
+    if vec_contains(revoked.keys, receipt.key_id) {
+        fail TrustError.Revoked {
+            what: "release key ${receipt.key_id}",
+        }
+    }
+    if vec_contains(revoked.packages, receipt.sha256) {
+        fail TrustError.Revoked {
+            what: "package ${receipt.sha256}",
+        }
+    }
+    record_build(mut store, receipt.app.id, receipt.root_id, receipt.app.build)
+}
+
+/// Records that `package` was installed: older builds of its app are
+/// refused from now on.
+pub fn TrustStore.accept(
+    mut store: TrustStore,
+    package: VerifiedPackage,
+) -> () needs { Sodium } fails { TrustError } {
+    let receipt: PackageReceipt = VerifiedPackage.receipt(package)
+    TrustStore.accept_receipt(mut store, receipt)?
+}
+
+priv fn vec_contains(values: Vec<str>, wanted: str) -> bool {
+    for value in values {
+        if value == wanted {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks the accepted-build floor for `app_id` before allowing `build`.
+priv fn check_rollback(store: TrustStore, app_id: str, build: u64) -> () fails { TrustError } {
+    match store.builds.lookup_str(app_id) {
+        .Some(highest) => {
+            if highest > build {
+                match TrustStore.accepted_build(store, app_id) {
+                    .Some(accepted) => {
+                        if build < accepted {
+                            fail TrustError.Rollback {
+                                app: app_id.clone(),
+                                build: build,
+                                accepted: accepted,
+                            }
+                        }
+                    }
+                    .None => ()
+                }
+            }
+        }
+        .None => ()
+    }
+}
+
+/// Verifies a format 1 package: its release key's certificate (signed by a
+/// trusted root, covering the app id and signing time, not revoked), its
+/// signature, every file's hash, its build against the builds accepted before,
+/// and its minimum runtime against `runtime_version`.
+///
+/// Returns authenticated content only after every check passes.
+pub fn TrustStore.verify_format1_with_runtime(
+    store: TrustStore,
+    bytes: [u8],
+    bytecode_version: str,
+    runtime_version: str,
+) -> VerifiedPackage needs { Sodium } fails { TrustError } {
+    let parsed: ParsedPackage = try {
+        parse_format1(bytes)?
+    } catch {
+        FormatError.Format { message } => fail TrustError.Format { message: message },
+        FormatError.Integrity { path } => fail TrustError.Integrity { path: path },
+    }
+    let certificate = Certificate {
+        envelope: SignedEnvelope {
+            body: parsed.handoff.certificate.body.clone(),
+            signer: parsed.handoff.certificate.signer.clone(),
+            signature: parsed.handoff.certificate.signature.clone(),
+        },
+    }
+    let roots: Vec<PublicKey> = store.roots.clone()
+    let certified: Certified = Certificate.open(certificate, roots.view_of())?
+    let key_id: str = certified.key.id()
+    let revoked: RevocationsBody = current_revocations(store)
+    if vec_contains(revoked.keys, key_id) {
+        fail TrustError.Revoked {
+            what: "release key ${key_id}",
+        }
+    }
+    let signed_ok: bool = certified.key.verify(
+        parsed.handoff.context,
+        parsed.handoff.signed_bytes.view_of(),
+        parsed.handoff.signature[0..64],
+    )
+    if !signed_ok {
+        fail TrustError.BadSignature
+    }
+    Certified.covers(certified, parsed.header.app.id, parsed.header.created_at)?
+    let needs: str = parsed.header.min_runtime()
+    if !version_at_least(runtime_version, needs) {
+        fail TrustError.RuntimeTooOld {
+            needs: needs.clone(),
+            runtime: runtime_version.clone(),
+        }
+    }
+    let identity: str = hex(sha256(bytes))
+    if vec_contains(revoked.packages, identity) {
+        fail TrustError.Revoked {
+            what: "package ${identity}",
+        }
+    }
+    check_rollback(store, parsed.header.app.id, parsed.header.app.build)?
+    // Preserve the authenticated header fields before select_content consumes
+    // the parsed package.
+    let app: App = App {
+        id: parsed.header.app.id.clone(),
+        name: parsed.header.app.name.clone(),
+        version: parsed.header.app.version.clone(),
+        build: parsed.header.app.build,
+    }
+    let capabilities: Option<std.json.Value> = parsed.header.capabilities.clone()
+    let created_at: u64 = parsed.header.created_at
+    let extension: Option<Extension> = parsed.header.extension.clone()
+    let requirements: Requirements = parsed.header.requirements.clone()
+    let content: UnverifiedContent = try {
+        select_content(parsed, bytecode_version)?
+    } catch {
+        FormatError.Format { message } => fail TrustError.Format { message: message },
+        FormatError.Integrity { path } => fail TrustError.Integrity { path: path },
+    }
+    VerifiedPackage {
+        app: app,
+        capabilities: capabilities,
+        source: content.source,
+        bytecode: content.bytecode,
+        source_map: content.source_map,
+        assets: content.assets,
+        sha256: identity,
+        key_id: key_id,
+        root_id: certified.signer,
+        created_at: created_at,
+        extension: extension,
+        requirements: requirements,
+        ignored: content.ignored,
+    }
+}
+
+/// Verifies a format 1 package against [[RUNTIME_VERSION]].
+pub fn TrustStore.verify_format1(
+    store: TrustStore,
+    bytes: [u8],
+    bytecode_version: str,
+) -> VerifiedPackage needs { Sodium } fails { TrustError } {
+    TrustStore.verify_format1_with_runtime(store, bytes, bytecode_version, RUNTIME_VERSION)?
+}
+
+/// Verifies a format 1 package and checks every host requirement against
+/// `host` (minimum runtime, linked nshm and runtime parts).
+pub fn TrustStore.verify_format1_for_host(
+    store: TrustStore,
+    bytes: [u8],
+    bytecode_version: str,
+    host: HostProfile,
+) -> VerifiedPackage needs { Sodium } fails { TrustError, Unsatisfied } {
+    let runtime: str = host.runtime.clone()
+    let package: VerifiedPackage = TrustStore.verify_format1_with_runtime(
+        store, bytes, bytecode_version, runtime,
+    )?
+    let requirements: Requirements = package.requirements.clone()
+    host.check(requirements)?
+    package
+}
+
+/// Compact JSON snapshot of the persisted trust state (revocations and
+/// accepted builds), matching `TrustStore`'s `nsh-trust.json` schema.
+pub fn TrustStore.to_state_json(store: TrustStore) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"revocations\":")
+    let revoked: Option<Revocations> = store.revoked.clone()
+    match revoked {
+        .Some(list) => {
+            out.push_str(SignedEnvelope.to_json_compact(list.envelope))
+        }
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"builds\":{")
+    let app_ids: Vec<str> = store.builds.keys()
+    app_ids.sort()
+    for i in 0..app_ids.len() {
+        if i > 0u64 { out.push_str(",") }
+        std.json.push_str(mut out, app_ids[i])
+        out.push_str(":")
+        match store.builds.lookup_str(app_ids[i]) {
+            .Some(value) => out.push_u64(value),
+            .None => out.push_str("0"),
+        }
+    }
+    out.push_str("},\"buildsByRoot\":{")
+    let nested_ids: Vec<str> = store.builds_by_root.keys()
+    nested_ids.sort()
+    for i in 0..nested_ids.len() {
+        if i > 0u64 { out.push_str(",") }
+        std.json.push_str(mut out, nested_ids[i])
+        out.push_str(":{")
+        let nested: Map<str, u64> = match store.builds_by_root.lookup_str(nested_ids[i]) {
+            .Some(value) => value,
+            .None => Map.new(),
+        }
+        let root_ids: Vec<str> = nested.keys()
+        root_ids.sort()
+        for j in 0..root_ids.len() {
+            if j > 0u64 { out.push_str(",") }
+            std.json.push_str(mut out, root_ids[j])
+            out.push_str(":")
+            match nested.lookup_str(root_ids[j]) {
+                .Some(value) => out.push_u64(value),
+                .None => out.push_str("0"),
+            }
+        }
+        out.push_str("}")
+    }
+    out.push_str("}}")
+    out.into_str() ?? ""
+}
+
+priv fn state_error(message: str) -> TrustError {
+    TrustError.State { message: message.clone() }
+}
+
+priv fn state_u64(v: std.json.Value, what: str) -> u64 fails { TrustError } {
+    match std.json.Value.as_u64(v) {
+        .Some(value) => value,
+        .None => fail state_error("${what}: expected an unsigned integer"),
+    }
+}
+
+priv fn parse_u64_map(v: std.json.Value, what: str) -> Map<str, u64> fails { TrustError } {
+    match v {
+        .Object { keys, values } => {
+            let map: Map<str, u64> = Map.new()
+            for i in 0..keys.len() {
+                let key: str = keys[i].clone()
+                let value: u64 = state_u64(values[i], what)?
+                map.insert(key, value)
+            }
+            map
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {
+            fail state_error("${what}: expected an object")
+        }
+    }
+}
+
+priv fn parse_nested_u64_map(v: std.json.Value, what: str) -> Map<str, Map<str, u64>> fails { TrustError } {
+    match v {
+        .Object { keys, values } => {
+            let map: Map<str, Map<str, u64>> = Map.new()
+            for i in 0..keys.len() {
+                let key: str = keys[i].clone()
+                let inner: Map<str, u64> = parse_u64_map(values[i], what)?
+                map.insert(key, inner)
+            }
+            map
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {
+            fail state_error("${what}: expected an object")
+        }
+    }
+}
+
+/// Replaces the store's persisted state (revocations and accepted builds)
+/// from the JSON snapshot written by [[TrustStore.to_state_json]]. Trusted
+/// roots are unchanged.
+pub fn TrustStore.load_state_json(
+    mut store: TrustStore,
+    json: str,
+) -> () fails { TrustError } {
+    let bytes: [u8] = json
+    let root: std.json.Value = try {
+        signed_parse_json_document(bytes, "trust state")?
+    } catch {
+        error => fail state_error("invalid trust state JSON"),
+    }
+    match root {
+        .Object { keys, values } => {
+            let revocations: Option<Revocations> = .None
+            let builds: Option<Map<str, u64>> = .None
+            let builds_by_root: Option<Map<str, Map<str, u64>>> = .None
+            let seen_revocations: bool = false
+            let seen_builds: bool = false
+            let seen_builds_by_root: bool = false
+            for i in 0..keys.len() {
+                let key: str = keys[i].clone()
+                if key == "revocations" {
+                    if seen_revocations { fail state_error("duplicate field `revocations`") }
+                    seen_revocations = true
+                    match values[i] {
+                        .Null => revocations = .None,
+                        .Object { .. } => {
+                            let envelope: SignedEnvelope = try {
+                                signed_parse_envelope_value(values[i], "trust state")?
+                            } catch {
+                                error => fail state_error("invalid revocation list"),
+                            }
+                            revocations = .Some(Revocations { envelope: envelope })
+                        }
+                        .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {
+                            fail state_error("revocations is not an object or null")
+                        }
+                    }
+                } else if key == "builds" {
+                    if seen_builds { fail state_error("duplicate field `builds`") }
+                    seen_builds = true
+                    builds = .Some(parse_u64_map(values[i], "builds")?)
+                } else if key == "buildsByRoot" {
+                    if seen_builds_by_root { fail state_error("duplicate field `buildsByRoot`") }
+                    seen_builds_by_root = true
+                    builds_by_root = .Some(parse_nested_u64_map(values[i], "buildsByRoot")?)
+                }
+                // Unknown fields are ignored, as Rust's State ignores them.
+            }
+            let builds_value: Map<str, u64> = match builds {
+                .Some(value) => value,
+                .None => fail state_error("missing field `builds`"),
+            }
+            let by_root_value: Map<str, Map<str, u64>> = match builds_by_root {
+                .Some(value) => value,
+                .None => Map.new(),
+            }
+            store.revoked = revocations
+            store.builds = builds_value
+            store.builds_by_root = by_root_value
+            ()
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {
+            fail state_error("trust state is not an object")
+        }
+    }
+}
+
+/// A store whose revocations and accepted builds are read from `json`
+/// (the snapshot written by [[TrustStore.to_state_json]]). Trusted roots are
+/// added afterwards with [[TrustStore.add_root]].
+pub fn TrustStore.from_state_json(json: str) -> TrustStore fails { TrustError } {
+    let store: TrustStore = TrustStore.new()
+    TrustStore.load_state_json(mut store, json)?
+    store
+}

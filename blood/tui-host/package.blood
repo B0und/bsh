@@ -1,0 +1,11 @@
+Package {
+    name: "bsh.tui.host"
+    entry: "bsh.tui.host.main"
+    caps: [.Env, .Fs, .Stdio, .Tty, .Clock, .Process]
+    test_caps: [.Env, .Fs, .Stdio, .Tty, .Clock, .Process]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "bsh.tui" }
+        Dep { name: "bsh.js", allow_ffi: true }
+    ]
+}

@@ -1,0 +1,313 @@
+/// Lifecycle and host-surface tests: session mode sequencing and restoration,
+/// real-engine press/resize/clock driving, incremental output and bounding.
+namespace bsh.tui.host
+
+priv const TEST_BUNDLE: str = r#"
+import { append, component, element, insert, prop, setup } from "nsh:rt";
+import { mount, signal } from "nsh";
+import { Window } from "nsh/desktop";
+setup(null, null, null, null, "{\"id\":\"test.tui\",\"name\":\"Tui\",\"version\":null,\"build\":null,\"development\":true}");
+function App() {
+    const count = signal(0);
+    const timer = signal("idle");
+    if (!globalThis.__timerStarted) {
+        globalThis.__timerStarted = true;
+        setTimeout(() => timer.set("tick"), 50);
+    }
+    return (() => {
+        const root = element("view");
+        prop(root, "style", { flex: 1, padding: 8, gap: 8 });
+        const label = element("text");
+        prop(label, "testID", "label");
+        insert(label, () => "value:" + count() + ":" + timer());
+        const button = element("view");
+        prop(button, "testID", "button");
+        prop(button, "style", { width: 48, height: 24 });
+        prop(button, "onPress", () => count.update((c) => c + 1));
+        const inner = element("text");
+        insert(inner, () => "hit");
+        append(button, inner);
+        append(root, label);
+        append(root, button);
+        return root;
+    })();
+}
+mount(() => component(Window, { id: "main", get children() { return App; } }));
+"#
+
+priv fn test_target(surface: bsh.tui.Surface) -> (u64, u64) {
+    for row in 0..surface.rows {
+        for col in 0..surface.cols {
+            if surface.press_target_at(col, row) != 0u32 {
+                return (col, row)
+            }
+        }
+    }
+    (0u64, 0u64)
+}
+
+priv fn test_click(col: u64, row: u64) -> str {
+    "\u{1b}[<0;${col + 1u64};${row + 1u64}M"
+}
+
+priv fn test_contains_row(surface: bsh.tui.Surface, needle: str) -> bool {
+    let buffer = surface.buffer()
+    for row in 0..buffer.height {
+        if buffer.row_text(row).contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+test "session enter and leave sequences cover every mode and leave once" {
+    let caps = bsh.tui.TerminalCapabilities {}
+    caps.keyboard = true
+    let enter = bsh.tui.enter_sequence(caps, true)
+    assert enter.starts_with(bsh.tui.ALT_SCREEN_ENTER)
+    assert enter.contains(bsh.tui.ALTERNATE_SCROLL_ON)
+    assert enter.contains(bsh.tui.CURSOR_HIDE)
+    assert enter.contains(bsh.tui.BRACKETED_PASTE_ON)
+    assert enter.contains(bsh.tui.FOCUS_ON)
+    assert enter.contains(bsh.tui.KEYBOARD_PUSH)
+    assert enter.contains(bsh.tui.MOUSE_ON)
+
+    let state = bsh.tui.SessionState.entered(caps, true)
+    assert state.active && state.mouse && state.keyboard
+    let leave = state.take_leave()
+    assert leave.starts_with(bsh.tui.KEYBOARD_POP)
+    assert leave.contains(bsh.tui.SYNC_OFF)
+    assert leave.contains(bsh.tui.MOUSE_OFF)
+    assert leave.contains(bsh.tui.BRACKETED_PASTE_OFF)
+    assert leave.contains(bsh.tui.FOCUS_OFF)
+    assert leave.contains(bsh.tui.ALTERNATE_SCROLL_OFF)
+    assert leave.contains(bsh.tui.ALT_SCREEN_LEAVE)
+    assert leave.contains(bsh.tui.CURSOR_SHOW)
+    assert leave.ends_with(bsh.tui.SGR_RESET)
+    // Leave alternate screen after disabling input modes, never before.
+    assert leave.find(bsh.tui.ALT_SCREEN_LEAVE)? > leave.find(bsh.tui.MOUSE_OFF)?
+    assert state.take_leave() == ""
+    assert !state.active
+
+    // No mouse and no keyboard protocol leaves those sequences out.
+    let plain = bsh.tui.TerminalCapabilities {}
+    let plain_enter = bsh.tui.enter_sequence(plain, false)
+    assert !plain_enter.contains(bsh.tui.MOUSE_ON)
+    assert !plain_enter.contains(bsh.tui.KEYBOARD_PUSH)
+    let plain_state = bsh.tui.SessionState.entered(plain, false)
+    let plain_leave = plain_state.take_leave()
+    assert !plain_leave.contains(bsh.tui.MOUSE_OFF)
+    assert !plain_leave.contains(bsh.tui.KEYBOARD_POP)
+    assert plain_leave.contains(bsh.tui.ALT_SCREEN_LEAVE)
+}
+
+test "surface lifecycle paints, presses, resizes and ticks timers" {
+    provide { bsh.js.Native } {
+        let opened = try bsh.tui.Surface.open(
+            60u64,
+            20u64,
+            bsh.tui.SurfaceOptions { synchronized: true },
+            TEST_BUNDLE,
+        )
+        let surface = match opened {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        defer bsh.tui.Surface.close(move surface)
+
+        let first = surface.render()
+        assert first.len() > 0u64
+        assert first.contains("\u{1b}[?2026h")
+        assert first.contains("\u{1b}[?2026l")
+        assert test_contains_row(surface, "value:0:idle")
+        assert test_contains_row(surface, "hit")
+        assert surface.render() == ""
+        assert surface.frames == 1u64
+
+        let target = test_target(surface)
+        assert target.0 < surface.cols && target.1 < surface.rows
+        let click = test_click(target.0, target.1)
+        let events = surface.feed(click)?
+        assert events > 0u64
+        let diff = surface.render()
+        assert diff.len() > 0u64
+        assert diff.len() < first.len()
+        assert diff.contains("1")
+        assert !diff.contains("value:1:idle")
+        assert test_contains_row(surface, "value:1:idle")
+        assert surface.render() == ""
+        assert surface.frames == 2u64
+
+        // The clock runs the 50 ms timer, and an early tick changes nothing.
+        let early = surface.tick(20u64)?
+        assert !early
+        assert test_contains_row(surface, "value:1:idle")
+        let due = surface.tick(30u64)?
+        assert due
+        assert surface.render().len() > 0u64
+        assert test_contains_row(surface, "value:1:tick")
+
+        // Resize relayouts and repaints the new grid.
+        let resized = surface.resize(40u64, 12u64)?
+        assert resized
+        assert surface.cols == 40u64 && surface.rows == 12u64
+        assert surface.buffer().width == 40u64
+        assert surface.buffer().height == 12u64
+        let repaint = surface.render()
+        assert repaint.len() > 0u64
+        assert test_contains_row(surface, "value:1:tick")
+        let same = surface.resize(40u64, 12u64)?
+        assert !same
+        assert surface.render() == ""
+    }
+}
+
+test "surface bounds clicks, input chunks and grid sizes" {
+    provide { bsh.js.Native } {
+        let opened = try bsh.tui.Surface.open(
+            50u64,
+            16u64,
+            bsh.tui.SurfaceOptions {},
+            TEST_BUNDLE,
+        )
+        let surface = match opened {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        defer bsh.tui.Surface.close(move surface)
+        let _ = surface.render()
+        let target = test_target(surface)
+
+        // Cells outside the surface never hit a view.
+        assert surface.press_target_at(50u64, target.1) == 0u32
+        assert surface.press_target_at(target.0, 16u64) == 0u32
+        assert surface.press_target_at(9999u64, 9999u64) == 0u32
+        // A cell inside the surface but away from the button does not press.
+        let empty = surface.press_target_at(49u64, 15u64)
+        assert empty == 0u32 || empty == surface.press_target_at(target.0, target.1)
+
+        // A split mouse sequence is decoded without losing the press.
+        let click = test_click(target.0, target.1)
+        let cut = click.len() / 2u64
+        let first = surface.feed(click[0..cut])?
+        assert first == 0u64
+        let second = surface.feed(click[cut..])?
+        assert second == 1u64
+        assert surface.render().len() > 0u64
+        assert test_contains_row(surface, "value:1:idle")
+
+        // Ctrl+C is a quit request, not a tree change.
+        let quit_events = surface.feed(b"\x03")?
+        assert quit_events == 1u64
+        assert surface.quit
+
+        // Zero and huge terminal grids are clamped before allocation/layout.
+        assert bsh.tui.clamp_grid(0u64, 0u64) == (bsh.tui.DEFAULT_COLUMNS, bsh.tui.DEFAULT_ROWS)
+        assert bsh.tui.clamp_grid(5000u64, 5000u64) == (bsh.tui.MAX_COLUMNS, bsh.tui.MAX_ROWS)
+        let expanded = surface.resize(0u64, 0u64)?
+        assert expanded
+        assert surface.cols == bsh.tui.DEFAULT_COLUMNS && surface.rows == bsh.tui.DEFAULT_ROWS
+        assert surface.buffer().width == bsh.tui.DEFAULT_COLUMNS
+        assert surface.buffer().height == bsh.tui.DEFAULT_ROWS
+    }
+}
+
+test "surfaces keep separate engines, grids and terminal state" {
+    provide { bsh.js.Native } {
+        let first_opened = try bsh.tui.Surface.open(
+            60u64,
+            20u64,
+            bsh.tui.SurfaceOptions { synchronized: true },
+            TEST_BUNDLE,
+        )
+        let first = match first_opened {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        defer bsh.tui.Surface.close(move first)
+        let second_opened = try bsh.tui.Surface.open(
+            30u64,
+            10u64,
+            bsh.tui.SurfaceOptions {},
+            TEST_BUNDLE,
+        )
+        let second = match second_opened {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        defer bsh.tui.Surface.close(move second)
+
+        let _ = first.render()
+        let _ = second.render()
+        let target = test_target(first)
+        let click = test_click(target.0, target.1)
+        let _ = first.feed(click)?
+        assert first.render().len() > 0u64
+        assert test_contains_row(first, "value:1:idle")
+        assert test_contains_row(second, "value:0:idle")
+
+        let _ = first.tick(50u64)?
+        assert first.render().len() > 0u64
+        assert test_contains_row(first, "value:1:tick")
+        assert test_contains_row(second, "value:0:idle")
+
+        let resized = second.resize(36u64, 12u64)?
+        assert resized
+        assert first.cols == 60u64 && first.rows == 20u64
+        assert second.cols == 36u64 && second.rows == 12u64
+        let first_diff = first.render()
+        assert first_diff == ""
+        let second_diff = second.render()
+        assert second_diff.len() > 0u64
+        assert second_diff != first_diff
+    }
+}
+
+test "surface startup errors close the engine and report the cause" {
+    provide { bsh.js.Native } {
+        let failed = try bsh.tui.Surface.open(
+            40u64,
+            12u64,
+            bsh.tui.SurfaceOptions {},
+            r#"throw new Error("startup boom");"#,
+        )
+        match failed {
+            .Ok(surface) => {
+                bsh.tui.Surface.close(move surface)
+                assert false
+            }
+            .Err(err) => {
+                assert err.message.contains("startup boom")
+            }
+        }
+        // A failed surface releases its VM and the next surface still works.
+        let opened = try bsh.tui.Surface.open(
+            40u64,
+            12u64,
+            bsh.tui.SurfaceOptions {},
+            TEST_BUNDLE,
+        )
+        let surface = match opened {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        defer bsh.tui.Surface.close(move surface)
+        let _ = surface.render()
+        assert test_contains_row(surface, "value:0:idle")
+    }
+}
