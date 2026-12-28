@@ -4,8 +4,11 @@
 Subcommands:
   full      blood check, lint, test for the whole workspace, then build
             bsh.cli.main when the workspace defines it.
-  targeted  Copy named workspace packages and their workspace dependencies to
-            an isolated temp dir and run blood check, lint and test there.
+  targeted  Copy named workspace packages, their workspace dependencies and
+            the counter fixture to an isolated temp repo and run blood check,
+            lint and test there. --base stages tracked files from a Git ref,
+            --overlay adds selected working-tree files, and --verb/--blood-arg
+            run a focused command.
   cli       Run bsh against examples/counter/App.tsx and a reference bundle
             at every prefix of +1,+1,-1, checking value, history order and
             stable buttons from the CLI tree dump.
@@ -15,6 +18,7 @@ blood/compiler/.nsh/esbuild and may be overridden by the environment.
 """
 
 import argparse
+import io
 import json
 import os
 import re
@@ -22,6 +26,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
 
@@ -81,20 +86,26 @@ def show_output(proc):
             print(stream, file=file, end="" if stream.endswith("\n") else "\n")
 
 
-def run_blood_steps(blood, cwd, env, timeout):
+def run_blood_steps(blood, cwd, env, timeout, verbs=None, extra_args=None):
+    selected = tuple(verbs) if verbs else ("check", "lint", "test")
+    extra = [str(arg) for arg in (extra_args or [])]
+    for verb in selected:
+        if verb not in ("check", "lint", "test"):
+            raise VerifyError(f"unknown Blood verb {verb!r}")
     ok = True
-    for label, verb in (("check", "check"), ("lint", "lint"), ("test", "test")):
-        proc = run_command([blood, verb], cwd, env, timeout)
+    for verb in selected:
+        proc = run_command([blood, verb, *extra], cwd, env, timeout)
         if proc.returncode:
             show_output(proc)
-            print(f"FAIL blood {label}: exit {proc.returncode}", file=sys.stderr)
+            print(f"FAIL blood {verb}: exit {proc.returncode}", file=sys.stderr)
             ok = False
         else:
-            print(f"ok: blood {label}")
+            print(f"ok: blood {verb}")
     return ok
 
 
-def read_members(blood_dir=BLOOD_DIR):
+def read_members(blood_dir=None):
+    blood_dir = BLOOD_DIR if blood_dir is None else blood_dir
     manifest = blood_dir / "workspace.blood"
     if not manifest.is_file():
         raise VerifyError(f"workspace manifest not found: {manifest}")
@@ -308,6 +319,90 @@ def subset_lock(lock_path, external_deps):
     return "Lock {\n  deps: [\n" + "\n".join(blocks) + "\n  ]\n}\n", names
 
 
+def resolve_overlay(blood_dir, repo_root, token):
+    raw = Path(token)
+    if raw.is_absolute():
+        path = raw
+    else:
+        candidate = blood_dir / raw
+        if candidate.exists():
+            path = candidate
+        else:
+            path = repo_root / raw
+    if not path.is_file():
+        raise VerifyError(f"overlay file not found: {token}")
+    resolved = path.resolve()
+    try:
+        rel = resolved.relative_to(blood_dir.resolve())
+    except ValueError as exc:
+        raise VerifyError(f"overlay must be inside {blood_dir}: {token}") from exc
+    return rel, resolved
+
+
+def stage_git_ref(repo_root, ref, selected_dirs, dest):
+    git = shutil.which("git")
+    if not git:
+        raise VerifyError("--base needs git on PATH")
+    paths = [f"blood/{rel}" for rel in selected_dirs]
+    proc = subprocess.run(
+        [git, "-C", str(repo_root), "archive", "--format=tar", ref, "--", *paths],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    if proc.returncode:
+        error = proc.stderr.decode("utf-8", "replace").strip()
+        raise VerifyError(f"git archive {ref} failed: {error or proc.returncode}")
+    try:
+        archive = tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:")
+    except tarfile.TarError as exc:
+        raise VerifyError(f"git archive {ref} produced invalid tar data: {exc}") from exc
+    with archive:
+        for member in archive.getmembers():
+            if member.isdir():
+                continue
+            if not member.isfile():
+                raise VerifyError(f"unsupported archive member: {member.name}")
+            parts = Path(member.name).parts
+            if len(parts) < 3 or parts[0] != "blood" or any(p in ("", "..") for p in parts):
+                raise VerifyError(f"unexpected archive member: {member.name}")
+            rel = Path(*parts[1:])
+            target = dest / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            source = archive.extractfile(member)
+            if source is None:
+                raise VerifyError(f"cannot read archive member: {member.name}")
+            target.write_bytes(source.read())
+            target.chmod(member.mode & 0o777 or 0o644)
+    for rel in selected_dirs:
+        if not (dest / rel / "package.blood").is_file():
+            raise VerifyError(
+                f"package {rel!r} is not present in {ref}; omit --base or include the package in the ref"
+            )
+
+
+def copy_prepared_caches(blood_dir, selected_dirs, dest):
+    for rel in selected_dirs:
+        source = blood_dir / rel / ".nsh"
+        if not source.is_dir():
+            continue
+        target = dest / rel / ".nsh"
+        if target.exists():
+            shutil.rmtree(target)
+        shutil.copytree(source, target, symlinks=True)
+
+
+def stage_repo_fixtures(root, repo_root):
+    ignore = shutil.ignore_patterns(".git", ".nsh", ".blood", "__pycache__", "*.pyc")
+    staged = []
+    for rel in ("examples/counter", "tests/compat"):
+        source = repo_root / rel
+        if not source.is_dir():
+            continue
+        shutil.copytree(source, root / rel, ignore=ignore)
+        staged.append(rel)
+        print(f"targeted fixture: {rel}")
+    return staged
+
+
 def cmd_targeted(args):
     blood, env = find_blood(), make_env()
     members = read_members()
@@ -331,13 +426,33 @@ def cmd_targeted(args):
             elif dep_rel not in selected:
                 queue.append(dep_rel)
     selected_dirs = [rel for rel in members if rel in selected]
+    base = getattr(args, "base", None)
+    overlays = [
+        resolve_overlay(BLOOD_DIR, REPO_ROOT, token)
+        for token in (getattr(args, "overlay", None) or [])
+    ]
+    verbs = getattr(args, "verbs", None) or getattr(args, "verb", None)
+    extra_args = getattr(args, "blood_args", None) or []
     with tempfile.TemporaryDirectory(prefix="bsh-verify-") as temp_dir:
-        dest = Path(temp_dir)
-        for rel in selected_dirs:
-            shutil.copytree(
-                BLOOD_DIR / rel, dest / rel,
-                ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc"),
-            )
+        root = Path(temp_dir)
+        dest = root / "blood"
+        dest.mkdir(parents=True, exist_ok=True)
+        if base:
+            stage_git_ref(REPO_ROOT, base, selected_dirs, dest)
+            copy_prepared_caches(BLOOD_DIR, selected_dirs, dest)
+            print(f"targeted base: {base}")
+        else:
+            for rel in selected_dirs:
+                shutil.copytree(
+                    BLOOD_DIR / rel, dest / rel,
+                    ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc"),
+                )
+        for rel, source in overlays:
+            target = dest / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+            print(f"targeted overlay: {rel.as_posix()}")
+        stage_repo_fixtures(root, REPO_ROOT)
         lock_text, lock_names = subset_lock(BLOOD_DIR / "package.lock", external_deps)
         if lock_text is None:
             print("targeted package.lock: omitted (no locked dependencies selected)")
@@ -355,7 +470,7 @@ def cmd_targeted(args):
             raise VerifyError("cannot rewrite members list in workspace.blood")
         (dest / "workspace.blood").write_text(rewritten, encoding="utf-8")
         print("targeted workspace packages: " + ", ".join(selected_dirs))
-        ok = run_blood_steps(blood, dest, env, args.timeout)
+        ok = run_blood_steps(blood, dest, env, args.timeout, verbs, extra_args)
     return 0 if ok else 1
 
 
@@ -690,6 +805,8 @@ def main(argv=None):
             "  python3 blood/verify.py full\n"
             "  python3 blood/verify.py targeted core compiler\n"
             "  python3 blood/verify.py targeted cli\n"
+            "  python3 blood/verify.py targeted js --base HEAD --overlay js/reactive.blood \\\n"
+            "      --verb test --blood-arg js/reactive_tests.blood --blood-arg=-k --blood-arg 'memo'\n"
             "  python3 blood/verify.py cli --reference /tmp/bsh-original/bundle.js\n"
             "  python3 blood/verify.py run -- blood check core/color.blood"
         ),
@@ -703,6 +820,22 @@ def main(argv=None):
 
     targeted = sub.add_parser("targeted", help="verify selected packages in an isolated temp dir")
     targeted.add_argument("packages", nargs="+", help="workspace package dirs, names or paths")
+    targeted.add_argument(
+        "--base", metavar="REF",
+        help="stage tracked package files from git REF instead of the working tree",
+    )
+    targeted.add_argument(
+        "--overlay", action="append", default=[], metavar="PATH",
+        help="copy a working-tree file under blood/ over the staged workspace (repeatable)",
+    )
+    targeted.add_argument(
+        "--verb", action="append", dest="verbs", choices=("check", "lint", "test"),
+        help="run only this Blood verb (repeatable; default: check, lint and test)",
+    )
+    targeted.add_argument(
+        "--blood-arg", action="append", dest="blood_args", default=[], metavar="ARG",
+        help="argument passed to each selected Blood verb; use --blood-arg=-k for leading dashes",
+    )
     targeted.add_argument("--timeout", type=timeout_value, default=600.0)
     targeted.set_defaults(func=cmd_targeted)
 

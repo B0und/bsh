@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Prepare pinned native dependencies for Blood with the standard library only.
+"""Prepare pinned native dependencies and package provenance receipts for Blood.
 
-Verified local archives (including Cargo's cache) work offline. Existing
-complete outputs are left untouched.
+Uses the Python standard library only for native archives. Verified local
+archives (including Cargo's cache) work offline, and existing complete outputs
+are left untouched. When `blood` is on PATH, runs `blood pkg fetch` so
+`package.lock` receipts are present before the first `blood check`.
 """
 
-import base64, copy, hashlib, hmac, os, platform, secrets, shutil, sys, tarfile
+import base64, copy, hashlib, hmac, os, platform, re, secrets, shutil, subprocess, sys, tarfile
 import tempfile, urllib.request
 from pathlib import Path
 
@@ -235,12 +237,44 @@ def prepare_esbuild(tempdir):
     print(f"prepared esbuild {ESBUILD_VERSION} ({key}) in {dest}")
 
 
+def prepare_packages():
+    lock = ROOT / "package.lock"
+    if not lock.is_file() or not re.search(r"\bLockedDep\s*\{", lock.read_text(encoding="utf-8")):
+        print("package dependencies: no locked dependencies to fetch")
+        return
+    blood = shutil.which("blood")
+    if blood is None:
+        print(
+            "warning: blood was not found on PATH; skipped fetching dependency receipts "
+            "(run `blood pkg fetch` in blood/ after installing Blood 0.0.25)",
+            file=sys.stderr,
+        )
+        return
+    proc = subprocess.run(
+        [blood, "pkg", "fetch"], cwd=ROOT, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    if proc.returncode:
+        for stream in (proc.stdout, proc.stderr):
+            if stream:
+                print(stream, file=sys.stderr, end="" if stream.endswith("\n") else "\n")
+        raise RuntimeError(
+            f"blood pkg fetch failed with exit {proc.returncode}; "
+            "check network access and package provenance"
+        )
+    if proc.stdout:
+        print(proc.stdout.rstrip())
+    if proc.stderr:
+        print(proc.stderr.rstrip(), file=sys.stderr)
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="blood-prepare-") as td:
         tempdir = Path(td)
         for crate in CRATES:
             prepare_crate(crate, tempdir)
         prepare_esbuild(tempdir)
+    prepare_packages()
 
 
 if __name__ == "__main__":

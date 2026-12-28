@@ -153,7 +153,7 @@ priv fn read_source(path: str) -> str needs { std.sys.Fs } fails { CliFailure } 
     }
 }
 
-priv fn bundle_source(tool: str, entry: str) -> str needs { std.sys.Process, bsh.compiler.Parser } fails { CliFailure } {
+priv fn bundle_source(tool: str, entry: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, bsh.compiler.Parser } fails { CliFailure } {
     try {
         bsh.compiler.bundle(tool, entry)?
     } catch {

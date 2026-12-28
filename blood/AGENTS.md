@@ -24,6 +24,13 @@ blood test core -k color --show-output
 blood lint core/color.blood
 ```
 
+`prepare.py` prepares the pinned native sources and esbuild, then runs
+`blood pkg fetch` so `package.lock` has verified provenance receipts in the
+active Blood cache. The fetch needs `blood` on `PATH`; when it is missing,
+`prepare.py` skips it with a warning and prints the follow-up command. In a
+fresh cache, run `prepare.py` (or `blood pkg fetch`) before `blood check`; a
+custom `XDG_CACHE_HOME` needs its own fetch.
+
 On this shared Linux host, opt in once by wrapping any Blood command or
 `verify.py` subcommand with `verify.py run --`:
 
@@ -54,7 +61,21 @@ and script issues.
   the packages you need with `verify.py targeted <package...>` (inside the
   guarded `run` on the shared host), which copies the dependency closure and
   keeps only reachable `package.lock` entries, or wait for the unrelated error
-  to clear.
+  to clear. `targeted` stages the temporary workspace under `<tmp>/blood` next
+  to `<tmp>/examples/counter` and `<tmp>/tests/compat`, so compiler tests resolve
+  the counter and compatibility fixtures; do not copy packages or `.nsh` trees
+  into scratch directories by hand. For a focused loop without manual copies,
+  stage tracked files from a clean ref and overlay only your working files, for
+  example:
+  `verify.py targeted js --base HEAD --overlay js/reactive.blood --verb test
+  --blood-arg js/reactive_tests.blood --blood-arg=-k --blood-arg memo`.
+  `--base` copies the selected packages from the Git ref plus the working
+  `.nsh` caches; `--overlay` (repeatable) replaces listed `blood/` files;
+  `--verb` (repeatable) limits verbs; `--blood-arg` (repeatable) adds arguments
+  to each selected verb. The temporary workspace is removed afterwards.
+- When changing `verify.py`, `prepare.py` or the shared guard, run
+  `python3 blood/test_tooling.py` (standard-library unit tests, no Blood
+  binary needed) as well as the guarded checks affected by the change.
 - `python3 verify.py full` must pass before handoff when the workspace is healthy.
   When changing CLI, compiler, JS or renderer paths, also run the CLI counter
   check from [README.md](README.md#cli-and-reference-bundle). Report concrete
