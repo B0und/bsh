@@ -1,0 +1,56 @@
+/// A size in bytes, as limits of what is kept (caches) are given: in
+/// mebibytes or gibibytes, typed as lengths are (`bsh.geometry`).
+///
+/// Ported from `crates/nsh-core/src/byte_size.rs`.
+namespace bsh.byte_size
+
+/// A size in bytes, made from mebibytes or gibibytes (`ByteSize.mib(256)`):
+/// how much a cache keeps at most.
+@derive(Copy, Eq, Ord, Hash, std.Default)
+pub struct ByteSize {
+    priv bytes: u64
+}
+
+/// No bytes.
+pub const ByteSize.ZERO: ByteSize = ByteSize { bytes: 0 }
+
+/// `n` mebibytes (`n` × 2²⁰ bytes), saturating at [`std.u64.MAX`].
+pub fn ByteSize.mib(n: u64) -> ByteSize {
+    ByteSize { bytes: n.saturating_mul(1u64 << 20) }
+}
+
+/// `n` gibibytes (`n` × 2³⁰ bytes), saturating at [`std.u64.MAX`].
+pub fn ByteSize.gib(n: u64) -> ByteSize {
+    ByteSize { bytes: n.saturating_mul(1u64 << 30) }
+}
+
+/// The size in bytes.
+pub fn ByteSize.bytes(value: ByteSize) -> u64 {
+    value.bytes
+}
+
+/// Whether it is no bytes.
+pub fn ByteSize.is_zero(value: ByteSize) -> bool {
+    value.bytes == 0
+}
+
+/// A size from a byte count; the public ways to make one are whole
+/// mebibytes and gibibytes, as in the Rust core.
+priv fn byte_size_from_bytes(bytes: u64) -> ByteSize {
+    ByteSize { bytes: bytes }
+}
+
+impl std.Show for ByteSize {
+    fn show(value: Self, mut s: str) {
+        if value.bytes % (1u64 << 30) == 0 && value.bytes > 0 {
+            std.text.push_u64(mut s, value.bytes >> 30)
+            s.push(" GiB")
+        } else if value.bytes % (1u64 << 20) == 0 {
+            std.text.push_u64(mut s, value.bytes >> 20)
+            s.push(" MiB")
+        } else {
+            std.text.push_u64(mut s, value.bytes)
+            s.push(" bytes")
+        }
+    }
+}

@@ -1,0 +1,444 @@
+/// Behavior tests translated from `crates/nsh-core/src/flatten_tests.rs`.
+///
+/// Tests for renderer items Blood's `Mount` does not define yet
+/// (`Component`/`MenuButton`, `Overflow`, `TreeOrder`, `LayoutAnimation`)
+/// are omitted with the corresponding implementation gaps noted in
+/// `flatten.blood`.
+namespace bsh.render
+
+priv fn fl_frame(x: f32, y: f32, w: f32, h: f32) -> bsh.geometry.Bounds {
+    bsh.geometry.Bounds {
+        origin: bsh.geometry.Point { x: x, y: y },
+        size: bsh.geometry.Size { width: w, height: h },
+    }
+}
+
+priv fn fl_create(id: u32, kind: Kind) -> Mount {
+    Mount.Create { id: id, kind: kind }
+}
+
+priv fn fl_insert(parent: u32, child: u32, before: Option<u32>) -> Mount {
+    Mount.Insert { parent: parent, child: child, before: before }
+}
+
+priv fn fl_place(id: u32, x: f32, y: f32) -> Mount {
+    Mount.Frame { id: id, frame: fl_frame(x, y, 10.0, 10.0) }
+}
+
+priv fn fl_press(id: u32) -> Mount {
+    Mount.Press { id: id, on_press: true }
+}
+
+priv fn fl_run(mut value: Flattener, move items: Vec<Mount>) -> Vec<Mount> {
+    let batch = Batch { items: move items }
+    value.rewrite(mut batch)
+    batch.items
+}
+
+priv fn fl_show(items: Vec<Mount>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        match item {
+            .Create { id, .. } => out.push("create $id"),
+            .Insert { parent, child, before } => match before {
+                .Some(b) => out.push("insert $child in $parent below $b"),
+                .None => out.push("insert $child in $parent"),
+            },
+            .Remove { id } => out.push("remove $id"),
+            .Delete { id } => out.push("delete $id"),
+            .Frame { id, frame } => {
+                out.push("frame $id ${frame.origin.x} ${frame.origin.y}")
+            },
+            .Press { id, .. } => out.push("press $id"),
+            .Style { id, .. } => out.push("style $id"),
+            .Text { id, .. } => out.push("text $id"),
+            .TestId { id, .. } => out.push("test_id $id"),
+            .Label { id, .. } => out.push("label $id"),
+            .MaxLines { id, .. } => out.push("max_lines $id"),
+            .Pointer { id, .. } => out.push("pointer $id"),
+        }
+    }
+    out
+}
+
+priv fn fl_rewritten(
+    mut value: Flattener, move items: Vec<Mount>,
+) -> Vec<str> {
+    fl_show(fl_run(mut value, move items))
+}
+
+/// Root <- 2 (View, real: under the root) <- 3 (flat) <- 4, 5 (Text).
+priv fn fl_mount_row(mut value: Flattener) -> Vec<str> {
+    let items: Vec<Mount> = [
+        fl_create(2u32, Kind.View),
+        fl_create(3u32, Kind.View),
+        fl_create(4u32, Kind.Text),
+        fl_create(5u32, Kind.Text),
+        // Bottom-up, as the core mounts a new subtree.
+        fl_insert(3u32, 4u32, .None),
+        fl_insert(3u32, 5u32, .None),
+        fl_insert(2u32, 3u32, .None),
+        fl_insert(1u32, 2u32, .None),
+        fl_place(2u32, 0.0, 0.0),
+        fl_place(3u32, 20.0, 30.0),
+        fl_place(4u32, 1.0, 2.0),
+        fl_place(5u32, 3.0, 4.0),
+    ]
+    fl_rewritten(mut value, move items)
+}
+
+priv fn fl_no_nodes(value: Flattener) -> bool {
+    let index = 0u64
+    while index < value.nodes.len() {
+        if value.nodes[index].exists {
+            return false
+        }
+        index += 1u64
+    }
+    true
+}
+
+test "layout only node gets no view and children go to the host at its offset" {
+    let mut_value: Flattener = Flattener.new()
+    let actual = fl_mount_row(mut mut_value)
+    let expected: Vec<str> = [
+        "create 2",
+        "create 4",
+        "create 5",
+        "insert 4 in 2",
+        "insert 5 in 2",
+        "insert 2 in 1",
+        "frame 2 0.0 0.0",
+        "frame 4 21.0 32.0",
+        "frame 5 23.0 34.0",
+    ]
+    assert actual == expected
+    assert mut_value.is_flat(3u32)
+    assert !mut_value.is_flat(2u32)
+}
+
+test "a flat node moving re-places its views" {
+    let mut_value: Flattener = Flattener.new()
+    let _ = fl_mount_row(mut mut_value)
+    let moving: Vec<Mount> = [fl_place(3u32, 0.0, 100.0)]
+    let expected_move: Vec<str> = ["frame 4 1.0 102.0", "frame 5 3.0 104.0"]
+    assert fl_rewritten(mut mut_value, move moving) == expected_move
+    // A size change alone moves nothing.
+    let resized: Vec<Mount> = [Mount.Frame {
+        id: 3u32,
+        frame: fl_frame(0.0, 100.0, 50.0, 50.0),
+    }]
+    let expected_none: Vec<str> = []
+    assert fl_rewritten(mut mut_value, move resized) == expected_none
+}
+
+test "anything beyond a frame keeps a new node real" {
+    let mut_value: Flattener = Flattener.new()
+    let items: Vec<Mount> = [
+        fl_create(2u32, Kind.View),
+        fl_create(3u32, Kind.View),
+        fl_press(3u32),
+        fl_insert(2u32, 3u32, .None),
+        fl_insert(1u32, 2u32, .None),
+    ]
+    let expected: Vec<str> = [
+        "create 2",
+        "create 3",
+        "press 3",
+        "insert 3 in 2",
+        "insert 2 in 1",
+    ]
+    assert fl_rewritten(mut mut_value, move items) == expected
+    assert !mut_value.is_flat(3u32)
+}
+
+test "direct children of unknown or non-view parents stay real" {
+    let mut_value: Flattener = Flattener.new()
+    let items: Vec<Mount> = [
+        fl_create(2u32, Kind.View),
+        fl_create(3u32, Kind.Scroll),
+        fl_create(4u32, Kind.View),
+        fl_insert(1u32, 2u32, .None),
+        fl_insert(2u32, 3u32, .None),
+        fl_insert(3u32, 4u32, .None),
+    ]
+    let _ = fl_run(mut mut_value, move items)
+    assert !mut_value.is_flat(2u32)
+    assert !mut_value.is_flat(4u32)
+}
+
+test "a later style promotes the flat node in place" {
+    let mut_value: Flattener = Flattener.new()
+    let _ = fl_mount_row(mut mut_value)
+    let items: Vec<Mount> = [fl_press(3u32)]
+    let expected: Vec<str> = [
+        "create 3",
+        "insert 3 in 2",
+        "frame 3 20.0 30.0",
+        "insert 4 in 3",
+        "frame 4 1.0 2.0",
+        "insert 5 in 3",
+        "frame 5 3.0 4.0",
+        "press 3",
+    ]
+    assert fl_rewritten(mut mut_value, move items) == expected
+    assert !mut_value.is_flat(3u32)
+}
+
+test "a child overhanging a flat node keeps it flat" {
+    let mut_value: Flattener = Flattener.new()
+    let _ = fl_mount_row(mut mut_value)
+    let items: Vec<Mount> = [
+        fl_create(6u32, Kind.View),
+        fl_insert(3u32, 6u32, .None),
+        Mount.Frame { id: 6u32, frame: fl_frame(-12.0, 0.0, 44.0, 44.0) },
+        fl_press(6u32),
+    ]
+    let expected: Vec<str> = [
+        "create 6",
+        "insert 6 in 2",
+        "frame 6 8.0 30.0",
+        "press 6",
+    ]
+    assert fl_rewritten(mut mut_value, move items) == expected
+    assert mut_value.is_flat(3u32)
+}
+
+test "a promotion comes before the frames it moves" {
+    let mut_value: Flattener = Flattener.new()
+    let _ = fl_mount_row(mut mut_value)
+    let items: Vec<Mount> = [
+        Mount.Frame { id: 4u32, frame: fl_frame(1.0, 2.0, 40.0, 10.0) },
+        fl_press(3u32),
+    ]
+    let expected: Vec<str> = [
+        "create 3",
+        "insert 3 in 2",
+        "frame 3 20.0 30.0",
+        "insert 4 in 3",
+        "frame 4 1.0 2.0",
+        "insert 5 in 3",
+        "frame 5 3.0 4.0",
+        "frame 4 1.0 2.0",
+        "press 3",
+    ]
+    assert fl_rewritten(mut mut_value, move items) == expected
+    assert !mut_value.is_flat(3u32)
+}
+
+test "inserts keep tree order among the host's views" {
+    let mut_value: Flattener = Flattener.new()
+    let items: Vec<Mount> = [
+        fl_create(2u32, Kind.View),
+        fl_create(3u32, Kind.View),
+        fl_create(4u32, Kind.Text),
+        fl_create(6u32, Kind.Text),
+        fl_create(7u32, Kind.Text),
+        fl_insert(1u32, 2u32, .None),
+        fl_insert(2u32, 6u32, .None),
+        fl_insert(2u32, 3u32, .None),
+        fl_insert(2u32, 7u32, .None),
+        fl_insert(3u32, 4u32, .None),
+    ]
+    let _ = fl_run(mut mut_value, move items)
+    assert mut_value.is_flat(3u32)
+    // A new last child of the flat node goes below 7, the next real view.
+    let add_last: Vec<Mount> = [
+        fl_create(5u32, Kind.Text),
+        fl_insert(3u32, 5u32, .None),
+    ]
+    let expected_last: Vec<str> = ["create 5", "insert 5 in 2 below 7"]
+    assert fl_rewritten(mut mut_value, move add_last) == expected_last
+    // Before 4: below 4.
+    let add_before: Vec<Mount> = [
+        fl_create(8u32, Kind.Text),
+        fl_insert(3u32, 8u32, .Some(4u32)),
+    ]
+    let expected_before: Vec<str> = ["create 8", "insert 8 in 2 below 4"]
+    assert fl_rewritten(mut mut_value, move add_before) == expected_before
+}
+
+test "removing and deleting a flat node handles its views" {
+    let mut_value: Flattener = Flattener.new()
+    let _ = fl_mount_row(mut mut_value)
+    let removed: Vec<Mount> = [Mount.Remove { id: 3u32 }]
+    let expected_removed: Vec<str> = ["remove 4", "remove 5"]
+    assert fl_rewritten(mut mut_value, move removed) == expected_removed
+    // Back in, at the same offset.
+    let back: Vec<Mount> = [fl_insert(2u32, 3u32, .None)]
+    let expected_back: Vec<str> = ["insert 4 in 2", "insert 5 in 2"]
+    assert fl_rewritten(mut mut_value, move back) == expected_back
+    let deleted: Vec<Mount> = [
+        Mount.Delete { id: 4u32 },
+        Mount.Delete { id: 5u32 },
+        Mount.Delete { id: 3u32 },
+    ]
+    let expected_deleted: Vec<str> = ["delete 4", "delete 5"]
+    assert fl_rewritten(mut mut_value, move deleted) == expected_deleted
+    assert !mut_value.is_flat(3u32)
+}
+
+test "moving a flat node under a non-view promotes it" {
+    let mut_value: Flattener = Flattener.new()
+    let _ = fl_mount_row(mut mut_value)
+    let items: Vec<Mount> = [
+        fl_create(9u32, Kind.Scroll),
+        fl_insert(2u32, 9u32, .None),
+        fl_insert(9u32, 3u32, .None),
+    ]
+    let expected: Vec<str> = [
+        "create 9",
+        "insert 9 in 2",
+        "create 3",
+        "insert 3 in 2 below 9",
+        "frame 3 20.0 30.0",
+        "insert 4 in 3",
+        "frame 4 1.0 2.0",
+        "insert 5 in 3",
+        "frame 5 3.0 4.0",
+        "insert 3 in 9",
+    ]
+    assert fl_rewritten(mut mut_value, move items) == expected
+}
+
+test "nested flat nodes sum their offsets" {
+    let mut_value: Flattener = Flattener.new()
+    let items: Vec<Mount> = [
+        fl_create(2u32, Kind.View),
+        fl_create(3u32, Kind.View),
+        fl_create(4u32, Kind.View),
+        fl_create(5u32, Kind.Text),
+        fl_insert(1u32, 2u32, .None),
+        fl_insert(2u32, 3u32, .None),
+        fl_insert(3u32, 4u32, .None),
+        fl_insert(4u32, 5u32, .None),
+        fl_place(3u32, 10.0, 10.0),
+        fl_place(4u32, 5.0, 5.0),
+        fl_place(5u32, 1.0, 1.0),
+    ]
+    let expected: Vec<str> = [
+        "create 2",
+        "create 5",
+        "insert 2 in 1",
+        "insert 5 in 2",
+        "frame 5 16.0 16.0",
+    ]
+    assert fl_rewritten(mut mut_value, move items) == expected
+}
+
+test "a flat node resolves to its host at its origin" {
+    let mut_value: Flattener = Flattener.new()
+    let _ = fl_mount_row(mut mut_value)
+    let (view, at, size) = mut_value.resolve(3u32)
+    assert view == 2u32
+    assert at is .Some(point) && point.x == 20.0 && point.y == 30.0
+    assert size is .Some(frame_size) && frame_size.width == 10.0
+    assert mut_value.resolve(4u32) == (4u32, .None, .None)
+}
+
+test "moving a view into a detached flat node takes it off screen" {
+    let mut_value: Flattener = Flattener.new()
+    let _ = fl_mount_row(mut mut_value)
+    let removed: Vec<Mount> = [Mount.Remove { id: 3u32 }]
+    let _ = fl_run(mut mut_value, move removed)
+    let create: Vec<Mount> = [
+        fl_create(6u32, Kind.Text),
+        fl_insert(2u32, 6u32, .None),
+    ]
+    let expected_create: Vec<str> = ["create 6", "insert 6 in 2"]
+    assert fl_rewritten(mut mut_value, move create) == expected_create
+    let into_detached: Vec<Mount> = [fl_insert(3u32, 6u32, .None)]
+    let expected_off: Vec<str> = ["remove 6"]
+    assert fl_rewritten(mut mut_value, move into_detached) == expected_off
+}
+
+test "a released subtree deletes children before the parent" {
+    let mut_value: Flattener = Flattener.new()
+    let _ = fl_mount_row(mut mut_value)
+    let items: Vec<Mount> = [
+        Mount.Delete { id: 4u32 },
+        Mount.Delete { id: 5u32 },
+        Mount.Delete { id: 3u32 },
+        Mount.Delete { id: 2u32 },
+    ]
+    let expected: Vec<str> = ["delete 4", "delete 5", "delete 2"]
+    assert fl_rewritten(mut mut_value, move items) == expected
+    assert fl_no_nodes(mut_value)
+}
+
+test "a deleted flat node takes what is kept of it out of the host" {
+    let mut_value: Flattener = Flattener.new()
+    let _ = fl_mount_row(mut mut_value)
+    // 5 is inserted elsewhere later.
+    let deleted: Vec<Mount> = [
+        Mount.Delete { id: 4u32 },
+        Mount.Delete { id: 3u32 },
+    ]
+    let expected_deleted: Vec<str> = ["delete 4", "remove 5"]
+    assert fl_rewritten(mut mut_value, move deleted) == expected_deleted
+    let reinsert: Vec<Mount> = [fl_insert(2u32, 5u32, .None)]
+    let expected_reinsert: Vec<str> = ["insert 5 in 2", "frame 5 3.0 4.0"]
+    assert fl_rewritten(mut mut_value, move reinsert) == expected_reinsert
+}
+
+test "a flat node deleted in the batch that creates it keeps nothing" {
+    let mut_value: Flattener = Flattener.new()
+    let _ = fl_mount_row(mut mut_value)
+    let items: Vec<Mount> = [
+        fl_create(6u32, Kind.View),
+        fl_create(7u32, Kind.Text),
+        fl_insert(6u32, 7u32, .None),
+        fl_insert(2u32, 6u32, .None),
+        Mount.Delete { id: 6u32 },
+        Mount.Delete { id: 7u32 },
+    ]
+    let expected: Vec<str> = ["create 7", "insert 7 in 2", "delete 7"]
+    assert fl_rewritten(mut mut_value, move items) == expected
+}
+
+test "an overlay under a flat node keeps its window frame" {
+    // A sheet declared inside a row (a flat node at 20, 30): its overlay
+    // root is placed against the window, not the host, so the row's offset
+    // is not added to it.
+    let mut_value: Flattener = Flattener.new()
+    let _ = fl_mount_row(mut mut_value)
+    let items: Vec<Mount> = [
+        fl_create(6u32, Kind.Overlay),
+        fl_create(7u32, Kind.Text),
+        fl_insert(6u32, 7u32, .None),
+        fl_insert(3u32, 6u32, .None),
+        fl_place(6u32, 0.0, 0.0),
+        fl_place(7u32, 1.0, 2.0),
+    ]
+    let expected: Vec<str> = [
+        "create 6",
+        "create 7",
+        "insert 7 in 6",
+        "insert 6 in 2",
+        "frame 6 0.0 0.0",
+        "frame 7 1.0 2.0",
+    ]
+    assert fl_rewritten(mut mut_value, move items) == expected
+    // The row moving leaves the overlay where it is.
+    let moved: Vec<Mount> = [fl_place(3u32, 0.0, 100.0)]
+    let expected_moved: Vec<str> = ["frame 4 1.0 102.0", "frame 5 3.0 104.0"]
+    assert fl_rewritten(mut mut_value, move moved) == expected_moved
+}
+
+test "unknown ids pass through unchanged" {
+    let mut_value: Flattener = Flattener.new()
+    let items: Vec<Mount> = [
+        Mount.Frame { id: 70u32, frame: fl_frame(1.0, 2.0, 3.0, 4.0) },
+        Mount.Remove { id: 71u32 },
+        Mount.Delete { id: 72u32 },
+        fl_insert(73u32, 74u32, .Some(75u32)),
+    ]
+    let expected: Vec<str> = [
+        "frame 70 1.0 2.0",
+        "remove 71",
+        "delete 72",
+        "insert 74 in 73 below 75",
+    ]
+    assert fl_rewritten(mut mut_value, move items) == expected
+    assert !mut_value.is_flat(70u32)
+}

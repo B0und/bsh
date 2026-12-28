@@ -1,0 +1,744 @@
+/// Mounting without a native view for nodes that only position children.
+///
+/// A plain container that draws nothing, takes no events and sets nothing
+/// but its frame still costs a backend one native view: created, inserted,
+/// placed and recorded in the first frame's display list. [`Flattener`]
+/// rewrites a [`Batch`] so such nodes ("flat" nodes) get no view at all:
+/// their children are inserted into the nearest real ancestor (the "host")
+/// at the summed offset of the flat nodes between them, in tree order.
+///
+/// A node is flat when it is created as [`Kind.View`], is first inserted
+/// under another `View` (real or flat), and the batch that creates it has no
+/// item about it other than `Create`, `Insert`, `Remove`, `Delete` and
+/// `Frame`. Anything else about a flat node in a later batch promotes it at
+/// the start of that batch: its view is created and put in its place at the
+/// frames of the batch before, and its real descendants move under it. The
+/// batch's own items follow, so the frames it changes move from where the
+/// views are, as one move each.
+/// A move under a parent that is not a `View` promotes the node where the
+/// move is. Promotion is one way, and moves views: a platform keeps the
+/// focus of a moved view.
+///
+/// Ported from `crates/nsh-core/src/flatten.rs` against the renderer's
+/// current [`Mount`] boundary. The Blood renderer has no `Overflow`,
+/// `TreeOrder`, `LayoutAnimation` or `Component`/`MenuButton` mount items
+/// yet, so those parts of the Rust flattener (menu-button promotion,
+/// overflow retention, tree-order filtering and animation-create
+/// suppression) have no item to act on here; they must be wired in
+/// [`Flattener.choose`], [`Flattener.apply`] and [`Flattener.promote`] when
+/// the renderer grows those variants.
+namespace bsh.render
+
+/// What a batch says of a node.
+@derive(Copy, Eq)
+priv struct Mention {
+    /// Created in the batch, as this kind.
+    created: Option<Kind> = .None
+    /// Inserted somewhere already: only the first place decides.
+    inserted: bool = false
+    /// First inserted where a flat node can be.
+    fits: bool = false
+    /// An item other than those a flat node takes is about it.
+    needs_view: bool = false
+}
+
+/// The flattener's record of one logical node.
+priv struct FlatNode {
+    exists: bool = false
+    kind: Kind = .Root
+    flat: bool = false
+    parent: Option<u32> = .None
+    children: Vec<u32> = []
+    frame: Option<bsh.geometry.Bounds> = .None
+    /// The frame last sent for it while real, in its host's coordinates.
+    sent: Option<bsh.geometry.Bounds> = .None
+    /// The batch being rewritten deletes it.
+    deleting: bool = false
+}
+
+/// Keeps the logical tree of one root's views and rewrites its batches so
+/// layout-only nodes get no native view.
+pub struct Flattener {
+    /// Node id indexes this dense slot table (renderer node ids are dense and
+    /// bounded); `exists` distinguishes holes from created nodes.
+    priv nodes: Vec<FlatNode>
+}
+
+impl std.Default for Flattener {
+    fn default() -> Self {
+        Flattener.new()
+    }
+}
+
+/// A flattener that knows no views yet.
+pub fn Flattener.new() -> Flattener {
+    Flattener { nodes: [] }
+}
+
+priv fn flat_node_new() -> FlatNode {
+    FlatNode {
+        exists: false,
+        kind: .Root,
+        flat: false,
+        parent: .None,
+        children: [],
+        frame: .None,
+        sent: .None,
+        deleting: false,
+    }
+}
+
+priv fn zero_bounds() -> bsh.geometry.Bounds {
+    bsh.geometry.Bounds {
+        origin: bsh.geometry.Point { x: 0.0, y: 0.0 },
+        size: bsh.geometry.Size { width: 0.0, height: 0.0 },
+    }
+}
+
+/// Whether `id` is mounted without a native view.
+pub fn Flattener.is_flat(value: Flattener, id: u32) -> bool {
+    let index = id.to_u64()
+    index < value.nodes.len() && value.nodes[index].exists && value.nodes[index].flat
+}
+
+/// The node whose view stands for `id`, for lookups by node id outside
+/// batches (an anchor, bounds): `id` itself when it has a view; for a
+/// flat node its host, with the node's origin in the host and its size.
+pub fn Flattener.resolve(
+    value: Flattener, id: u32,
+) -> (u32, Option<bsh.geometry.Point>, Option<bsh.geometry.Size>) {
+    if !flattener_has_node(value, id) || !value.nodes[id.to_u64()].flat {
+        return (id, .None, .None)
+    }
+    let parent = match value.nodes[id.to_u64()].parent {
+        .Some(parent) => parent,
+        .None => return (id, .None, .None),
+    }
+    let host = flattener_host(value, parent)
+    let offset = flattener_offset(value, id)
+    let frame = match value.nodes[id.to_u64()].frame {
+        .Some(frame) => frame,
+        .None => zero_bounds(),
+    }
+    let at = bsh.geometry.Point {
+        x: offset.x + frame.origin.x,
+        y: offset.y + frame.origin.y,
+    }
+    (host, .Some(at), .Some(frame.size))
+}
+
+/// Rewrite `batch` in place for the platform.
+pub fn Flattener.rewrite(mut value: Flattener, mut batch: Batch) {
+    let flat = value.choose(batch.items)
+    let passing: Set<u32> = Set.new()
+    for item in batch.items {
+        match item {
+            .Delete { id } => {
+                if flattener_has_node(value, id) {
+                    value.nodes[id.to_u64()].deleting = true
+                } else {
+                    passing.insert(id)
+                }
+            },
+            _ => {}
+        }
+    }
+    let items = std.mem.take(mut batch.items)
+    let out: Vec<Mount> = Vec.with_capacity(items.len())
+    // Promotions happen before the batch's own items.
+    let i = 0u64
+    while i < items.len() {
+        match promoted_by(items[i]) {
+            .Some(id) => {
+                if value.is_flat(id) {
+                    value.promote(id, mut out)
+                }
+            },
+            .None => {}
+        }
+        i += 1u64
+    }
+    for item in move items {
+        value.apply(move item, flat, passing, mut out)
+    }
+    batch.items = move out
+}
+
+/// The nodes this batch creates that can be flat.
+priv fn Flattener.choose(
+    value: Flattener, items: Vec<Mount>,
+) -> Set<u32> {
+    let mentions: Map<u32, Mention> = Map.new()
+    for item in items {
+        match item {
+            .Create { id, kind } => {
+                let mention = mention_for(mentions, id)
+                mention.created = .Some(kind)
+                mentions.insert(id, mention)
+            },
+            .Insert { parent, child, before: _ } => {
+                let mention = mention_for(mentions, child)
+                let was_inserted = mention.inserted
+                mention.inserted = true
+                if !was_inserted && mention.created == .Some(.View) {
+                    let parent_kind = mention_parent_kind(mentions, value, parent)
+                    if parent_kind == .Some(.View) {
+                        mention.fits = true
+                    }
+                }
+                mentions.insert(child, mention)
+            },
+            .Remove { .. } | .Delete { .. } | .Frame { .. } => {},
+            other => {
+                if subject(other) is .Some(id) {
+                    let mention = mention_for(mentions, id)
+                    mention.needs_view = true
+                    mentions.insert(id, mention)
+                }
+            },
+        }
+    }
+    let flat: Set<u32> = Set.new()
+    for id in mentions.keys_view() {
+        match mentions.lookup(id) {
+            .Some(mention) => {
+                if mention.fits && !mention.needs_view {
+                    flat.insert(id)
+                }
+            },
+            .None => {}
+        }
+    }
+    flat
+}
+
+priv fn mention_for(mentions: Map<u32, Mention>, id: u32) -> Mention {
+    match mentions.lookup(id) {
+        .Some(mention) => mention,
+        .None => Mention {},
+    }
+}
+
+priv fn mention_parent_kind(
+    mentions: Map<u32, Mention>, value: Flattener, parent: u32,
+) -> Option<Kind> {
+    let from_mentions: Option<Kind> = match mentions.lookup(parent) {
+        .Some(mention) => mention.created,
+        .None => .None,
+    }
+    match from_mentions {
+        .Some(kind) => .Some(kind),
+        .None => {
+            if flattener_has_node(value, parent) {
+                .Some(value.nodes[parent.to_u64()].kind)
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+priv fn Flattener.apply(
+    mut value: Flattener,
+    move item: Mount,
+    flat: Set<u32>,
+    passing: Set<u32>,
+    mut out: Vec<Mount>,
+) {
+    match move item {
+        .Create { id, kind } => {
+            flattener_ensure_node(mut value, id)
+            let is_flat = flat.contains(id)
+            value.nodes[id.to_u64()] = FlatNode {
+                exists: true,
+                kind: kind,
+                flat: is_flat,
+                parent: .None,
+                children: [],
+                frame: .None,
+                sent: .None,
+                deleting: passing.contains(id),
+            }
+            if !is_flat {
+                out.push(Mount.Create { id: id, kind: kind })
+            }
+        },
+        .Insert { parent, child, before } => {
+            value.insert(parent, child, before, mut out)
+        },
+        .Remove { id } => {
+            value.detach(id)
+            value.remove_views(id, mut out)
+        },
+        .Delete { id } => {
+            if !flattener_has_node(value, id) {
+                out.push(Mount.Delete { id: id })
+                return
+            }
+            let old_flat = value.nodes[id.to_u64()].flat
+            let parent = value.nodes[id.to_u64()].parent
+            let children = std.mem.take(mut value.nodes[id.to_u64()].children)
+            value.nodes[id.to_u64()] = FlatNode {
+                exists: false,
+                kind: .Root,
+                flat: false,
+                parent: .None,
+                children: [],
+                frame: .None,
+                sent: .None,
+                deleting: false,
+            }
+            // A released subtree's children need not leave their parent's
+            // list one by one; the parent goes too.
+            match parent {
+                .Some(parent) => {
+                    if flattener_has_node(value, parent)
+                        && !value.nodes[parent.to_u64()].deleting
+                    {
+                        value.forget_child(parent, id)
+                    }
+                },
+                .None => {}
+            }
+            for child in children {
+                if !flattener_has_node(value, child) {
+                    continue
+                }
+                value.nodes[child.to_u64()].parent = .None
+                let child_deleting = value.nodes[child.to_u64()].deleting
+                if old_flat && !child_deleting {
+                    value.remove_views(child, mut out)
+                }
+            }
+            if !old_flat {
+                out.push(Mount.Delete { id: id })
+            }
+        },
+        .Frame { id, frame } => {
+            if !flattener_has_node(value, id) {
+                out.push(Mount.Frame { id: id, frame: frame })
+                return
+            }
+            let old_frame = value.nodes[id.to_u64()].frame
+            let moved = match old_frame {
+                .Some(previous) => previous.origin != frame.origin,
+                .None => true,
+            }
+            value.nodes[id.to_u64()].frame = .Some(frame)
+            if value.nodes[id.to_u64()].flat {
+                if moved {
+                    let descendants = flattener_real_descendants(value, id)
+                    for descendant in descendants {
+                        flattener_sync_frame(mut value, descendant, false, mut out)
+                    }
+                }
+            } else {
+                flattener_sync_frame(mut value, id, true, mut out)
+            }
+        },
+        other => {
+            out.push(move other)
+        },
+    }
+}
+
+priv fn Flattener.insert(
+    mut value: Flattener,
+    parent: u32,
+    child: u32,
+    before: Option<u32>,
+    mut out: Vec<Mount>,
+) {
+    let parent_is_view = flattener_has_node(value, parent)
+        && value.nodes[parent.to_u64()].kind == .View
+    if value.is_flat(child) && !parent_is_view {
+        value.promote(child, mut out)
+    }
+    let was_attached = flattener_has_node(value, child)
+        && match value.nodes[child.to_u64()].parent {
+            .Some(_) => true,
+            .None => false,
+        }
+    value.detach(child)
+    if flattener_has_node(value, child) {
+        value.nodes[child.to_u64()].parent = .Some(parent)
+    }
+    if !flattener_has_node(value, parent) {
+        // A parent this flattener never saw created (the root, a window's
+        // views): it and the child are real, as sent.
+        out.push(Mount.Insert {
+            parent: parent,
+            child: child,
+            before: before,
+        })
+        return
+    }
+    let at = match before {
+        .Some(b) => match vec_position_u32(value.nodes[parent.to_u64()].children, b) {
+            .Some(position) => position,
+            .None => value.nodes[parent.to_u64()].children.len(),
+        },
+        .None => value.nodes[parent.to_u64()].children.len(),
+    }
+    vec_insert_at_u32(mut value.nodes[parent.to_u64()].children, at, child)
+    let host = flattener_host(value, parent)
+    if value.is_flat(host) {
+        // Under a flat subtree not in the tree yet: its views go in when
+        // it does, and leave where they were until then.
+        if was_attached {
+            value.remove_views(child, mut out)
+        }
+        return
+    }
+    // Between real views the core's sibling is already the right one.
+    let before_ok = match before {
+        .None => true,
+        .Some(b) => !value.is_flat(b),
+    }
+    let below: Option<u32> = if host == parent && before_ok {
+        before
+    } else {
+        flattener_next_real_after(value, child, host)
+    }
+    let views: Vec<u32> = if value.is_flat(child) {
+        flattener_real_descendants(value, child)
+    } else {
+        [child]
+    }
+    for view in views {
+        out.push(Mount.Insert {
+            parent: host,
+            child: view,
+            before: below,
+        })
+        flattener_sync_frame(mut value, view, false, mut out)
+    }
+}
+
+/// Detach `id` from its logical parent's children.
+priv fn Flattener.detach(mut value: Flattener, id: u32) {
+    if !flattener_has_node(value, id) {
+        return
+    }
+    let parent = match value.nodes[id.to_u64()].parent {
+        .Some(parent) => parent,
+        .None => return,
+    }
+    value.nodes[id.to_u64()].parent = .None
+    if flattener_has_node(value, parent) {
+        value.forget_child(parent, id)
+    }
+}
+
+priv fn Flattener.forget_child(mut value: Flattener, id: u32, child: u32) {
+    let at = vec_position_u32(value.nodes[id.to_u64()].children, child)
+    match at {
+        .Some(position) => {
+            vec_remove_at_u32(mut value.nodes[id.to_u64()].children, position)
+        },
+        .None => {}
+    }
+}
+
+priv fn Flattener.remove_views(
+    value: Flattener, id: u32, mut out: Vec<Mount>,
+) {
+    if value.is_flat(id) {
+        for view in flattener_real_descendants(value, id) {
+            out.push(Mount.Remove { id: view })
+        }
+    } else {
+        out.push(Mount.Remove { id: id })
+    }
+}
+
+/// Give flat `id` its view: create it where it is and move its real
+/// descendants under it.
+priv fn Flattener.promote(
+    mut value: Flattener, id: u32, mut out: Vec<Mount>,
+) {
+    let moved = flattener_real_descendants(value, id)
+    if !flattener_has_node(value, id) {
+        return
+    }
+    value.nodes[id.to_u64()].flat = false
+    let kind = value.nodes[id.to_u64()].kind
+    let parent = value.nodes[id.to_u64()].parent
+    out.push(Mount.Create { id: id, kind: kind })
+    match parent {
+        .Some(parent) => {
+            let host = flattener_host(value, parent)
+            if !value.is_flat(host) {
+                let below = flattener_next_real_after(value, id, host)
+                out.push(Mount.Insert {
+                    parent: host,
+                    child: id,
+                    before: below,
+                })
+            }
+        },
+        .None => {}
+    }
+    flattener_sync_frame(mut value, id, false, mut out)
+    for view in moved {
+        out.push(Mount.Insert {
+            parent: id,
+            child: view,
+            before: .None,
+        })
+        flattener_sync_frame(mut value, view, false, mut out)
+    }
+}
+
+priv fn flattener_has_node(value: Flattener, id: u32) -> bool {
+    let index = id.to_u64()
+    index < value.nodes.len() && value.nodes[index].exists
+}
+
+priv fn flattener_ensure_node(mut value: Flattener, id: u32) {
+    while value.nodes.len() <= id.to_u64() {
+        value.nodes.push(flat_node_new())
+    }
+}
+
+/// The nearest real node at or above `id` (`id` itself when unknown).
+priv fn flattener_host(value: Flattener, id: u32) -> u32 {
+    let at = id
+    let walking = true
+    while walking {
+        if flattener_has_node(value, at) {
+            let node = value.nodes[at.to_u64()]
+            match node.parent {
+                .Some(parent) => {
+                    if node.flat {
+                        at = parent
+                    } else {
+                        walking = false
+                    }
+                },
+                .None => walking = false,
+            }
+        } else {
+            walking = false
+        }
+    }
+    at
+}
+
+/// The offset of `id`'s frame origin in its host: the summed origins of
+/// the flat nodes between them. An overlay's root is placed against its
+/// window, not its parent, so it has no offset (the renderer's `Overlay`
+/// kind stands in for Rust's `Modal` here).
+priv fn flattener_offset(value: Flattener, id: u32) -> bsh.geometry.Point {
+    let x = 0.0f32
+    let y = 0.0f32
+    let at: Option<u32> = if flattener_has_node(value, id) {
+        if value.nodes[id.to_u64()].kind != .Overlay {
+            value.nodes[id.to_u64()].parent
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let walking = true
+    while walking {
+        match at {
+            .Some(parent) => {
+                if !flattener_has_node(value, parent) {
+                    walking = false
+                } else {
+                    let node = value.nodes[parent.to_u64()]
+                    if !node.flat {
+                        walking = false
+                    } else {
+                        match node.frame {
+                            .Some(frame) => {
+                                x += frame.origin.x
+                                y += frame.origin.y
+                            },
+                            .None => {}
+                        }
+                        at = node.parent
+                    }
+                }
+            },
+            .None => walking = false,
+        }
+    }
+    bsh.geometry.Point { x: x, y: y }
+}
+
+/// Send real `id`'s frame in its host's coordinates (unless already sent,
+/// or `force`).
+priv fn flattener_sync_frame(
+    mut value: Flattener, id: u32, force: bool, mut out: Vec<Mount>,
+) {
+    if !flattener_has_node(value, id) {
+        return
+    }
+    let frame = match value.nodes[id.to_u64()].frame {
+        .Some(frame) => frame,
+        .None => return,
+    }
+    let offset = flattener_offset(value, id)
+    let placed = bsh.geometry.Bounds {
+        origin: bsh.geometry.Point {
+            x: frame.origin.x + offset.x,
+            y: frame.origin.y + offset.y,
+        },
+        size: frame.size,
+    }
+    if !force && value.nodes[id.to_u64()].sent == .Some(placed) {
+        return
+    }
+    value.nodes[id.to_u64()].sent = .Some(placed)
+    out.push(Mount.Frame { id: id, frame: placed })
+}
+
+/// The topmost real nodes inside flat `id`, in tree order.
+priv fn flattener_real_descendants(value: Flattener, id: u32) -> Vec<u32> {
+    let views: Vec<u32> = []
+    if flattener_has_node(value, id) {
+        let index = 0u64
+        while index < value.nodes[id.to_u64()].children.len() {
+            let child = value.nodes[id.to_u64()].children[index]
+            flattener_collect_real(value, child, mut views)
+            index += 1u64
+        }
+    }
+    views
+}
+
+priv fn flattener_collect_real(
+    value: Flattener, id: u32, mut views: Vec<u32>,
+) {
+    if flattener_has_node(value, id) && value.nodes[id.to_u64()].flat {
+        let index = 0u64
+        while index < value.nodes[id.to_u64()].children.len() {
+            let child = value.nodes[id.to_u64()].children[index]
+            flattener_collect_real(value, child, mut views)
+            index += 1u64
+        }
+    } else {
+        views.push(id)
+    }
+}
+
+priv fn flattener_first_real(value: Flattener, id: u32) -> Option<u32> {
+    if flattener_has_node(value, id) && value.nodes[id.to_u64()].flat {
+        let index = 0u64
+        while index < value.nodes[id.to_u64()].children.len() {
+            let child = value.nodes[id.to_u64()].children[index]
+            match flattener_first_real(value, child) {
+                .Some(found) => return .Some(found),
+                .None => {}
+            }
+            index += 1u64
+        }
+        .None
+    } else {
+        .Some(id)
+    }
+}
+
+/// The first real view after `id`'s subtree among `host`'s views, the
+/// sibling to insert `id`'s views below (`None`: on top).
+priv fn flattener_next_real_after(
+    value: Flattener, id: u32, host: u32,
+) -> Option<u32> {
+    let at = id
+    let looking = true
+    while looking {
+        if !flattener_has_node(value, at) {
+            return .None
+        }
+        let parent = match value.nodes[at.to_u64()].parent {
+            .Some(parent) => parent,
+            .None => return .None,
+        }
+        if !flattener_has_node(value, parent) {
+            return .None
+        }
+        let siblings = value.nodes[parent.to_u64()].children
+        let position = match vec_position_u32(siblings, at) {
+            .Some(position) => position,
+            .None => return .None,
+        }
+        let index = position + 1u64
+        while index < siblings.len() {
+            match flattener_first_real(value, siblings[index]) {
+                .Some(found) => return .Some(found),
+                .None => {}
+            }
+            index += 1u64
+        }
+        if parent == host {
+            return .None
+        }
+        at = parent
+    }
+    .None
+}
+
+/// The node an item promotes when that node is flat: the one it is about,
+/// unless the item is one a flat node takes.
+priv fn promoted_by(item: Mount) -> Option<u32> {
+    match item {
+        .Create { .. }
+        | .Insert { .. }
+        | .Remove { .. }
+        | .Delete { .. }
+        | .Frame { .. } => .None,
+        other => subject(other),
+    }
+}
+
+/// The view an item is about, for the items that name one.
+priv fn subject(item: Mount) -> Option<u32> {
+    match item {
+        .Create { id, .. }
+        | .Insert { child: id, .. }
+        | .Remove { id }
+        | .Delete { id }
+        | .Style { id, .. }
+        | .Text { id, .. }
+        | .Press { id, .. }
+        | .TestId { id, .. }
+        | .Label { id, .. }
+        | .MaxLines { id, .. }
+        | .Pointer { id, .. }
+        | .Frame { id, .. } => .Some(id),
+    }
+}
+
+priv fn vec_position_u32(values: Vec<u32>, wanted: u32) -> Option<u64> {
+    let index = values.len()
+    while index > 0u64 {
+        index -= 1u64
+        if values[index] == wanted {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+priv fn vec_insert_at_u32(mut values: Vec<u32>, at: u64, value: u32) {
+    values.push(value)
+    let index = values.len() - 1u64
+    while index > at {
+        let previous = values[index - 1u64]
+        values[index] = previous
+        index -= 1u64
+    }
+    values[at] = value
+}
+
+priv fn vec_remove_at_u32(mut values: Vec<u32>, at: u64) {
+    let index = at
+    while index + 1u64 < values.len() {
+        values[index] = values[index + 1u64]
+        index += 1u64
+    }
+    values.truncate(values.len() - 1u64)
+}

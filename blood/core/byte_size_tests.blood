@@ -1,0 +1,22 @@
+/// Behavior tests translated from `crates/nsh-core/src/byte_size.rs`.
+namespace bsh.byte_size
+
+test "sizes are made from mebibytes" {
+    assert ByteSize.mib(256).bytes() == 256u64 << 20
+    assert ByteSize.gib(2) == ByteSize.mib(2048)
+    assert ByteSize.mib(0).is_zero()
+    assert ByteSize.mib(std.u64.MAX).bytes() == std.u64.MAX
+    assert std.text.show(ByteSize.mib(256)) == "256 MiB"
+    assert std.text.show(ByteSize.gib(1)) == "1 GiB"
+}
+
+test "conversion boundaries saturate and display whole units" {
+    assert ByteSize.ZERO == ByteSize.mib(0)
+    assert ByteSize.gib(std.u64.MAX).bytes() == std.u64.MAX
+    assert std.text.show(ByteSize.ZERO) == "0 MiB"
+    assert std.text.show(ByteSize.mib(1)) == "1 MiB"
+    assert std.text.show(ByteSize.gib(2)) == "2 GiB"
+    assert std.text.show(byte_size_from_bytes((2u64 << 30) + (1u64 << 20))) == "2049 MiB"
+    assert std.text.show(byte_size_from_bytes((1u64 << 30) + 1u64)) == "1073741825 bytes"
+    assert std.text.show(byte_size_from_bytes(1u64)) == "1 bytes"
+}

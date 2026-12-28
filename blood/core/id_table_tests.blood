@@ -1,0 +1,116 @@
+/// Behavior tests translated from `crates/nsh-core/src/id_table.rs`.
+namespace bsh.id_table
+
+test "entries go in and out by id" {
+    let t: IdTable<str> = IdTable.new()
+    assert t.get_view(3) == .None
+    assert t.insert(3, "a") == .None
+    assert t.insert(3, "b") == .Some("a")
+    assert t.get_cloned(3) == .Some("b")
+    assert t.with_mut(3) { value => value = "c" } == .Some(())
+    assert t.get_view(3) is .Some(value) && value == "c"
+    assert t.len() == 1u64
+    assert t.remove(3) == .Some("c")
+    assert t.remove(3) == .None
+    assert t.is_empty()
+}
+
+test "memory follows the ids in use not every id made" {
+    let t: IdTable<u64> = IdTable.new()
+    // A long-lived entry, then a stream of short-lived ones with ever
+    // higher ids, as an app makes and drops nodes.
+    assert t.insert(1, 1u64) == .None
+    let live: Vec<u64> = []
+    let head = 0u64
+    let id = 2u64
+    while id < 2_000_000u64 {
+        assert t.insert(id, id) == .None
+        live.push(id)
+        if live.len() - head > 500u64 {
+            let old = live[head]
+            head += 1u64
+            assert t.remove(old) == .Some(old)
+        }
+        id += 1u64
+    }
+    assert t.len() == 501u64
+    assert t.pages() <= 3u64
+    assert t.get_cloned(1) == .Some(1u64)
+    // The newest ids are all still there.
+    let i = head
+    while i < live.len() {
+        let id = live[i]
+        assert t.get_cloned(id) == .Some(id)
+        i += 1u64
+    }
+}
+
+test "the last pages go when they empty" {
+    let t: IdTable<u64> = IdTable.new()
+    assert t.insert(5, 5u64) == .None
+    assert t.insert(10u64 * PAGE, 10u64) == .None
+    assert t.extent() == 11u64 * PAGE
+    assert t.remove(10u64 * PAGE) == .Some(10u64)
+    assert t.extent() == PAGE
+    assert t.remove(5) == .Some(5u64)
+    assert t.extent() == 0u64
+}
+
+test "a walk visits the entries in id order and skips freed pages" {
+    let t: IdTable<str> = IdTable.new()
+    assert t.insert(3u64 * PAGE + 2u64, "c") == .None
+    assert t.insert(1, "a") == .None
+    assert t.insert(PAGE + 5u64, "b") == .None
+    assert t.remove(PAGE + 5u64) == .Some("b")
+    let seen: Vec<(u64, str)> = []
+    t.for_each { id, value => seen.push((id, value.clone())) }
+    assert seen.len() == 2u64
+    assert seen[0] == (1u64, "a")
+    assert seen[1] == (3u64 * PAGE + 2u64, "c")
+
+    t.for_each_mut { id, value =>
+        if id == 1u64 {
+            value = "x"
+        } else {
+            value = "y"
+        }
+    }
+    assert t.get_cloned(1) == .Some("x")
+    assert t.get_cloned(3u64 * PAGE + 2u64) == .Some("y")
+}
+
+test "page boundaries, replacement and reused spare pages keep exact state" {
+    let t: IdTable<u64> = IdTable.new()
+    assert t.insert(PAGE - 1u64, 10u64) == .None
+    assert t.insert(PAGE, 20u64) == .None
+    assert t.extent() == 2u64 * PAGE
+    assert t.pages() == 2u64
+    assert t.len() == 2u64
+    // Replacing an existing id does not change the length or page count.
+    assert t.insert(PAGE - 1u64, 11u64) == .Some(10u64)
+    assert t.len() == 2u64 && t.pages() == 2u64
+    // Empty the middle page, then the last: trailing holes trim, spare reuse
+    // returns the same page id.
+    assert t.insert(2u64 * PAGE, 30u64) == .None
+    assert t.remove(PAGE) == .Some(20u64)
+    assert t.extent() == 3u64 * PAGE
+    assert t.pages() == 2u64
+    assert t.insert(2u64 * PAGE, 31u64) == .Some(30u64)
+    assert t.remove(2u64 * PAGE) == .Some(31u64)
+    // Removing the last page cascades through the freed middle page too.
+    assert t.extent() == PAGE
+    assert t.pages() == 1u64
+    assert t.len() == 1u64
+    assert t.remove(0u64) == .None
+    assert t.remove(PAGE) == .None
+    assert t.get_view(PAGE - 1u64) is .Some(value) && value == 11u64
+    let again: IdTable<u64> = IdTable.new()
+    assert again.insert(0u64, 0u64) == .None
+    assert again.remove(0u64) == .Some(0u64)
+    assert again.insert(0u64, 7u64) == .None
+    assert again.get_cloned(0u64) == .Some(7u64)
+    assert again.extent() == PAGE
+    assert again.pages() == 1u64
+    again.clear()
+    assert again.is_empty() && again.extent() == 0u64 && again.pages() == 0u64
+}

@@ -1,0 +1,622 @@
+/// Behavior and invariant tests translated from
+/// `crates/nsh-core/src/chunked_slab.rs`.
+namespace bsh.chunked_slab
+
+priv fn expect_contains(slab: Slab<u64>, key: u64, expected: u64) {
+    match slab.get_view(key) {
+        .Some(value) => assert value == expected,
+        .None => assert false,
+    }
+}
+
+priv fn slab_value<T: std.Eq>(slab: Slab<T>, key: u64, expected: T) -> bool {
+    match slab.get_view(key) {
+        .Some(value) => value == expected,
+        .None => false,
+    }
+}
+
+priv fn assert_invariants<T>(slab: Slab<T>) {
+    if slab.chunks.len() > 0u64 {
+        assert slab.chunks[slab.chunks.len() - 1u64].entries.len() > 0u64
+    }
+    if slab.spare.len() > 0u64 {
+        assert slab.spare.len() == CHUNK
+        for entry in slab.spare {
+            if entry is .Occupied(_) {
+                assert false
+            }
+        }
+    }
+
+    let total_live = 0u64
+    let expected_partial: Set<u32> = Set.new()
+    let expected_empty: Set<u32> = Set.new()
+    let ci = 0u64
+    while ci < slab.chunks.len() {
+        let chunk = slab.chunks[ci]
+        if chunk.entries.len() == 0u64 {
+            assert chunk.live == 0u16
+            assert chunk.used == 0u16
+            assert chunk.free_head == NONE
+            expected_empty.insert(ci.to_u32())
+        } else {
+            assert chunk.entries.len() == CHUNK
+            let live = chunk.live.to_u64()
+            let used = chunk.used.to_u64()
+            assert live >= 1u64 && live <= CHUNK
+            assert live <= used && used <= CHUNK
+            total_live += live
+
+            let occupied = 0u64
+            let idx = 0u64
+            while idx < used {
+                if chunk.entries[idx] is .Occupied(_) {
+                    occupied += 1u64
+                }
+                idx += 1u64
+            }
+            assert occupied == live
+            idx = used
+            while idx < CHUNK {
+                if chunk.entries[idx] is .Occupied(_) {
+                    assert false
+                }
+                idx += 1u64
+            }
+
+            let seen_free: Set<u16> = Set.new()
+            let cur = chunk.free_head
+            while cur != NONE {
+                assert cur.to_u64() < used
+                assert seen_free.insert(cur)
+                match chunk.entries[cur.to_u64()] {
+                    .Vacant(next) => cur = next,
+                    .Occupied(_) => assert false,
+                }
+            }
+            assert seen_free.len() == used - live
+
+            if live < CHUNK {
+                expected_partial.insert(ci.to_u32())
+            } else {
+                assert used == CHUNK
+                assert chunk.free_head == NONE
+                assert chunk.prev == NO_CHUNK
+                assert chunk.next == NO_CHUNK
+            }
+        }
+        ci += 1u64
+    }
+    assert total_live == slab.len
+
+    let visited: Set<u32> = Set.new()
+    let prev = NO_CHUNK
+    let cur = slab.partial_head
+    while cur != NO_CHUNK {
+        assert visited.insert(cur)
+        let chunk = slab.chunks[cur.to_u64()]
+        assert chunk.prev == prev
+        prev = cur
+        cur = chunk.next
+    }
+    assert visited.len() == expected_partial.len()
+    for id in expected_partial.items_view() {
+        assert visited.contains(id)
+    }
+
+    let empty_visited: Set<u32> = Set.new()
+    let empty_prev = NO_CHUNK
+    let empty_cur = slab.empty_head
+    while empty_cur != NO_CHUNK {
+        assert empty_visited.insert(empty_cur)
+        let chunk = slab.chunks[empty_cur.to_u64()]
+        assert chunk.prev == empty_prev
+        empty_prev = empty_cur
+        empty_cur = chunk.next
+    }
+    assert empty_visited.len() == expected_empty.len()
+    for id in expected_empty.items_view() {
+        assert empty_visited.contains(id)
+    }
+
+    let count = 0u64
+    let last: Option<u64> = .None
+    slab.for_each { key, _value =>
+        if last is .Some(previous) {
+            assert key > previous
+        }
+        last = .Some(key)
+        count += 1u64
+    }
+    assert count == slab.len
+}
+
+priv fn remove_at(mut v: Vec<u64>, at: u64) -> u64 {
+    let value = v[at]
+    let i = at
+    while i + 1u64 < v.len() {
+        v[i] = v[i + 1u64]
+        i += 1u64
+    }
+    v.truncate(v.len() - 1u64)
+    value
+}
+
+priv fn xorshift(state: u64) -> u64 {
+    let x = state
+    x ^= x << 13u64
+    x ^= x >> 7u64
+    x ^= x << 17u64
+    x
+}
+
+test "reuses keys like slab" {
+    let ours: Slab<u64> = Slab.new()
+    let slots: Vec<Option<u64>> = []
+    let free: Vec<u64> = []
+    let keys: Vec<u64> = []
+    let next_key = 0u64
+    let i = 0u64
+    while i < 1000u64 {
+        let expected_key = if free.len() > 0u64 {
+            let key = free[free.len() - 1u64]
+            free.truncate(free.len() - 1u64)
+            key
+        } else {
+            next_key
+        }
+        let a = ours.insert(i)
+        assert a == expected_key
+        while slots.len() <= a {
+            slots.push(.None)
+        }
+        slots[a] = .Some(i)
+        if a == next_key {
+            next_key += 1u64
+        }
+        keys.push(a)
+        if i % 3u64 == 0u64 {
+            let k = remove_at(mut keys, keys.len() / 2u64)
+            let expected = match slots[k] {
+                .Some(value) => value,
+                .None => 0u64,
+            }
+            assert ours.try_remove(k) == .Some(expected)
+            slots[k] = .None
+            free.push(k)
+        }
+        assert ours.len() == keys.len()
+        assert ours.vacant_key() == if free.len() > 0u64 {
+            free[free.len() - 1u64]
+        } else {
+            next_key
+        }
+        i += 1u64
+    }
+    assert_invariants(ours)
+    let expected: Vec<(u64, u64)> = []
+    let slot = 0u64
+    while slot < slots.len() {
+        if slots[slot] is .Some(value) {
+            expected.push((slot, value))
+        }
+        slot += 1u64
+    }
+    let actual: Vec<(u64, u64)> = []
+    ours.for_each { key, value => actual.push((key, value)) }
+    assert actual == expected
+    assert !ours.contains(5000u64)
+    let first = keys[0u64]
+    let first_value = match slots[first] {
+        .Some(value) => value,
+        .None => 0u64,
+    }
+    assert ours.try_remove(first) == .Some(first_value)
+    assert ours.try_remove(first) == .None
+    assert_invariants(ours)
+}
+
+test "peak then full removal releases chunks" {
+    let peak = 10_000u64
+    let expected_peak_chunks = (peak + CHUNK - 1u64) / CHUNK
+    let reverse_index = 0u64
+    while reverse_index < 2u64 {
+        let reverse = reverse_index == 1u64
+        let slab: Slab<u64> = Slab.new()
+        let keys: Vec<u64> = Vec.with_capacity(peak)
+        let i = 0u64
+        while i < peak {
+            let k = slab.insert(i)
+            assert k == i
+            keys.push(k)
+            i += 1u64
+        }
+        assert slab.len() == peak
+        assert slab.allocated_chunks() == expected_peak_chunks
+        assert_invariants(slab)
+        if reverse {
+            keys.reverse()
+        }
+        for k in keys {
+            assert slab.try_remove(k) == .Some(k)
+        }
+        assert slab.is_empty()
+        assert slab.len() == 0u64
+        assert slab.allocated_chunks() <= 1u64
+        assert slab.chunks.len() == 0u64
+        assert_invariants(slab)
+
+        let reused: Vec<u64> = Vec.with_capacity(500u64)
+        let j = 0u64
+        while j < 500u64 {
+            let expected_key = slab.vacant_key()
+            let k = slab.insert(j + 10_000u64)
+            assert k == expected_key
+            assert k == j
+            reused.push(k)
+            j += 1u64
+        }
+        assert slab.allocated_chunks() == (500u64 + CHUNK - 1u64) / CHUNK
+        let n = 0u64
+        while n < reused.len() {
+            expect_contains(slab, reused[n], n + 10_000u64)
+            n += 1u64
+        }
+        assert_invariants(slab)
+        reverse_index += 1u64
+    }
+}
+
+test "reinsert after peak and clear reuses low indices" {
+    let peak = 10_000u64
+    let slab: Slab<u64> = Slab.new()
+    let i = 0u64
+    while i < peak {
+        let _ = slab.insert(i)
+        i += 1u64
+    }
+    assert slab.allocated_chunks() == (peak + CHUNK - 1u64) / CHUNK
+    assert_invariants(slab)
+
+    slab.clear()
+    assert slab.is_empty()
+    assert slab.len() == 0u64
+    assert slab.allocated_chunks() == 0u64
+    assert slab.capacity() == 0u64
+    assert slab.vacant_key() == 0u64
+    assert_invariants(slab)
+
+    let seen: Set<u64> = Set.new()
+    let j = 0u64
+    while j < 5_000u64 {
+        let expected = slab.vacant_key()
+        let k = slab.insert(j * 3u64)
+        assert k == expected
+        assert k < 5_000u64
+        assert seen.insert(k)
+        j += 1u64
+    }
+    assert slab.len() == 5_000u64
+    assert slab.allocated_chunks() == (5_000u64 + CHUNK - 1u64) / CHUNK
+    let n = 0u64
+    while n < 5_000u64 {
+        expect_contains(slab, n, n * 3u64)
+        n += 1u64
+    }
+    assert_invariants(slab)
+}
+
+priv fn keep_contains(keep: [u64; 4], value: u64) -> bool {
+    let i = 0u64
+    while i < 4u64 {
+        if keep[i] == value {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "partial removal and middle chunk release and refill" {
+    let slab: Slab<u64> = Slab.new()
+    let total = 4u64 * CHUNK
+    let i = 0u64
+    while i < total {
+        assert slab.insert(i) == i
+        i += 1u64
+    }
+    assert slab.allocated_chunks() == 4u64
+
+    let keep: [u64; 4] = [0u64, CHUNK + 7u64, 2u64 * CHUNK + 128u64, 3u64 * CHUNK + (CHUNK - 1u64)]
+    i = 0u64
+    while i < total {
+        if !keep_contains(keep, i) {
+            assert slab.try_remove(i) == .Some(i)
+        }
+        i += 1u64
+    }
+    assert slab.len() == 4u64
+    assert slab.allocated_chunks() == 4u64
+    let k = 0u64
+    while k < 4u64 {
+        expect_contains(slab, keep[k], keep[k])
+        k += 1u64
+    }
+    assert_invariants(slab)
+
+    assert slab.try_remove(keep[1]) == .Some(keep[1])
+    assert slab.try_remove(keep[2]) == .Some(keep[2])
+    assert slab.len() == 2u64
+    assert slab.allocated_chunks() == 3u64
+    assert slab.chunks[1u64].entries.len() == 0u64
+    assert slab.chunks[2u64].entries.len() == 0u64
+    expect_contains(slab, keep[0], keep[0])
+    expect_contains(slab, keep[3], keep[3])
+    assert !slab.contains(keep[1])
+    assert slab.try_remove(keep[1]) == .None
+    assert !slab.contains(keep[2])
+    assert_invariants(slab)
+
+    let n = 0u64
+    while n < 2u64 * (CHUNK - 1u64) {
+        let expected = slab.vacant_key()
+        let key = slab.insert(10_000u64 + n)
+        assert key == expected
+        let ci = key >> SHIFT
+        assert ci == 0u64 || ci == 3u64
+        n += 1u64
+    }
+    assert slab.len() == 2u64 * CHUNK
+    assert slab.allocated_chunks() == 3u64
+    assert_invariants(slab)
+
+    let allocs_before_refill = slab.allocations()
+    let expected = slab.vacant_key()
+    let refilled = slab.insert(99_999u64)
+    assert refilled == expected
+    let refilled_ci = refilled >> SHIFT
+    assert refilled_ci == 1u64 || refilled_ci == 2u64
+    assert (refilled & (CHUNK - 1u64)) == 0u64
+    assert slab.allocations() == allocs_before_refill
+    assert slab.allocated_chunks() == 3u64
+    assert slab.chunks.len() == 4u64
+    expect_contains(slab, refilled, 99_999u64)
+    assert_invariants(slab)
+
+    n = 0u64
+    while n < CHUNK - 1u64 {
+        let key = slab.insert(20_000u64 + n)
+        assert key >> SHIFT == refilled_ci
+        n += 1u64
+    }
+    let other_middle = slab.insert(88_888u64)
+    let other_ci = other_middle >> SHIFT
+    assert other_ci == 3u64 - refilled_ci
+    assert slab.chunks.len() == 4u64
+    assert slab.allocated_chunks() == 4u64
+    expect_contains(slab, keep[0], keep[0])
+    expect_contains(slab, keep[3], keep[3])
+    assert_invariants(slab)
+
+    let pick = 0u64
+    let chunk_ids: [u64; 3] = [1u64, 2u64, 3u64]
+    while pick < 3u64 {
+        let ci = chunk_ids[pick]
+        let slot = 0u64
+        while slot < CHUNK {
+            let _ = slab.try_remove((ci << SHIFT) | slot)
+            slot += 1u64
+        }
+        pick += 1u64
+    }
+    assert slab.chunks.len() == 1u64
+    assert slab.len() == CHUNK
+    assert slab.allocated_chunks() == 2u64
+    assert_invariants(slab)
+}
+
+test "boundary oscillation avoids chunk thrashing" {
+    let choices: [u64; 2] = [CHUNK, 2u64 * CHUNK]
+    let choice = 0u64
+    while choice < 2u64 {
+        let boundary = choices[choice]
+        let slab: Slab<u64> = Slab.new()
+        let i = 0u64
+        while i < boundary {
+            let _ = slab.insert(i)
+            i += 1u64
+        }
+        let base_chunks = boundary / CHUNK
+        assert slab.allocated_chunks() == base_chunks
+
+        let extra = slab.insert(boundary)
+        assert slab.allocated_chunks() == base_chunks + 1u64
+        assert slab.try_remove(extra) == .Some(boundary)
+        assert slab.allocated_chunks() == base_chunks + 1u64
+
+        let allocs_before = slab.allocations()
+        let step = 0u64
+        while step < 1_000u64 {
+            let expected = slab.vacant_key()
+            let key = slab.insert(boundary + step)
+            assert key == expected
+            assert key == boundary
+            assert slab.len() == boundary + 1u64
+            assert slab.allocated_chunks() == base_chunks + 1u64
+            assert slab.try_remove(key) == .Some(boundary + step)
+            assert slab.len() == boundary
+            assert slab.allocated_chunks() == base_chunks + 1u64
+            step += 1u64
+        }
+        assert slab.allocations() == allocs_before
+        assert_invariants(slab)
+        choice += 1u64
+    }
+}
+
+test "iter, iter_mut, get, get_mut and clear across holes" {
+    let slab: Slab<i64> = Slab.new()
+    let i = 0u64
+    while i < 5u64 * CHUNK {
+        let _ = slab.insert(i.to_i64())
+        i += 1u64
+    }
+    i = CHUNK
+    while i < 2u64 * CHUNK {
+        let _ = slab.try_remove(i)
+        i += 1u64
+    }
+    i = 3u64 * CHUNK
+    while i < 4u64 * CHUNK {
+        let _ = slab.try_remove(i)
+        i += 1u64
+    }
+    let chunk_choices: [u64; 3] = [0u64, 2u64, 4u64]
+    let c = 0u64
+    while c < 3u64 {
+        let ci = chunk_choices[c]
+        let slot = 0u64
+        while slot < CHUNK {
+            let _ = slab.try_remove((ci << SHIFT) | slot)
+            slot += 2u64
+        }
+        c += 1u64
+    }
+    assert_invariants(slab)
+
+    let expected: Vec<(u64, i64)> = []
+    c = 0u64
+    while c < 3u64 {
+        let ci = chunk_choices[c]
+        let slot = 1u64
+        while slot < CHUNK {
+            let key = (ci << SHIFT) | slot
+            expected.push((key, key.to_i64()))
+            slot += 2u64
+        }
+        c += 1u64
+    }
+
+    for pair in expected {
+        let key = pair.0
+        let value = pair.1
+        assert slab.contains(key)
+        assert slab_value(slab, key, value)
+    }
+    let holes: [u64; 5] = [0u64, 2u64, CHUNK, CHUNK + 1u64, 3u64 * CHUNK + 5u64]
+    let h = 0u64
+    while h < 5u64 {
+        let key = holes[h]
+        assert !slab.contains(key)
+        assert slab.get_view(key) == .None
+        assert slab.with_mut(key) { value => value += 1i64 } == .None
+        h += 1u64
+    }
+    assert !slab.contains(10u64 * CHUNK)
+    assert slab.get_view(10u64 * CHUNK) == .None
+    assert slab.with_mut(10u64 * CHUNK) { value => value += 1i64 } == .None
+
+    let collected: Vec<(u64, i64)> = []
+    slab.for_each { key, value => collected.push((key, value)) }
+    assert collected == expected
+
+    slab.for_each_mut { key, value =>
+        value = -value - key.to_i64()
+    }
+    for pair in expected {
+        let key = pair.0
+        let orig = pair.1
+        assert slab_value(slab, key, -orig - key.to_i64())
+        assert slab.with_mut(key) { value => value += 1i64 } is .Some(_)
+        assert slab_value(slab, key, -orig - key.to_i64() + 1i64)
+    }
+    assert_invariants(slab)
+
+    slab.clear()
+    assert slab.is_empty()
+    assert slab.allocated_chunks() == 0u64
+    let count = 0u64
+    slab.for_each { _key, _value => count += 1u64 }
+    assert count == 0u64
+    assert slab.get_view(1u64) == .None
+    assert_invariants(slab)
+}
+
+test "randomized churn keeps oracle order" {
+    let rng = 0x9e37_79b9_7f4a_7c15u64
+    let slab: Slab<u64> = Slab.new()
+    let oracle: Map<u64, u64> = Map.new()
+    let live_keys: Vec<u64> = []
+
+    let step = 0u64
+    while step < 4_000u64 {
+        let grow = (step / 600u64) % 2u64 == 0u64
+        rng = xorshift(rng)
+        let r = rng
+        let do_insert = if live_keys.len() == 0u64 {
+            true
+        } else if grow {
+            r % 10u64 < 7u64
+        } else {
+            r % 10u64 < 2u64
+        }
+
+        if do_insert {
+            rng = xorshift(rng)
+            let val = rng
+            let expected_key = slab.vacant_key()
+            let k = slab.insert(val)
+            assert k == expected_key
+            assert oracle.lookup(k) == .None
+            oracle.insert(k, val)
+            live_keys.push(k)
+        } else {
+            let idx = r % live_keys.len()
+            let k = live_keys[idx]
+            let last_idx = live_keys.len() - 1u64
+            live_keys[idx] = live_keys[last_idx]
+            live_keys.truncate(last_idx)
+            let expected = match oracle.remove(k) {
+                .Some(value) => value,
+                .None => 0u64,
+            }
+            assert slab.try_remove(k) == .Some(expected)
+            assert slab.try_remove(k) == .None
+        }
+
+        if step % 100u64 == 0u64 {
+            assert slab.len() == oracle.len()
+            assert_invariants(slab)
+        }
+        step += 1u64
+    }
+
+    let expected_iter: Vec<(u64, u64)> = []
+    oracle.for_each { key, value => expected_iter.push((key, value)) }
+    expected_iter.sort_by { a, b => a.0.cmp(b.0) }
+    let actual_iter: Vec<(u64, u64)> = []
+    slab.for_each { key, value => actual_iter.push((key, value)) }
+    assert actual_iter == expected_iter
+    assert_invariants(slab)
+}
+
+test "invalid keys and non-copy values stay isolated" {
+    let slab: Slab<str> = Slab.new()
+    assert slab.try_remove(0u64) == .None
+    assert slab.try_remove(std.u64.MAX) == .None
+    assert slab.get_view(std.u64.MAX) == .None
+    assert slab.with_mut(std.u64.MAX) { value =>
+        value.push("x")
+    } == .None
+    let a = slab.insert("a")
+    let b = slab.insert("b")
+    assert a == 0u64 && b == 1u64
+    assert slab.with_mut(a) { value => value.push("!") } == .Some(())
+    assert slab.try_remove(b) == .Some("b")
+    assert slab.try_remove(b) == .None
+    assert slab.try_remove(a) == .Some("a!")
+    assert slab.is_empty()
+    assert slab.vacant_key() == 0u64
+    assert_invariants(slab)
+}

@@ -1,0 +1,248 @@
+/// A table indexed by node id whose memory follows the ids in use.
+///
+/// Node ids only grow (a node's id is never given to another), so a `Vec`
+/// indexed by id grows with every node an app ever made, not with the nodes
+/// alive: a chat that streams for a day makes tens of millions. An `IdTable`
+/// keeps its entries in pages of [`PAGE`] ids and frees a page once its last
+/// entry is removed, so what it holds is about the live entries, plus one
+/// pointer per page of ids ever used.
+///
+/// Ported from `crates/nsh-core/src/id_table.rs`. Blood has no borrowed
+/// `&mut T`, so `get_mut` and `iter_mut` are the callback forms `with_mut` and
+/// `for_each_mut`.
+namespace bsh.id_table
+
+/// Ids per page.
+pub const PAGE: u64 = 1024u64
+
+priv struct Page<T> {
+    entries: Vec<Option<T>>
+    used: u64
+}
+
+/// Entries by id (a `u64` index), in pages freed when they empty.
+pub struct IdTable<T> {
+    priv pages: Vec<Page<T>>
+    /// One recently emptied page kept for immediate reuse so 1-in/1-out churn
+    /// across page boundaries does not allocate and free a page per op.
+    priv spare: Option<Vec<Option<T>>>
+    priv len: u64
+}
+
+impl<T> std.Default for IdTable<T> {
+    fn default() -> Self {
+        IdTable.new()
+    }
+}
+
+/// An empty table.
+pub fn IdTable.new<T>() -> IdTable<T> {
+    IdTable {
+        pages: [],
+        spare: .None,
+        len: 0u64,
+    }
+}
+
+/// How many entries it holds.
+pub fn IdTable.len<T>(value: IdTable<T>) -> u64 {
+    value.len
+}
+
+/// Whether it holds none.
+pub fn IdTable.is_empty<T>(value: IdTable<T>) -> bool {
+    value.len == 0u64
+}
+
+/// One past the highest id whose page is in use: a bound on the ids
+/// it holds.
+pub fn IdTable.extent<T>(value: IdTable<T>) -> u64 {
+    value.pages.len() * PAGE
+}
+
+/// How many pages hold entries (what it keeps beyond one pointer per
+/// page of ids up to [`IdTable.extent`]).
+pub fn IdTable.pages<T>(value: IdTable<T>) -> u64 {
+    let count = 0u64
+    for page in value.pages {
+        if page.used > 0u64 {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// The entry of `id`.
+pub fn IdTable.get_view<T>(value: IdTable<T>, id: u64) -> Option<view T> {
+    let at = id / PAGE
+    if at >= value.pages.len() {
+        return .None
+    }
+    if value.pages[at].used == 0u64 {
+        return .None
+    }
+    let slot = id % PAGE
+    if value.pages[at].entries[slot] is .Some(entry) {
+        return .Some(entry)
+    }
+    .None
+}
+
+/// The entry of `id`, cloned.
+pub fn IdTable.get_cloned<T: std.Clone>(
+    value: IdTable<T>, id: u64,
+) -> Option<T> {
+    let at = id / PAGE
+    if at >= value.pages.len() || value.pages[at].used == 0u64 {
+        return .None
+    }
+    let slot = id % PAGE
+    if value.pages[at].entries[slot] is .Some(entry) {
+        let owned: T = entry.clone()
+        return .Some(move owned)
+    }
+    .None
+}
+
+/// Whether `id` has an entry.
+pub fn IdTable.contains<T>(value: IdTable<T>, id: u64) -> bool {
+    value.get_view(id).is_some()
+}
+
+/// Runs `body` with the entry of `id` to change, if it has one.
+pub fn IdTable.with_mut<T: std.Storable, R: ?Discard>(
+    mut value: IdTable<T>,
+    id: u64,
+    body: (mut T) -> R from { body },
+) -> Option<R> {
+    let at = id / PAGE
+    if at >= value.pages.len() || value.pages[at].used == 0u64 {
+        return .None
+    }
+    let slot = id % PAGE
+    let old = std.mem.replace(mut value.pages[at].entries[slot], .None)
+    match old {
+        .None => .None,
+        .Some(entry) => {
+            let out = body(mut entry)
+            value.pages[at].entries[slot] = .Some(move entry)
+            .Some(out)
+        },
+    }
+}
+
+/// Sets the entry of `id`; returns the one it replaced.
+pub fn IdTable.insert<T: std.Storable>(mut value: IdTable<T>, id: u64, move entry: T) -> Option<T> {
+    let at = id / PAGE
+    while value.pages.len() <= at {
+        value.pages.push(Page { entries: Vec.new(), used: 0u64 })
+    }
+    if value.pages[at].used == 0u64 {
+        let reused = std.mem.take(mut value.spare)
+        let entries = match reused {
+            .Some(entries) => entries,
+            .None => blank_entries(),
+        }
+        value.pages[at].entries = move entries
+    }
+    let slot = id % PAGE
+    let old = std.mem.replace(mut value.pages[at].entries[slot], .Some(move entry))
+    match old {
+        .Some(previous) => .Some(previous),
+        .None => {
+            value.pages[at].used += 1u64
+            value.len += 1u64
+            .None
+        },
+    }
+}
+
+/// Removes the entry of `id`, freeing its page when it was the last.
+pub fn IdTable.remove<T: std.Storable>(mut value: IdTable<T>, id: u64) -> Option<T> {
+    let at = id / PAGE
+    if at >= value.pages.len() || value.pages[at].used == 0u64 {
+        return .None
+    }
+    let slot = id % PAGE
+    let old = std.mem.replace(mut value.pages[at].entries[slot], .None)
+    match old {
+        .None => .None,
+        .Some(entry) => {
+            value.pages[at].used -= 1u64
+            value.len -= 1u64
+            if value.pages[at].used == 0u64 {
+                let freed = std.mem.take(mut value.pages[at].entries)
+                if value.spare is .None {
+                    value.spare = .Some(move freed)
+                } else {
+                    let _ = move freed
+                }
+                let end = value.pages.len()
+                while end > 0u64 && value.pages[end - 1u64].used == 0u64 {
+                    end -= 1u64
+                }
+                value.pages.truncate(end)
+            }
+            .Some(entry)
+        },
+    }
+}
+
+/// Calls `body` with each entry and its id, in ascending id order. Freed
+/// pages are skipped, so a walk costs the pages in use, not every id made.
+pub fn IdTable.for_each<T>(value: IdTable<T>, body: (u64, T) -> ()) {
+    let at = 0u64
+    while at < value.pages.len() {
+        if value.pages[at].used > 0u64 {
+            let page = value.pages[at]
+            let slot = 0u64
+            while slot < PAGE {
+                match page.entries[slot] {
+                    .Some(entry) => body(at * PAGE + slot, entry),
+                    .None => {}
+                }
+                slot += 1u64
+            }
+        }
+        at += 1u64
+    }
+}
+
+/// [`IdTable.for_each`], to change the entries.
+pub fn IdTable.for_each_mut<T: std.Storable>(mut value: IdTable<T>, body: (u64, mut T) -> ()) {
+    let at = 0u64
+    while at < value.pages.len() {
+        if value.pages[at].used > 0u64 {
+            let slot = 0u64
+            while slot < PAGE {
+                let old = std.mem.replace(mut value.pages[at].entries[slot], .None)
+                match move old {
+                    .Some(entry) => {
+                        body(at * PAGE + slot, mut entry)
+                        value.pages[at].entries[slot] = .Some(move entry)
+                    },
+                    .None => {}
+                }
+                slot += 1u64
+            }
+        }
+        at += 1u64
+    }
+}
+
+/// Removes every entry.
+pub fn IdTable.clear<T>(mut value: IdTable<T>) {
+    value.pages = []
+    value.spare = .None
+    value.len = 0u64
+}
+
+priv fn blank_entries<T>() -> Vec<Option<T>> {
+    let entries: Vec<Option<T>> = Vec.with_capacity(PAGE)
+    let i = 0u64
+    while i < PAGE {
+        entries.push(.None)
+        i += 1u64
+    }
+    entries
+}
