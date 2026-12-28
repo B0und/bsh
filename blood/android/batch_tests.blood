@@ -1,0 +1,101 @@
+namespace bsh.android
+
+priv fn word(data: std.bytes.Bytes, index: u64) -> u32 {
+    std.bytes.load_u32_le(data.view_of(), index * 4u64)
+}
+
+test "counter press, text change, no-op, detach and delete" {
+    let encoder = Encoder.new()
+    let tree = bsh.render.Tree.new()
+    let viewport = bsh.geometry.size(390.0, 844.0)
+    let data = button(mut encoder, mut tree)?
+    assert word(data.ops, 0) == CREATE
+    assert word(data.ops, 1) == 2u32
+    assert word(data.ops, 2) == KIND_VIEW
+    assert word(data.layouts, 0) == 1u32
+    assert data.layouts.to_str_range(16u64, 18u64)? == "+1"
+    let none: [bsh.render.Op] = []
+    let empty = tree.commit(none, viewport)?
+    let no_change = encoder.encode(tree, empty)?
+    assert no_change.ops.is_empty() && no_change.layouts.is_empty()
+    let update: [bsh.render.Op] = [.Press(2u32, false), .Text(3u32, "🤖")]
+    let changed = tree.commit(update, viewport)?
+    let delta = encoder.encode(tree, changed)?
+    assert word(delta.ops, 0) == EVENTS
+    assert word(delta.ops, 1) == 2u32
+    assert word(delta.ops, 2) == 0u32
+    assert word(delta.layouts, 3) == 4u32
+    assert word(delta.layouts, 6) == 2u32
+    let detach: [bsh.render.Op] = [.Remove(2u32, 3u32)]
+    let removed = tree.commit(detach, viewport)?
+    let r = encoder.encode(tree, removed)?
+    assert word(r.ops, 0) == REMOVE && word(r.ops, 1) == 3u32
+    let drop: [bsh.render.Op] = [.Delete(2u32)]
+    let deleted = tree.commit(drop, viewport)?
+    let d = encoder.encode(tree, deleted)?
+    assert word(d.ops, 0) == DELETE && word(d.ops, 1) == 2u32
+}
+
+test "reject unsupported mounts, invalid dimensions and stale text" {
+    let encoder = Encoder.new()
+    let tree = bsh.render.Tree.new()
+    let image: [bsh.render.Op] = [.Create(2u32, .Image), .Insert(1u32, 2u32, 0u32)]
+    let bad_kind = tree.commit(image, bsh.geometry.size(320.0, 844.0))?
+    assert (try encoder.encode(tree, bad_kind)).is_err()
+    let bad_paint = bsh.render.Batch { items: [.Style {
+        id: 2u32,
+        style: bsh.render.Style { paint: bsh.render.Paint { opacity: 1.5 } },
+    }] }
+    assert (try encoder.encode(tree, bad_paint)).is_err()
+    let bad_size = bsh.render.Batch { items: [.Frame {
+        id: 1u32,
+        frame: bsh.geometry.bounds(bsh.geometry.point(0.0, 0.0), bsh.geometry.size(-1.0, 5.0)),
+    }] }
+    assert (try encoder.encode(tree, bad_size)).is_err()
+    let stale = bsh.render.Batch { items: [.Text { id: 9u32, content: "x", spans: [] }] }
+    assert (try encoder.encode(tree, stale)).is_err()
+}
+
+test "reflow without a text edit and deletion of a mounted subtree" {
+    let encoder = Encoder.new()
+    let tree = bsh.render.Tree.new()
+    let _ = button(mut encoder, mut tree)?
+    let none: [bsh.render.Op] = []
+    let viewport = bsh.geometry.size(320.0, 844.0)
+    let resize = tree.commit(none, viewport)?
+    let resized = encoder.encode(tree, resize)?
+    assert word(resized.layouts, 0) == 1u32
+    assert word(resized.layouts, 1) == std.f32.to_bits(320.0)
+    let drop: [bsh.render.Op] = [.Delete(2u32)]
+    let deleted = tree.commit(drop, viewport)?
+    assert deleted.items.len() == 1u64
+    let d = encoder.encode(tree, deleted)?
+    assert d.ops.len() == 16u64
+    assert word(d.ops, 0) == DELETE && word(d.ops, 1) == 2u32
+    assert word(d.ops, 2) == DELETE && word(d.ops, 3) == 3u32
+}
+
+test "inline spans use UTF-16 ends and mixed colors disable uniform recoloring" {
+    let encoder = Encoder.new()
+    let tree = bsh.render.Tree.new()
+    let ops: [bsh.render.Op] = [
+        .Create(2u32, .Text),
+        .Create(3u32, .Text),
+        .Style(3u32, bsh.render.Style {
+            font: bsh.render.Font { color: .Some(bsh.color.white()), weight: .Some(700u32) },
+        }),
+        .Text(3u32, "🤖"),
+        .Text(4u32, "1234"),
+        .Insert(2u32, 3u32, 0u32),
+        .Insert(2u32, 4u32, 0u32),
+        .Insert(1u32, 2u32, 0u32),
+    ]
+    let batch = tree.commit(ops, bsh.geometry.size(320.0, 844.0))?
+    let data = encoder.encode(tree, batch)?
+    assert word(data.layouts, 0) == 1u32
+    assert word(data.layouts, 6) == 2u32
+    assert word(data.layouts, 7) == 2u32
+    assert word(data.layouts, 8) == 700u32
+    assert word(data.layouts, 12) == 6u32
+    assert word(data.ops, data.ops.len() / 4u64 - 3u64) == 0u32
+}

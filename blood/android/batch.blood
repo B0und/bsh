@@ -1,0 +1,280 @@
+/// Android's Mounter consumes one little-endian command stream per commit.
+/// BloodMount materializes the parallel table of Layout objects on the engine
+/// thread, before NshView.submit posts the pair to the UI thread.
+namespace bsh.android
+
+pub struct Encoded {
+    pub ops: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub layouts: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// One encoder per native surface. Keep it alongside the committed tree.
+pub struct Encoder {
+    // Dense node slots: absent, mounted or awaiting a layout in this batch.
+    priv mounted: Vec<u8> = []
+}
+
+pub fn Encoder.new() -> Encoder {
+    Encoder {}
+}
+
+pub struct EncodeError {
+    pub message: str
+}
+
+priv fn argb(c: bsh.color.Hsla) -> u32 {
+    let v = c.to_rgb().to_packed()
+    (v >> 8u32) | ((v & 255u32) << 24u32)
+}
+
+priv fn flag(v: bool) -> u32 {
+    if v { 1u32 } else { 0u32 }
+}
+
+priv fn zeros(mut out: std.bytes.Bytes, count: u64) {
+    out.resize(out.len() + count * 4u64, 0u8)
+}
+
+priv fn border(style: bsh.render.BorderStyle) -> u32 {
+    match style {
+        .Solid => BORDER_SOLID
+        .Dashed => BORDER_DASHED
+        .Dotted => BORDER_DOTTED
+    }
+}
+
+priv fn dimension(value: f32) -> u32 fails { EncodeError } {
+    if !std.f32.is_finite(value) || value < 0.0 {
+        fail EncodeError { message: "invalid Android dimension" }
+    }
+    value.to_bits()
+}
+
+/// view_style + effects in nsh-platform-android/src/encode.rs.
+priv fn paint(mut out: std.bytes.Bytes, style: bsh.render.Style) fails { EncodeError } {
+    let p = style.paint
+    if style.effects != (bsh.render.Effects {}) || style.transforms != (bsh.render.Transforms {})
+        || style.transform_origin != (bsh.render.TransformOrigin {}) || p.z_index != 0
+    {
+        fail EncodeError { message: "unsupported Android view effects, transform or z-index" }
+    }
+    if !std.f32.is_finite(p.opacity) || p.opacity < 0.0 || p.opacity > 1.0 {
+        fail EncodeError { message: "invalid Android opacity" }
+    }
+    out.push_u32_le(argb(p.background ?? bsh.color.transparent_black()))
+    let i = 0u8
+    while i < 4u8 {
+        out.push_u32_le(dimension(p.corner_radius_of(i).value)?)
+        i += 1u8
+    }
+    out.push_u32_le(flag(p.border_curve_continuous))
+    i = 0u8
+    while i < 4u8 {
+        out.push_u32_le(dimension(p.border_width_of(i).value)?)
+        i += 1u8
+    }
+    i = 0u8
+    while i < 4u8 {
+        out.push_u32_le(argb(p.border_color_of(i) ?? bsh.color.black()))
+        i += 1u8
+    }
+    out.push_u32_le(border(p.border_style))
+    out.push_u32_le(p.opacity.to_bits())
+    out.push_u32_le(flag(p.clip))
+    zeros(mut out, 2u64) // translation
+    out.push_u32_le(std.f32.to_bits(1.0))
+    out.push_u32_le(std.f32.to_bits(1.0))
+    zeros(mut out, 5u64) // rotation, perspective, skew
+    zeros(mut out, 3u64) // tint, elevation
+    out.push_u32_le(FRACTION)
+    out.push_u32_le(std.f32.to_bits(0.5))
+    out.push_u32_le(FRACTION)
+    out.push_u32_le(std.f32.to_bits(0.5))
+    zeros(mut out, 2u64) // backface, clip path
+    zeros(mut out, 4u64) // shadows, gradients, masks, background clip
+    // Filter and backdrop filter each carry a matrix flag, 20 floats,
+    // a blur radius and an optional drop shadow (flag, x, y, blur, color).
+    zeros(mut out, 2u64 * (1u64 + 20u64 + 1u64 + 5u64))
+    zeros(mut out, 1u64) // normal blend
+    out.push_u32_le(dimension(if p.outline.is_visible() { p.outline.width.value } else { 0.0 })?)
+    out.push_u32_le(argb(p.outline.color ?? bsh.color.black()))
+    out.push_u32_le(border(p.outline.style))
+    out.push_u32_le(p.outline.offset.value.to_bits())
+    out.push_u32_le(flag(style.display == .None))
+    zeros(mut out, 1u64) // auto cursor
+    zeros(mut out, 8u64 + 9u64 + 4u64) // transition, keyframes, glass
+}
+
+priv fn frame(mut out: std.bytes.Bytes, rect: bsh.geometry.Bounds) fails { EncodeError } {
+    if !std.f32.is_finite(rect.origin.x) || !std.f32.is_finite(rect.origin.y) {
+        fail EncodeError { message: "invalid Android origin" }
+    }
+    out.push_u32_le(rect.origin.x.to_bits())
+    out.push_u32_le(rect.origin.y.to_bits())
+    out.push_u32_le(dimension(rect.size.width)?)
+    out.push_u32_le(dimension(rect.size.height)?)
+}
+
+priv fn header(mut out: std.bytes.Bytes, opcode: u32, id: u32) {
+    out.push_u32_le(opcode)
+    out.push_u32_le(id)
+}
+
+/// Encode a validated Tree.commit batch against that commit's tree. Discard
+/// the tree and encoder on error. Layout width can change even when no Text mount is emitted.
+pub fn Encoder.encode(mut encoder: Encoder, tree: bsh.render.Tree, batch: bsh.render.Batch) -> Encoded fails { EncodeError } {
+    let e = Encoded {}
+    let deleted = false
+    let labels: Vec<u32> = []
+    for item in batch.items {
+        match item {
+            .Create { id, kind } => {
+                if id < 2u32 || id.to_u64() >= tree.nodes.len() {
+                    fail EncodeError { message: "invalid Android view $id" }
+                }
+                if id.to_u64() >= encoder.mounted.len() {
+                    encoder.mounted.resize_u8(tree.nodes.len(), 0u8)
+                }
+                encoder.mounted[id] = 1u8
+                header(mut e.ops, CREATE, id)
+                match kind {
+                    .View => e.ops.push_u32_le(KIND_VIEW)
+                    .Text => e.ops.push_u32_le(KIND_TEXT)
+                    _ => fail EncodeError { message: "unsupported Android view kind at $id" }
+                }
+            }
+            .Insert { parent, child, before } => {
+                header(mut e.ops, INSERT, parent)
+                e.ops.push_u32_le(child)
+                e.ops.push_u32_le(before ?? NO_SIBLING)
+            }
+            .Remove { id } => header(mut e.ops, REMOVE, id)
+            .Delete { id } => {
+                if id.to_u64() >= encoder.mounted.len() || encoder.mounted[id] == 0u8 {
+                    fail EncodeError { message: "unmounted Android view $id" }
+                }
+                encoder.mounted[id] = 0u8
+                deleted = true
+                header(mut e.ops, DELETE, id)
+            }
+            .Style { id, style } => {
+                header(mut e.ops, VIEW_STYLE, id)
+                paint(mut e.ops, style)?
+            }
+            .Press { id, on_press } => {
+                header(mut e.ops, EVENTS, id)
+                let word = 0u32
+                while word < MASK_WORDS {
+                    let enabled = on_press && word == PRESS / 32u32
+                    e.ops.push_u32_le(flag(enabled) << (PRESS % 32u32))
+                    word += 1u32
+                }
+            }
+            .Frame { id, frame: rect } => {
+                header(mut e.ops, FRAME, id)
+                frame(mut e.ops, rect)?
+                if id.to_u64() >= tree.nodes.len() {
+                    fail EncodeError { message: "unknown Android frame $id" }
+                }
+                if tree.nodes[id].kind == .Text && id.to_u64() < encoder.mounted.len() {
+                    labels.push(id)
+                    encoder.mounted[id] = 2u8
+                }
+            }
+            .Text { id, content, spans } => {
+                if id.to_u64() >= tree.nodes.len() || id.to_u64() >= encoder.mounted.len()
+                    || encoder.mounted[id] == 0u8 || tree.nodes[id].kind != .Text
+                    || tree.nodes[id].content != content || tree.nodes[id].spans != spans
+                {
+                    fail EncodeError { message: "stale Android text $id" }
+                }
+                if encoder.mounted[id] != 2u8 { labels.push(id) }
+            }
+            _ => fail EncodeError { message: "unsupported Android mount" }
+        }
+    }
+    // Tree.commit removes a whole subtree with one Delete. Mounter.forget
+    // releases only one view's listeners and state. Sweep once per deleting
+    // batch, including previously detached views and excluding inline text.
+    if deleted {
+        let i = 0u64
+        while i < encoder.mounted.len() {
+            if encoder.mounted[i] != 0u8 && !tree.nodes[i].live {
+                header(mut e.ops, DELETE, i.to_u32())
+                encoder.mounted[i] = 0u8
+            }
+            i += 1u64
+        }
+    }
+    if !labels.is_empty() { e.layouts.push_u32_le(labels.len().to_u32()) }
+    let index = 0u64
+    while index < labels.len() {
+        let id = labels[index]
+        text(mut e, tree.nodes[id], id, index.to_u32())?
+        encoder.mounted[id] = 1u8
+        index += 1u64
+    }
+    e
+}
+
+/// Run ends use UTF-16 offsets, while the copied string is UTF-8. The
+/// simplified layout inputs describe the counter's system-font spans.
+priv fn text(mut e: Encoded, node: bsh.render.Node, id: u32, index: u32) fails { EncodeError } {
+    let size = node.frame.size
+    if node.content.len() > 0x7fff_ffffu64 || node.spans.len() > 0x7fff_ffffu64
+        || node.style.padding != (bsh.render.Edges {}) || node.style.paint.is_border_visible()
+        || node.style.font_family is .Some(_) || node.style.text_decoration is .Some(_)
+        || node.style.user_select is .Some(_) || node.max_lines != 0u32
+    {
+        fail EncodeError { message: "unsupported Android label $id" }
+    }
+
+    e.layouts.push_u32_le(dimension(size.width)?)
+    e.layouts.push_u32_le(dimension(size.height)?)
+    e.layouts.push_u32_le(node.content.len().to_u32())
+    e.layouts.push_bytes(std.bytes.of_str(node.content).view_of())
+    let runs = if node.spans.is_empty() { 1u64 } else { node.spans.len() }
+    e.layouts.push_u32_le(runs.to_u32())
+    let end = 0u64
+    let color = 0u32
+    let uniform = !node.spans.is_empty()
+    let i = 0u64
+    while i < runs {
+        let font = node.style.font
+        if node.spans.is_empty() {
+            end = bsh.text_edit.utf16_len(node.content)
+        } else {
+            font = node.spans[i].font
+            end += bsh.text_edit.utf16_len(node.spans[i].text)
+        }
+        let rgba = argb(font.color ?? bsh.color.black())
+        if i == 0u64 { color = rgba }
+        if color != rgba { uniform = false }
+        let points = font.size ?? bsh.measure.DEFAULT_FONT_SIZE
+        let weight = font.weight ?? 400u32
+        if points <= 0.0 || weight == 0u32 || weight > 1000u32 || font.align is .Some(_)
+            || font.text_shadow is .Some(_) || font.selection_color is .Some(_)
+            || font.letter_spacing is .Some(_) || font.line_height is .Some(_)
+            || font.line_height_multiple is .Some(_) || font.size_em is .Some(_)
+        {
+            fail EncodeError { message: "unsupported Android font at $id" }
+        }
+        e.layouts.push_u32_le(end.to_u32())
+        e.layouts.push_u32_le(weight)
+        e.layouts.push_u32_le(flag(font.italic ?? false))
+        e.layouts.push_u32_le(rgba)
+        e.layouts.push_u32_le(dimension(points)?)
+        i += 1u64
+    }
+    header(mut e.ops, TEXT, id)
+    e.ops.push_u32_le(index)
+    zeros(mut e.ops, 2u64) // unpadded label
+    e.ops.push_u32_le(size.width.to_bits())
+    e.ops.push_u32_le(size.height.to_bits())
+    zeros(mut e.ops, 1u64) // links
+    e.ops.push_u32_le(SELECTABLE_UNSET)
+    zeros(mut e.ops, 2u64) // no selection color
+    e.ops.push_u32_le(flag(uniform))
+    e.ops.push_u32_le(if uniform { color } else { 0u32 })
+    zeros(mut e.ops, 1u64) // attachment copies
+}

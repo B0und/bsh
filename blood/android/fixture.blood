@@ -1,0 +1,52 @@
+/// Device-independent producer for the Java host contract check.
+namespace bsh.android
+
+fn button(mut encoder: Encoder, mut tree: bsh.render.Tree) -> Encoded fails { bsh.render.RenderError, EncodeError } {
+    let ops: [bsh.render.Op] = [
+        .Create(2u32, .View),
+        .Style(2u32, bsh.render.Style {
+            paint: bsh.render.Paint {
+                background: .Some(bsh.color.rgb(0x1f883du32).to_hsla()),
+                radius: bsh.geometry.px(12.0),
+            },
+        }),
+        .Press(2u32, true),
+        .Create(3u32, .Text),
+        .Style(3u32, bsh.render.Style {
+            font: bsh.render.Font {
+                color: .Some(bsh.color.white()), size: .Some(18.0), weight: .Some(700u32),
+            },
+        }),
+        .Text(3u32, "+1"),
+        .Insert(2u32, 3u32, 0u32),
+        .Insert(1u32, 2u32, 0u32),
+    ]
+    let batch = tree.commit(ops, bsh.geometry.size(390.0, 844.0))?
+    encoder.encode(tree, batch)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio } {
+        try {
+            let encoder = Encoder.new()
+            let tree = bsh.render.Tree.new()
+            let data = button(mut encoder, mut tree)?
+            let size = std.bytes.Bytes.new()
+            size.push_u32_le(data.ops.len().to_u32())
+            std.sys.Stdio.write_out(size.view_of())?
+            std.sys.Stdio.write_out(data.ops.view_of())?
+            std.sys.Stdio.write_out(data.layouts.view_of())?
+            0u8
+        } catch {
+            bsh.render.RenderError { message } => {
+                std.sys.Stdio.eprintln(message)
+                1u8
+            }
+            EncodeError { message } => {
+                std.sys.Stdio.eprintln(message)
+                1u8
+            }
+            std.sys.IoError { .. } => 1u8
+        }
+    }
+}

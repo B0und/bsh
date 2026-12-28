@@ -1,0 +1,4 @@
+Package {
+    name: "bsh.android"
+    deps: [Dep { name: "bsh" }]
+}
