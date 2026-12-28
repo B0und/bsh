@@ -1,0 +1,281 @@
+/// A single QuickJS surface. References are borrowed from the current host
+/// turn. Only values installed on the per-context state or captured by a
+/// function survive the turn. No app can construct a VM or a node handle.
+namespace bsh.js
+
+@derive(Copy)
+@repr(transparent)
+struct Cx { priv address: u64 }
+
+const UNDEFINED: u32 = 0
+const EXCEPTION: u32 = 1
+const STATE: u32 = 2
+
+pub extern service Native {
+    fn open(bytes: u64, stack: u64) -> Option<Cx> = "bsh_js_open"
+    fn close(cx: Cx) = "bsh_js_close"
+    fn begin(cx: Cx, millis: u64) = "bsh_js_begin"
+    fn end(cx: Cx) = "bsh_js_end"
+    fn mark(cx: Cx) -> u32 = "bsh_js_mark"
+    fn release(cx: Cx, mark: u32) = "bsh_js_release"
+    fn expired(cx: Cx) -> u32 = "bsh_js_expired"
+    fn fatal(cx: Cx) -> u32 = "bsh_js_fatal"
+    fn take_fatal(cx: Cx) -> u32 = "bsh_js_take_fatal"
+    fn fatal_message(cx: Cx, mut out: [u8]) -> u64 = "bsh_js_fatal_message"
+    fn take_rejections(cx: Cx) -> u32 = "bsh_js_take_rejections"
+    fn next_rejection(cx: Cx) -> u32 = "bsh_js_next_rejection"
+    fn pending_rejections(cx: Cx) -> u32 = "bsh_js_pending_rejections"
+    fn clear_rejections(cx: Cx) = "bsh_js_clear_rejections"
+    fn rejection_dropped(cx: Cx) -> u32 = "bsh_js_rejection_dropped"
+    fn own_descriptor(cx: Cx, obj: u32, key: u32) -> u32 = "bsh_js_own_descriptor"
+    fn function(cx: Cx, op: u32, capture: u32) -> u32 = "bsh_js_function"
+    fn call(cx: Cx, f: u32, receiver: u32, args: [u32]) -> u32 = "bsh_js_call"
+    fn object(cx: Cx) -> u32 = "bsh_js_object"
+    fn array(cx: Cx) -> u32 = "bsh_js_array"
+    fn list(cx: Cx) -> u32 = "bsh_js_list"
+    fn truncate(cx: Cx, list: u32, length: u32) = "bsh_js_truncate"
+    fn global(cx: Cx) -> u32 = "bsh_js_global"
+    fn number(cx: Cx, value: f64) -> u32 = "bsh_js_number"
+    fn boolean(cx: Cx, value: u32) -> u32 = "bsh_js_bool"
+    fn string(cx: Cx, value: [u8]) -> u32 = "bsh_js_string"
+    fn node(cx: Cx, id: u32) -> u32 = "bsh_js_node"
+    fn node_id(cx: Cx, value: u32) -> u32 = "bsh_js_node_id"
+    fn reactive_node(cx: Cx, id: u32, generation: u32) -> u32 = "bsh_js_reactive_node"
+    fn weak(cx: Cx, target: u32) -> u32 = "bsh_js_weak"
+    fn slot_get(cx: Cx, value: u32) -> u32 = "bsh_js_slot_get"
+    fn collect(cx: Cx) = "bsh_js_collect"
+    fn take_collected(cx: Cx) -> u64 = "bsh_js_take_reactive_collected"
+    fn utf8(cx: Cx, value: u32, mut out: [u8]) -> u64 = "bsh_js_utf8"
+    fn to_string(cx: Cx, value: u32) -> u32 = "bsh_js_to_string"
+    fn numeric(cx: Cx, value: u32) -> f64 = "bsh_js_numeric"
+    fn index(cx: Cx, value: u32) -> u32 = "bsh_js_index"
+    fn truthy(cx: Cx, value: u32) -> i32 = "bsh_js_truthy"
+    fn equal(cx: Cx, a: u32, b: u32) -> u32 = "bsh_js_equal"
+    fn kind(cx: Cx, v: u32) -> u32 = "bsh_js_kind"
+    fn get(cx: Cx, obj: u32, key: [u8]) -> u32 = "bsh_js_get"
+    fn set(cx: Cx, obj: u32, key: [u8], value: u32) = "bsh_js_set"
+    fn at(cx: Cx, obj: u32, index: u32) -> u32 = "bsh_js_at"
+    fn put(cx: Cx, obj: u32, index: u32, value: u32) = "bsh_js_put"
+    fn keys(cx: Cx, obj: u32) -> u32 = "bsh_js_keys"
+    fn length(cx: Cx, obj: u32) -> u32 = "bsh_js_length"
+    fn module(cx: Cx, name: std.ffi.CStr, exports: u32) = "bsh_js_module"
+    fn eval(cx: Cx, src: [u8]) -> u32 = "bsh_js_eval"
+    fn jobs(cx: Cx, result: u32) -> i32 = "bsh_js_jobs"
+    fn raise(cx: Cx, message: [u8]) -> u32 = "bsh_js_raise"
+    fn failed(cx: Cx) -> u32 = "bsh_js_failed"
+    fn error(cx: Cx) -> u32 = "bsh_js_error"
+    fn rethrow(cx: Cx, error: u32) -> u32 = "bsh_js_throw"
+}
+
+@derive(Copy, Eq)
+enum Kind { Empty, Bool, Number, String, Function, Array, Object }
+
+fn Cx.kind(cx: Cx, value: u32) -> Kind needs { Native } {
+    match Native.kind(cx, value) {
+        0 => .Empty
+        1 => .Bool
+        2 => .Number
+        3 => .String
+        4 => .Function
+        5 => .Array
+        _ => .Object
+    }
+}
+
+fn Cx.text(cx: Cx, value: u32) -> str needs { Native } {
+    let string = if cx.kind(value) == .String { value } else { Native.to_string(cx, value) }
+    if Native.failed(cx) != 0 {
+        return ""
+    }
+    let buf: [u8; 128] = [0; 128]
+    let n = Native.utf8(cx, string, mut buf)
+    if Native.failed(cx) != 0 {
+        return ""
+    }
+    if n <= 128 {
+        return std.text.from_utf8_lossy(buf[0..n])
+    }
+    let bytes = Vec.filled<u8>(n, 0)
+    let written = Native.utf8(cx, string, mut bytes)
+    if Native.failed(cx) != 0 {
+        return ""
+    }
+    if written != n {
+        let _ = Native.raise(cx, "Inconsistent string conversion")
+        return ""
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+pub struct JsError { message: str }
+
+fn Cx.check(cx: Cx) needs { Native } fails { JsError } {
+    if Native.failed(cx) != 0 {
+        let err = Native.error(cx)
+        let message = cx.text(err)
+        if Native.failed(cx) != 0 {
+            let _ = Native.error(cx)
+            fail JsError { message: "JavaScript exception" }
+        }
+        fail JsError { message: move message }
+    }
+}
+
+fn Cx.eval(cx: Cx, src: str) needs { Native } fails { JsError } {
+    let result = Native.eval(cx, src)
+    let _ = Native.jobs(cx, result)
+    cx.check()?
+}
+
+@c_fn("bsh_js_dispatch")
+pub fn dispatch(cx: Cx, op: u32, capture: u32, args: [u32]) -> u32 {
+    provide { Native } {
+        if op == 0 { return capture }
+        if op < 100 { return cx.reactive(op, capture, args) }
+        if op < 200 { return cx.dom(op, capture, args) }
+        if op < 250 { return cx.collection(op, capture, args) }
+        if op < 300 { return cx.services(op, capture, args) }
+        if op < 400 { return cx.base(op, capture, args) }
+        Native.raise(cx, "Unknown native operation")
+    }
+}
+
+test "QuickJS calls a Blood export with a retained capture across turns" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        let exports = Native.object(cx)
+        let text = Native.string(cx, "日本語\0after")
+        Native.set(cx, exports, "value", Native.function(cx, 0, text))
+        Native.module(cx, c"fixture", exports)
+        Native.end(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        cx.eval("import { value } from 'fixture'; globalThis.answer = value()")?
+        let result = Native.get(cx, Native.global(cx), "answer")
+        assert cx.text(result) == "日本語\0after"
+    }
+}
+
+test "a rejected module reports its error and the next turn can run" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        let result = try cx.eval("throw new Error('test error')")
+        let .Err(err) = result else { assert false; return }
+        assert err.message.contains("test error")
+        cx.eval("globalThis.value = 42")?
+        assert Native.numeric(cx, Native.get(cx, Native.global(cx), "value")) == 42.0
+    }
+}
+
+test "a busy JavaScript loop respects the turn deadline" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 15)
+        defer Native.end(cx)
+        let result = try cx.eval("for (;;) {}")
+        let .Err(err) = result else { assert false; return }
+        assert err.message.contains("interrupted")
+    }
+}
+
+test "a syntax error is a valid JavaScript exception and the turn continues" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        let result = try cx.eval("function (")
+        let .Err(err) = result else { assert false; return }
+        assert !err.message.is_empty()
+        cx.eval("globalThis.afterSyntax = 7")?
+        assert Native.numeric(cx, Native.get(cx, Native.global(cx), "afterSyntax")) == 7.0
+    }
+}
+
+test "an unconsumed exception is cleared at the end of a turn" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        let _ = Native.eval(cx, "throw new Error('stale')")
+        Native.end(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        cx.eval("globalThis.ok = 1")?
+        assert Native.numeric(cx, Native.get(cx, Native.global(cx), "ok")) == 1.0
+    }
+}
+
+test "a property getter can re-enter a native function and calls keep their receiver" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        let exports = Native.object(cx)
+        let text = Native.string(cx, "nested")
+        Native.set(cx, exports, "ping", Native.function(cx, 0, text))
+        Native.module(cx, c"fixture", exports)
+        Native.end(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        cx.eval("import { ping } from 'fixture'; globalThis.target = { get x() { return ping() } }; globalThis.receiver = { base: 5 }; globalThis.add = function (a, b) { return this.base + a + b }")?
+        let target = Native.get(cx, Native.global(cx), "target")
+        assert cx.text(Native.get(cx, target, "x")) == "nested"
+        let receiver = Native.get(cx, Native.global(cx), "receiver")
+        let add = Native.get(cx, Native.global(cx), "add")
+        let result = Native.call(cx, add, receiver, [cx.num(2), cx.num(3)])
+        assert Native.numeric(cx, result) == 10.0
+    }
+}
+
+test "a raised native exception keeps its full message" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        let message = "native failure: this message is deliberately longer than the 256-byte stack buffer that a formatted C error would have used, and it includes UTF-8 (日本語) and an embedded NUL (\0) so the exact bytes must survive the round trip without truncation. Extra padding: 0123456789012345678901234567890123456789012345678901234567890123456789."
+        assert Native.raise(cx, message) == EXCEPTION
+        let result = try cx.check()
+        let .Err(err) = result else { assert false; return }
+        assert err.message.contains(message)
+    }
+}
+
+test "the heap limit stops the VM and forbids later execution" {
+    provide { Native } {
+        let .Some(cx) = Native.open(4 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        let result = try cx.eval("try { globalThis.big = new Uint8Array(64 << 20) } catch (e) {}")
+        let .Err(err) = result else { assert false; return }
+        assert err.message.contains("out of memory")
+        assert Native.fatal(cx) != 0
+        assert Native.take_fatal(cx) == 1
+        assert Native.take_fatal(cx) == 0
+        let again = try cx.eval("globalThis.small = 1")
+        let .Err(stop) = again else { assert false; return }
+        assert stop.message.contains("out of memory")
+    }
+}
+
+test "index conversion rejects out-of-range values instead of wrapping" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        assert Native.index(cx, Native.number(cx, -1.0)) == 0
+        assert Native.failed(cx) != 0
+        let err = Native.error(cx)
+        assert cx.text(err).contains("out of range")
+        assert Native.index(cx, cx.num(7)) == 7
+    }
+}
