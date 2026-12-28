@@ -1,0 +1,985 @@
+/// In-file tests for the Tailwind compiler and CSS color/length parsers.
+namespace bsh.tailwind
+
+priv fn lookup(props: Vec<Applied>, key: str) -> Option<AppliedValue> {
+    for p in props {
+        if p.key == key { return .Some(p.value.clone()) }
+    }
+    .None
+}
+
+priv fn assert_num(classes: str, key: str, cx: Context, want: f64) {
+    let c = compile(classes)
+    assert c.unknown_classes().len() == 0u64
+    match lookup(c.resolved(cx), key) {
+        .Some(.Number(v)) => assert std.f64.abs(v - want) < 0.001
+        _ => assert false
+    }
+}
+
+priv fn assert_text(classes: str, key: str, cx: Context, want: str) {
+    let c = compile(classes)
+    assert c.unknown_classes().len() == 0u64
+    match lookup(c.resolved(cx), key) {
+        .Some(.Text(s)) => assert s == want
+        _ => assert false
+    }
+}
+
+priv fn assert_rejected(token: str) {
+    let c = compile(token)
+    let bad = c.unknown_classes()
+    assert bad.len() == 1u64
+    assert bad[0] == token
+    assert !c.is_empty() || bad.len() > 0u64
+    assert c.is_empty()
+    assert !utility_supported(token)
+}
+
+priv fn assert_eq_hex(c: Option<bsh.color.Hsla>, want: u32) {
+    let value = c ?? bsh.color.transparent_black()
+    assert value.to_rgb().to_packed() == want
+}
+
+priv fn style_of(classes: str, cx: Context) -> bsh.render.Style {
+    let c = compile(classes)
+    assert c.unknown_classes().len() == 0u64
+    let s = bsh.render.Style {}
+    let failed = try {
+        c.apply(mut s, cx)?
+        false
+    } catch {
+        bsh.render.StyleError { .. } => true
+    }
+    assert !failed
+    s
+}
+
+priv fn approx(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 0.001
+}
+
+priv fn shadow_color_is(sh: bsh.render.BoxShadow, want: Option<u32>) -> bool {
+    match (sh.color, want) {
+        (.None, .None) => true,
+        (.Some(c), .Some(w)) => c.to_rgb().to_packed() == w,
+        _ => false
+    }
+}
+
+priv fn style_has_unknown(classes: str) -> bool {
+    compile(classes).unknown_classes().len() > 0u64
+}
+
+priv fn assert_hex_color(c: Option<bsh.color.Hsla>, want: u32) {
+    assert_eq_hex(c, want)
+}
+
+priv fn assert_hsla(c: bsh.color.Hsla, want: u32) {
+    assert c.to_rgb().to_packed() == want
+}
+
+priv fn gradient_stops_len(classes: str, cx: Context) -> u64 {
+    style_of(classes, cx).effects.background_images[0].stops.len()
+}
+
+test "default palette, opacity modifiers and CSS colors match Rust" {
+    let cx = Context {}
+    assert_text("bg-red-500", "backgroundColor", cx, "#fb2c36ff")
+    assert_text("bg-blue-500 text-white border border-black", "backgroundColor", cx, "#2b7fffff")
+    assert_text("bg-blue-500 text-white border border-black", "color", cx, "#ffffffff")
+    assert_text("bg-blue-500 text-white border border-black", "borderColor", cx, "#000000ff")
+    assert_num("bg-blue-500 text-white border border-black", "borderWidth", cx, 1.0)
+    assert_text("bg-red-500/50", "backgroundColor", cx, "#fb2c3680")
+    assert_text("bg-[#1234]", "backgroundColor", cx, "#11223344")
+    assert_text("bg-[rgb(1_2_3/0.5)]", "backgroundColor", cx, "#01020380")
+    assert_text("bg-[hsl(0_100%_50%)]", "backgroundColor", cx, "#ff0000ff")
+    assert_text("bg-[rebeccapurple]", "backgroundColor", cx, "#663399ff")
+    assert_text("bg-[color-mix(in_srgb,red_25%,blue)]", "backgroundColor", cx, "#4000bfff")
+    assert_text("bg-[color-mix(in_oklab,white,black)]", "backgroundColor", cx, "#636363ff")
+    assert_eq_hex(parse_color("#abc"), 0xaa_bb_ccff)
+    assert_eq_hex(parse_color("rgb(100% 0% 0% / 25%)"), 0xff00_0040)
+    assert_eq_hex(parse_color("hsl(120, 100%, 25%)"), 0x0080_00ff)
+    assert_eq_hex(parse_color("oklch(1 0 0)"), 0xffff_ffff)
+    assert_eq_hex(parse_color("oklab(0 0 0)"), 0x0000_00ff)
+    assert_eq_hex(parse_color("transparent"), 0x0000_0000)
+    assert parse_color("not-a-color") is .None
+}
+
+test "lengths, fractions, calc and logical sides match Rust" {
+    let cx = Context {}
+    assert_num("p-4 px-[13px] pt-[1.5rem]", "padding", cx, 16.0)
+    assert_num("p-4 px-[13px] pt-[1.5rem]", "paddingHorizontal", cx, 13.0)
+    assert_num("p-4 px-[13px] pt-[1.5rem]", "paddingTop", cx, 24.0)
+    assert_num("-mt-1 mb-auto", "marginTop", cx, -4.0)
+    assert_text("-mt-1 mb-auto", "marginBottom", cx, "auto")
+    assert_num("gap-2 gap-x-3", "rowGap", cx, 8.0)
+    assert_num("gap-2 gap-x-3", "columnGap", cx, 12.0)
+    assert_text("w-1/2", "width", cx, "50.0%")
+    assert_text("w-full", "width", cx, "100.0%")
+    assert_num("size-10", "width", cx, 40.0)
+    assert_num("size-10", "height", cx, 40.0)
+    assert_num("min-w-0 max-w-prose", "minWidth", cx, 0.0)
+    assert_num("min-w-0 max-w-prose", "maxWidth", cx, 520.0)
+    assert_num("w-[calc(10px+5px)]", "width", cx, 15.0)
+    assert_num("w-[calc(2rem*2)]", "width", cx, 64.0)
+    assert_num("w-[calc(10px-5px)]", "width", cx, 5.0)
+    let win = Context { window_width: 390.0, window_height: 844.0 }
+    // w-screen resolves to a Number (window width), not Text.
+    let ws = compile("w-screen")
+    match lookup(ws.resolved(win), "width") {
+        .Some(.Number(v)) => assert std.f64.abs(v - 390.0) < 0.001
+        _ => assert false
+    }
+    let hd = compile("h-dvh")
+    match lookup(hd.resolved(win), "height") {
+        .Some(.Number(v)) => assert std.f64.abs(v - 844.0) < 0.001
+        _ => assert false
+    }
+    assert_num("absolute top-2 left-4", "top", win, 8.0)
+    assert_num("absolute top-2 left-4", "left", win, 16.0)
+    assert_text("absolute top-2 left-4", "position", win, "absolute")
+    // Physical left/right keep their sides; logical `ps` follows direction.
+    assert_num("ps-4 ps-2", "paddingLeft", cx, 8.0)
+    assert_num("rtl:ps-4 ps-2", "paddingLeft", cx, 8.0)
+    assert_num("rtl:ps-4 ps-2", "paddingRight", Context { rtl: true }, 16.0)
+    assert_text("text-start", "textAlign", cx, "left")
+    assert_text("text-start", "textAlign", Context { rtl: true }, "right")
+    assert_text("text-end", "textAlign", Context { rtl: true }, "left")
+}
+
+test "flex direction defaults and later utility precedence" {
+    let cx = Context {}
+    assert_text("flex", "display", cx, "flex")
+    assert_text("flex", "flexDirection", cx, "row")
+    assert_text("flex-col flex", "flexDirection", cx, "column")
+    assert_text("flex flex-col", "flexDirection", cx, "column")
+    assert_text("flex-row flex-col", "flexDirection", cx, "column")
+    assert_text("flex-row-reverse", "flexDirection", cx, "row-reverse")
+    assert_text("flex-wrap-reverse", "flexWrap", cx, "wrap-reverse")
+    assert_num("flex-1", "flexGrow", cx, 1.0)
+    assert_num("flex-1", "flexShrink", cx, 1.0)
+    assert_num("flex-1", "flexBasis", cx, 0.0)
+    assert_num("flex-[2]", "flexGrow", cx, 2.0)
+    assert_num("flex-[3_0_50%]", "flexGrow", cx, 3.0)
+    assert_num("flex-[3_0_50%]", "flexShrink", cx, 0.0)
+    assert_text("flex-[3_0_50%]", "flexBasis", cx, "50.0%")
+    assert_text("flex-[auto]", "flexBasis", cx, "auto")
+    assert_num("grow-2 shrink-0", "flexGrow", cx, 2.0)
+    assert_num("grow-2 shrink-0", "flexShrink", cx, 0.0)
+    assert_num("basis-1/3 flex-1", "flexBasis", cx, 0.0)
+    assert_text("justify-between items-center self-end", "justifyContent", cx, "space-between")
+    assert_text("justify-between items-center self-end", "alignItems", cx, "center")
+    assert_text("justify-between items-center self-end", "alignSelf", cx, "flex-end")
+}
+
+test "typography, borders, opacity and aspect ratio" {
+    let cx = Context {}
+    assert_num("text-sm font-bold italic text-center", "fontSize", cx, 14.0)
+    assert_num("text-sm font-bold italic text-center", "fontWeight", cx, 700.0)
+    assert_text("text-sm font-bold italic text-center", "fontStyle", cx, "italic")
+    assert_text("text-sm font-bold italic text-center", "textAlign", cx, "center")
+    assert_num("leading-6 text-sm", "lineHeight", cx, 24.0)
+    assert_num("text-sm/6", "lineHeight", cx, 24.0)
+    assert_num("text-sm/6", "fontSize", cx, 14.0)
+    assert_num("text-[14px]/6", "fontSize", cx, 14.0)
+    assert_num("text-[14px]/6", "lineHeight", cx, 24.0)
+    assert_text("text-[color:red]", "color", cx, "#ff0000ff")
+    assert_num("rounded-lg border-[3px]", "borderRadius", cx, 8.0)
+    assert_num("rounded-lg border-[3px]", "borderWidth", cx, 3.0)
+    assert_text("rounded-lg border-[3px]", "borderColor", cx, "#000000ff")
+    assert_text("border-[#123] border", "borderColor", cx, "#112233ff")
+    assert_num("opacity-50", "opacity", cx, 0.5)
+    assert_num("aspect-video", "aspectRatio", cx, 16.0 / 9.0)
+    assert_num("aspect-[3/2]", "aspectRatio", cx, 1.5)
+    assert_text("overflow-x-hidden", "overflow", cx, "hidden")
+    assert_num("z-10", "zIndex", cx, 10.0)
+    assert_num("-z-2", "zIndex", cx, -2.0)
+}
+
+test "currentColor resolves from the node's text color" {
+    let cx = Context {}
+    assert_text("border text-blue-500", "borderColor", cx, "#2b7fffff")
+    assert_text("border text-blue-500 bg-red-500 border-red-500", "borderColor", cx, "#fb2c36ff")
+    assert_text("border", "borderColor", cx, "#000000ff")
+    assert_text("border", "borderColor", Context { current_color: .Some(0x1234_56ffu32) }, "#123456ff")
+    assert_text("bg-current/50 text-blue-500", "backgroundColor", cx, "#2b7fff80")
+}
+
+test "important and variant rank precedence match Tailwind" {
+    let cx = Context {}
+    assert_text("bg-red-500 bg-blue-500", "backgroundColor", cx, "#2b7fffff")
+    assert_text("bg-blue-500! bg-red-500", "backgroundColor", cx, "#2b7fffff")
+    assert_text("!bg-blue-500 bg-red-500", "backgroundColor", cx, "#2b7fffff")
+    let hov = Context { states: STATE_HOVERED }
+    assert_text("bg-blue-500 hover:bg-red-500", "backgroundColor", cx, "#2b7fffff")
+    assert_text("bg-blue-500 hover:bg-red-500", "backgroundColor", hov, "#fb2c36ff")
+    assert_text("hover:bg-red-500 bg-blue-500", "backgroundColor", hov, "#fb2c36ff")
+    assert_text("hover:bg-red-500 hover:bg-blue-500", "backgroundColor", hov, "#2b7fffff")
+    let hf = Context { states: STATE_HOVERED | STATE_FOCUSED }
+    assert_text("hover:bg-red-500 focus:hover:bg-blue-500", "backgroundColor", hf, "#2b7fffff")
+    let dh = Context { env: ClassEnvironment { dark: true }, states: STATE_HOVERED }
+    assert_text("dark:bg-red-500 dark:hover:bg-blue-500", "backgroundColor", dh, "#2b7fffff")
+    // Interaction variants do not match a disabled view; value variants do.
+    let pd = Context { states: STATE_PRESSED | STATE_DISABLED }
+    assert_text("bg-blue-500 active:bg-red-500", "backgroundColor", pd, "#2b7fffff")
+    assert_num("opacity-25 active:opacity-100 disabled:opacity-50", "opacity", pd, 0.5)
+    assert_num("opacity-25 active:opacity-100 disabled:opacity-50", "opacity", Context { states: STATE_PRESSED }, 1.0)
+    assert_text("bg-blue-500 hover:bg-red-500", "backgroundColor",
+        Context { states: STATE_HOVERED | STATE_DISABLED }, "#2b7fffff")
+}
+
+test "environment, platform, pointer, motion and container variants" {
+    let base = Context { window_width: 390.0, window_height: 844.0 }
+    assert_text("dark:bg-zinc-900 bg-white", "backgroundColor", base, "#ffffffff")
+    assert_text("dark:bg-zinc-900 bg-white", "backgroundColor",
+        Context { env: ClassEnvironment { dark: true } }, "#18181bff")
+    let wide = Context { window_width: 800.0, window_height: 600.0 }
+    let narrow = Context { window_width: 700.0, window_height: 600.0 }
+    assert_text("md:bg-red-500 bg-blue-500", "backgroundColor", wide, "#fb2c36ff")
+    assert_text("md:bg-red-500 bg-blue-500", "backgroundColor", narrow, "#2b7fffff")
+    assert_text("max-md:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { window_width: 767.0 }, "#fb2c36ff")
+    assert_text("max-md:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { window_width: 768.0 }, "#2b7fffff")
+    assert_text("portrait:bg-red-500 bg-blue-500", "backgroundColor", base, "#fb2c36ff")
+    assert_text("landscape:bg-red-500 bg-blue-500", "backgroundColor", wide, "#fb2c36ff")
+    assert_text("pointer-fine:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { env: ClassEnvironment { pointer: .Fine } }, "#fb2c36ff")
+    assert_text("pointer-fine:bg-red-500 bg-blue-500", "backgroundColor", base, "#2b7fffff")
+    assert_text("motion-reduce:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { env: ClassEnvironment { reduce_motion: true } }, "#fb2c36ff")
+    assert_text("terminal:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { env: ClassEnvironment { terminal: true } }, "#fb2c36ff")
+    assert_text("ios:bg-red-500 android:bg-blue-500", "backgroundColor", base, "#fb2c36ff")
+    assert_text("ios:bg-red-500 android:bg-blue-500", "backgroundColor",
+        Context { env: ClassEnvironment { platform: .Android } }, "#2b7fffff")
+    assert_text("web:bg-red-500", "backgroundColor",
+        Context { env: ClassEnvironment { platform: .Web } }, "#fb2c36ff")
+    assert_text("ltr:bg-red-500 bg-blue-500", "backgroundColor", base, "#fb2c36ff")
+    assert_text("rtl:bg-red-500 bg-blue-500", "backgroundColor", Context { rtl: true }, "#fb2c36ff")
+    assert_text("@md:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { containers: [ContainerSize { name: "", width: 500.0 }] }, "#fb2c36ff")
+    assert_text("@md:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { containers: [ContainerSize { name: "", width: 400.0 }] }, "#2b7fffff")
+    assert_text("@md/side:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { containers: [ContainerSize { name: "side", width: 500.0 }] }, "#fb2c36ff")
+}
+
+test "state, aria, data, position and group variants" {
+    let empty = Context {}
+    assert_text("hover:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { states: STATE_HOVERED }, "#fb2c36ff")
+    assert_text("focus:bg-red-500 focus-visible:bg-blue-500", "backgroundColor",
+        Context { states: STATE_FOCUSED | STATE_FOCUS_VISIBLE }, "#2b7fffff")
+    assert_text("checked:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { states: STATE_CHECKED }, "#fb2c36ff")
+    assert_text("aria-expanded:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { states: STATE_EXPANDED }, "#fb2c36ff")
+    assert_text("aria-pressed:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { states: STATE_ARIA_PRESSED }, "#fb2c36ff")
+    assert_text("aria-busy:bg-red-500 aria-invalid:bg-blue-500", "backgroundColor",
+        Context { states: STATE_BUSY | STATE_INVALID }, "#2b7fffff")
+    assert_text("selected:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { states: STATE_SELECTED }, "#fb2c36ff")
+    assert_text("data-open:bg-red-500 data-range-start:bg-blue-500", "backgroundColor",
+        Context { data: ["open", "range-start"] }, "#2b7fffff")
+    assert_text("data-open:bg-red-500 bg-white", "backgroundColor", empty, "#ffffffff")
+    assert_text("first:odd:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { position: POSITION_FIRST | POSITION_ODD }, "#fb2c36ff")
+    assert_text("first:last:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { position: POSITION_FIRST }, "#2b7fffff")
+    assert_text("group-hover:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { groups: [GroupState { name: "", states: STATE_HOVERED }] }, "#fb2c36ff")
+    assert_text("group-hover/side:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { groups: [GroupState { name: "side", states: STATE_HOVERED }] }, "#fb2c36ff")
+    assert_text("group-data-open/side:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { groups: [GroupState { name: "side", data: ["open"] }] }, "#fb2c36ff")
+    assert_text("group-data-open/side:bg-red-500 bg-blue-500", "backgroundColor", empty, "#2b7fffff")
+}
+
+test "structural tokens, ignored hints and explicit rejection" {
+    let c = compile("group group/item @container @container/side")
+    assert c.unknown_classes().len() == 0u64
+    assert c.is_empty()
+    let groups = c.groups()
+    assert groups.len() == 2u64
+    assert groups[0] == ""
+    assert groups[1] == "item"
+    let containers = c.containers()
+    assert containers.len() == 2u64
+    assert containers[0] == ""
+    assert containers[1] == "side"
+    let ignored_classes = compile("will-change-transform isolation-auto appearance-none")
+    assert ignored_classes.unknown_classes().len() == 0u64
+    assert ignored_classes.is_empty()
+    let invalid = [
+        "block", "flow-root", "static", "fixed", "justify-stretch", "content-start",
+        "rounded-smd", "whitespace-nowrap", "space-x-4", "order-1", "transition",
+        "animate-spin", "cursor-pointer", "object-cover", "fill-red-500", "stroke-2",
+        "accent-red-500", "tint-red-500", "box-border", "visible", "overflow-auto",
+        "-p-2", "p-full", "w-min", "max-w-fit", "font-features-['liga']", "font-variation-settings-normal", "bg-(--primary)",
+        "text-(--x)", "bg-[#fff]junk", "w-[4]", "p-4.1", "p-[-4px]", "w-[-10px]",
+        "border-[-1px]", "rounded-[-1px]", "text-[-1px]", "aspect-[0]",
+        "hover:bg-red-500:", "not-a-class", "-leading-6", "-indent-2",
+        "-ring-2", "-shadow-md", "-blur-sm", "-rounded-lg", "-border-2",
+        "-from-red-500", "-gap-4", "-tracking-[normal]", "border-double",
+        "outline-double", "ring-2.5", "border-1.5", "line-clamp-1.5",
+        "brightness-1.5", "blur-3", "shadow-3xl", "outline-px",
+        "outline-offset-px", "underline-offset-px", "decoration-px",
+        "grid-cols-0", "grid-cols-+2", "grid-cols-+0", "col-span-0",
+        "-grid-cols-2", "-col-span-2", "-col-auto", "col-[1_2]",
+        "auto-rows-[3zz]", "row-start-[1a]", "auto-rows-[number:2]",
+        "perspective-4", "perspective-[400px]", "perspective-none",
+        "placeholder:italic", "placeholder:bg-red-500", "selection:text-blue-500",
+        "selection:opacity-50", "selection:bg-current", "selection:bg-red-500/50x",
+        "pointer-events-box-only", "pointer-events-box", "select-all", "-select-none",
+        "leading-[normal]", "tracking-[150%]", "rotate-[45]", "origin-sideways",
+        "blur-[-1px]", "brightness-[-10%]", "shadow-[0_2px_-4px]",
+        "-translate-x-auto", "outline-[10%]", "decoration-[10%]",
+    ]
+    for token in invalid { assert_rejected(token) }
+    assert_rejected("peer-checked:bg-red-500")
+    assert_rejected("group-hover:text-red-500:extra")
+    // Newly supported classes are known and not rejected.
+    let known = compile(
+        "justify-normal tracking-wide rounded-t-lg border-t-2 border-x shadow-lg ring-2 outline-none truncate line-clamp-2 grid-cols-3 translate-x-2 scale-110 rotate-45 transform blur-sm select-none pointer-events-none placeholder:text-red-500 selection:bg-red-500 border-t-red-500"
+    )
+    assert known.unknown_classes().len() == 0u64
+    assert !known.is_empty()
+}
+
+test "typography, line clamp, tracking and leading typed style" {
+    let cx = Context {}
+    let s = style_of("truncate", cx)
+    assert s.number_of_lines == .Some(1u32)
+    assert s.text_overflow == bsh.render.TextOverflow.Ellipsis
+    assert s.paint.clip
+    let s = style_of("line-clamp-2 text-clip select-none", cx)
+    assert s.number_of_lines == .Some(2u32)
+    assert s.text_overflow == bsh.render.TextOverflow.Clip
+    assert s.user_select == .Some(false)
+    let s = style_of("line-clamp-none select-text", cx)
+    assert s.number_of_lines == .Some(0u32)
+    assert s.user_select == .Some(true)
+    let s = style_of("select-auto", cx)
+    assert s.user_select is .None
+    let s = style_of("text-ellipsis", cx)
+    assert s.text_overflow == bsh.render.TextOverflow.Ellipsis
+
+    assert_num("tracking-[0.5rem]", "letterSpacing", cx, 8.0)
+    assert_num("tracking-[1px]", "letterSpacing", cx, 1.0)
+    assert_num("-tracking-[1px]", "letterSpacing", cx, -1.0)
+    let s = style_of("tracking-wide", cx)
+    assert approx(s.font.letter_spacing_em ?? 0.0, 0.025)
+    let s = style_of("-tracking-wide", cx)
+    assert approx(s.font.letter_spacing_em ?? 0.0, -0.025)
+    let s = style_of("-tracking-tight", cx)
+    assert approx(s.font.letter_spacing_em ?? 0.0, 0.025)
+    let s = style_of("tracking-[0.02em]", cx)
+    assert approx(s.font.letter_spacing_em ?? 0.0, 0.02)
+    let s = style_of("-tracking-[-0.02em]", cx)
+    assert approx(s.font.letter_spacing_em ?? 0.0, 0.02)
+    let s = style_of("-tracking-[0em]", cx)
+    assert s.font.letter_spacing_em == .Some(0.0)
+    let s = style_of("-tracking-[0px]", cx)
+    assert s.font.letter_spacing == .Some(0.0)
+
+    let s = style_of("leading-tight text-lg", cx)
+    assert s.font.size == .Some(18.0)
+    assert s.font.line_height_multiple == .Some(1.25)
+    assert s.font.line_height is .None
+    let s = style_of("text-sm/6", cx)
+    assert s.font.size == .Some(14.0)
+    assert s.font.line_height == .Some(24.0)
+    assert s.font.line_height_multiple is .None
+    let s = style_of("text-base leading-[1.5]", cx)
+    assert s.font.line_height_multiple == .Some(1.5)
+    assert s.font.line_height is .None
+    let s = style_of("leading-[150%]", cx)
+    assert s.font.line_height_em == .Some(1.5)
+    let s = style_of("leading-[2em]", cx)
+    assert s.font.line_height_em == .Some(2.0)
+    let s = style_of("leading-[22px]", cx)
+    assert s.font.line_height == .Some(22.0)
+    let s = style_of("leading-6", cx)
+    assert s.font.line_height == .Some(24.0)
+    let s = style_of("decoration-wavy decoration-red-500 underline underline-offset-2", cx)
+    assert s.text_decoration == .Some(bsh.render.TextDecoration { underline: true })
+    assert s.text_decoration_style == bsh.render.DecorationStyle.Wavy
+    assert_eq_hex(s.text_decoration_color, 0xfb2c36ff)
+    assert s.underline_offset == .Some(2.0)
+    let s = style_of("-underline-offset-2", cx)
+    assert s.underline_offset == .Some(-2.0)
+    let s = style_of("uppercase indent-[2em]", cx)
+    assert s.text_transform == .Some(bsh.render.TextTransform.Uppercase)
+    assert s.text_indent_em == .Some(2.0)
+    assert s.text_indent is .None
+    let s = style_of("indent-4", cx)
+    assert s.text_indent == .Some(16.0)
+    let s = style_of("decoration-2", cx)
+    assert s.text_decoration_thickness == .Some(2.0)
+    let s = style_of("decoration-auto underline-offset-auto", cx)
+    assert s.text_decoration_thickness is .None
+    assert s.underline_offset is .None
+
+    let s = style_of("font-mono text-sm", cx)
+    assert s.font_family == .Some([bsh.render.FontFamilyName.Monospace])
+    let s = style_of("font-serif", cx)
+    assert s.font_family == .Some([bsh.render.FontFamilyName.Serif])
+    let s = style_of("font-mono font-sans", cx)
+    assert s.font_family is .None
+    let s = style_of("font-[family-name:'Fira_Code'] font-medium", cx)
+    assert s.font_family == .Some([bsh.render.FontFamilyName.Named("Fira Code")])
+    assert s.font.weight == .Some(500u32)
+    let s = style_of("font-[700]", cx)
+    assert s.font.weight == .Some(700u32)
+    let s = style_of("text-red-500 text-current border-2", cx)
+    assert s.font.color is .None
+    assert_eq_hex(s.paint.border_color_of(0u8), 0x000000ff)
+    let s = style_of("text-red-500 text-inherit", Context { current_color: .Some(0x123456ff) })
+    assert s.font.color is .None
+    let s = style_of("text-[#ff0000] border-2", cx)
+    assert_eq_hex(s.paint.border_color_of(0u8), 0xff0000ff)
+}
+
+test "transforms compose in CSS order and clear independently" {
+    let cx = Context {}
+    let s = style_of("-translate-x-1/2 translate-y-2 rotate-45 scale-110", cx)
+    let ops = (bsh.render.Transforms.combined(s.transforms) ?? bsh.transform.Transform.IDENTITY).ops()
+    assert ops.len() == 4u64
+    assert ops[0].kind == bsh.transform.TransformKind.TranslateXFraction
+    assert approx(ops[0].value, -0.5)
+    assert ops[1].kind == bsh.transform.TransformKind.TranslateY
+    assert ops[1].value == 8.0
+    assert ops[2].kind == bsh.transform.TransformKind.Rotate && ops[2].value == 45.0
+    assert ops[3].kind == bsh.transform.TransformKind.Scale && approx(ops[3].value, 1.1)
+
+    let s = style_of("translate-x-2 rotate-12 scale-90 rotate-x-45 skew-x-6 transform-none", cx)
+    let ops = (bsh.render.Transforms.combined(s.transforms) ?? bsh.transform.Transform.IDENTITY).ops()
+    assert ops.len() == 3u64
+    assert ops[0].kind == bsh.transform.TransformKind.TranslateX && ops[0].value == 8.0
+    assert ops[1].kind == bsh.transform.TransformKind.Rotate && ops[1].value == 12.0
+    assert ops[2].kind == bsh.transform.TransformKind.Scale && approx(ops[2].value, 0.9)
+
+    let s = style_of("translate-x-2 rotate-12 scale-90 rotate-x-45 translate-none scale-none rotate-none", cx)
+    let ops = (bsh.render.Transforms.combined(s.transforms) ?? bsh.transform.Transform.IDENTITY).ops()
+    assert ops.len() == 1u64
+    assert ops[0].kind == bsh.transform.TransformKind.RotateX && ops[0].value == 45.0
+
+    let s = style_of("rotate-z-30 rotate-x-45 rotate-12 scale-50", cx)
+    let ops = (bsh.render.Transforms.combined(s.transforms) ?? bsh.transform.Transform.IDENTITY).ops()
+    assert ops.len() == 4u64
+    assert ops[0].kind == bsh.transform.TransformKind.Rotate && ops[0].value == 12.0
+    assert ops[1].kind == bsh.transform.TransformKind.Scale && approx(ops[1].value, 0.5)
+    assert ops[2].kind == bsh.transform.TransformKind.RotateX && ops[2].value == 45.0
+    assert ops[3].kind == bsh.transform.TransformKind.Rotate && ops[3].value == 30.0
+
+    let s = style_of("translate-y-2", cx)
+    let ops = (bsh.render.Transforms.combined(s.transforms) ?? bsh.transform.Transform.IDENTITY).ops()
+    let has_y = false
+    for op in ops { if op.kind == bsh.transform.TransformKind.TranslateY && op.value == 8.0 { has_y = true } }
+    assert has_y
+
+    let s = style_of("scale-x-50", cx)
+    let ops = (bsh.render.Transforms.combined(s.transforms) ?? bsh.transform.Transform.IDENTITY).ops()
+    assert ops[0].kind == bsh.transform.TransformKind.ScaleX && approx(ops[0].value, 0.5)
+
+    let s = style_of("rotate-x-45 rotate-y-12 skew-y-2", cx)
+    let ops = (bsh.render.Transforms.combined(s.transforms) ?? bsh.transform.Transform.IDENTITY).ops()
+    assert ops.len() == 3u64
+    assert ops[0].kind == bsh.transform.TransformKind.RotateX
+    assert ops[1].kind == bsh.transform.TransformKind.RotateY
+    assert ops[2].kind == bsh.transform.TransformKind.SkewY
+
+    let s = style_of("origin-top-left", cx)
+    assert s.transform_origin.x == bsh.geometry.relative(0.0)
+    assert s.transform_origin.y == bsh.geometry.relative(0.0)
+    let s = style_of("origin-top", cx)
+    assert s.transform_origin.x == bsh.geometry.relative(0.5)
+    assert s.transform_origin.y == bsh.geometry.relative(0.0)
+    let s = style_of("rotate-y-45 rotate-x-45", cx)
+    let ops = (bsh.render.Transforms.combined(s.transforms) ?? bsh.transform.Transform.IDENTITY).ops()
+    assert ops.len() == 2u64
+    assert ops[0].kind == bsh.transform.TransformKind.RotateX
+    assert ops[1].kind == bsh.transform.TransformKind.RotateY
+    let s = style_of("transform", cx)
+    assert s.transforms.transform.ops().len() == 0u64
+}
+
+test "shadows, rings, drop shadows and text shadows" {
+    let cx = Context {}
+    let s = style_of("shadow-md", cx)
+    assert s.effects.box_shadows.len() == 2u64
+    let a = s.effects.box_shadows[0]
+    assert a.offset_y == bsh.geometry.px(4.0)
+    assert a.blur == bsh.geometry.px(6.0)
+    assert a.spread == bsh.geometry.px(-1.0)
+    assert shadow_color_is(a, .Some(0x0000001au32))
+
+    let s = style_of("shadow-lg shadow-blue-500/50 ring-2 ring-offset-2 ring-red-500", cx)
+    assert s.effects.box_shadows.len() == 4u64
+    assert s.effects.box_shadows[0].spread == bsh.geometry.px(2.0)
+    assert shadow_color_is(s.effects.box_shadows[0], .Some(0xffffffffu32))
+    assert s.effects.box_shadows[1].spread == bsh.geometry.px(4.0)
+    assert shadow_color_is(s.effects.box_shadows[1], .Some(0xfb2c36ffu32))
+    assert shadow_color_is(s.effects.box_shadows[2], .Some(0x2b7fff80u32))
+
+    let s = style_of("shadow-sm shadow-red-500", cx)
+    assert shadow_color_is(s.effects.box_shadows[0], .Some(0xfb2c36ffu32))
+    let s = style_of("shadow-md shadow-none", cx)
+    assert s.effects.box_shadows.len() == 0u64
+    let s = style_of("shadow-xl/20", cx)
+    assert shadow_color_is(s.effects.box_shadows[0], .Some(0x00000033u32))
+    let s = style_of("shadow-red-500/50 shadow-xl/20", cx)
+    assert shadow_color_is(s.effects.box_shadows[0], .Some(0xfb2c361au32))
+    let s = style_of("shadow-[0_35px_35px_red]/20", cx)
+    assert s.effects.box_shadows[0].offset_y == bsh.geometry.px(35.0)
+    assert s.effects.box_shadows[0].blur == bsh.geometry.px(35.0)
+    assert shadow_color_is(s.effects.box_shadows[0], .Some(0xff000033u32))
+
+    let s = style_of("text-red-500 shadow-md shadow-current/50 ring-2 ring-offset-2 ring-offset-current", cx)
+    assert s.effects.box_shadows.len() == 4u64
+    assert shadow_color_is(s.effects.box_shadows[0], .Some(0xfb2c36ffu32))
+    assert shadow_color_is(s.effects.box_shadows[1], .Some(0xfb2c36ffu32))
+    assert shadow_color_is(s.effects.box_shadows[2], .Some(0xfb2c3680u32))
+    assert shadow_color_is(s.effects.box_shadows[3], .Some(0xfb2c3680u32))
+
+    let s = style_of("inset-shadow-sm inset-shadow-red-500", cx)
+    assert s.effects.box_shadows.len() == 1u64
+    assert s.effects.box_shadows[0].inset
+    assert shadow_color_is(s.effects.box_shadows[0], .Some(0xfb2c36ffu32))
+    let s = style_of("inset-ring-2 inset-ring-blue-500", cx)
+    assert s.effects.box_shadows.len() == 1u64
+    assert s.effects.box_shadows[0].inset
+    assert s.effects.box_shadows[0].spread == bsh.geometry.px(2.0)
+    assert shadow_color_is(s.effects.box_shadows[0], .Some(0x2b7fffffu32))
+
+    let s = style_of("drop-shadow blur-sm", cx)
+    assert s.effects.filters.len() == 3u64
+    assert s.effects.filters[0] == bsh.render.Filter.Blur(bsh.geometry.px(8.0))
+    let s = style_of("drop-shadow-md", cx)
+    assert s.effects.filters.len() == 1u64
+    let s = style_of("drop-shadow-[0_1px_1px_#000,0_2px_4px_#f00]", cx)
+    assert s.effects.filters.len() == 2u64
+    let s = style_of("drop-shadow drop-shadow-none", cx)
+    assert s.effects.filters.len() == 0u64
+    let s = style_of("text-red-500 drop-shadow-md drop-shadow-current", cx)
+    match s.effects.filters[0] {
+        bsh.render.Filter.DropShadow(sh) => assert shadow_color_is(sh, .Some(0xfb2c36ffu32)),
+        _ => assert false
+    }
+    let s = style_of("drop-shadow-blue-500/50 drop-shadow-lg", cx)
+    match s.effects.filters[0] {
+        bsh.render.Filter.DropShadow(sh) => assert shadow_color_is(sh, .Some(0x2b7fff80u32)),
+        _ => assert false
+    }
+    let s = style_of("text-red-500 drop-shadow-md drop-shadow-[#ff0000]/50", cx)
+    match s.effects.filters[0] {
+        bsh.render.Filter.DropShadow(sh) => assert shadow_color_is(sh, .Some(0xff000080u32)),
+        _ => assert false
+    }
+
+    let s = style_of("text-shadow-md", cx)
+    match s.font.text_shadow {
+        .Some(ts) => assert ts.blur == bsh.geometry.px(4.0),
+        .None => assert false
+    }
+    let s = style_of("text-shadow-none", cx)
+    assert s.font.text_shadow is .None
+    let s = style_of("text-red-500 text-shadow-sm text-shadow-current/50", cx)
+    match s.font.text_shadow {
+        .Some(ts) => assert_eq_hex(ts.color, 0xfb2c3680u32),
+        .None => assert false
+    }
+}
+
+test "gradients, filters and outlines" {
+    let cx = Context {}
+    let s = style_of("bg-linear-to-r from-blue-500 via-purple-500 via-40% to-pink-500", cx)
+    assert s.effects.background_images.len() == 1u64
+    let g = s.effects.background_images[0]
+    assert g.kind == bsh.render.GradientKind.Linear(bsh.geometry.deg(90.0))
+    assert g.stops.len() > 3u64
+    assert_hsla(g.stops[0].color, 0x2b7fffffu32)
+    assert g.stops[g.stops.len() - 1u64].color == bsh.color.rgb(0xf6339a).to_hsla()
+    let via_pos: Option<f32> = .None
+    let i = 0u64
+    while i < g.stops.len() {
+        if g.stops[i].color == bsh.color.rgb(0xad46ff).to_hsla() {
+            match g.stops[i].position {
+                .Some(bsh.geometry.DefiniteLength.Fraction(f)) => via_pos = .Some(f.value),
+                _ => {}
+            }
+        }
+        i += 1u64
+    }
+    assert approx(via_pos ?? -1.0, 0.4)
+    let midpoint = parse_color("color-mix(in oklab, #2b7fff, #ad46ff)") ?? bsh.color.rgb(0x2b7fff).to_hsla()
+    let mid_packed = midpoint.to_rgb().to_packed()
+    let mid_found: Option<u32> = .None
+    let i = 0u64
+    while i < g.stops.len() {
+        match g.stops[i].position {
+            .Some(bsh.geometry.DefiniteLength.Fraction(f)) => {
+                if std.f32.abs(f.value - 0.2) < 0.001 {
+                    mid_found = .Some(g.stops[i].color.to_rgb().to_packed())
+                }
+            }
+            _ => {}
+        }
+        i += 1u64
+    }
+    assert (mid_found ?? 0u32) == mid_packed
+
+    let s = style_of("bg-linear-to-br from-red-500", cx)
+    let g = s.effects.background_images[0]
+    assert g.kind == bsh.render.GradientKind.LinearCorner(true, true)
+    assert g.stops[g.stops.len() - 1u64].color == bsh.color.transparent_black()
+
+    let s = style_of("bg-[linear-gradient(45deg,red,blue)]", cx)
+    let g = s.effects.background_images[0]
+    assert g.kind == bsh.render.GradientKind.Linear(bsh.geometry.deg(45.0))
+    assert g.stops.len() == 2u64
+    let s = style_of("bg-[repeating-linear-gradient(90deg,red_0px,blue_10px)]", cx)
+    let g = s.effects.background_images[0]
+    assert g.repeating
+
+    assert gradient_stops_len("bg-linear-[25deg] from-red-500 to-blue-500", cx) > 2u64
+    assert gradient_stops_len("bg-linear-[25deg] from-[#f00] to-[rgb(0_0_255)]", cx) == 2u64
+    assert gradient_stops_len("bg-linear-[25deg] from-[#f00] to-[oklch(60%_0.2_250)]", cx) > 2u64
+    assert gradient_stops_len("bg-linear-45 from-[#f00] to-[#00f]", cx) > 2u64
+    assert gradient_stops_len("bg-conic from-[#f00] to-[#00f]", cx) > 2u64
+    assert gradient_stops_len("bg-conic-[90deg] from-[#f00] to-[#00f]", cx) == 2u64
+    let s = style_of("bg-linear-to-t from-white to-black", cx)
+    assert s.effects.background_images[0].kind == bsh.render.GradientKind.Linear(bsh.geometry.deg(0.0))
+    let s = style_of("bg-radial from-red-500 to-blue-500", cx)
+    assert s.effects.background_images[0].kind == bsh.render.GradientKind.Radial(false, bsh.render.GradientSize.FarthestCorner, bsh.geometry.percentage(0.5), bsh.geometry.percentage(0.5))
+    let s = style_of("bg-[image:linear-gradient(#ff0000,#0000ff)]", cx)
+    assert s.effects.background_images.len() == 1u64
+    let s = style_of("bg-linear-to-r from-blue-500 to-pink-500 bg-none", cx)
+    assert s.effects.background_images.len() == 0u64
+    let s = style_of("bg-clip-text text-transparent bg-linear-to-r from-blue-500 to-pink-500", cx)
+    assert s.effects.background_clip_text
+    assert s.effects.background_images.len() == 1u64
+    let s = style_of("bg-clip-text bg-clip-border", cx)
+    assert !s.effects.background_clip_text
+    let s = style_of("text-red-500 from-current to-blue-500 bg-linear-to-r", cx)
+    assert_hsla(s.effects.background_images[0].stops[0].color, 0xfb2c36ff)
+
+    let s = style_of("blur-sm brightness-125 backdrop-blur-md grayscale-50 invert hue-rotate-90", cx)
+    assert s.effects.filters.len() == 5u64
+    assert s.effects.filters[0] == bsh.render.Filter.Blur(bsh.geometry.px(8.0))
+    assert s.effects.filters[1] == bsh.render.Filter.Brightness(1.25)
+    assert s.effects.filters[2] == bsh.render.Filter.Grayscale(0.5)
+    assert s.effects.filters[3] == bsh.render.Filter.HueRotate(bsh.geometry.deg(90.0))
+    assert s.effects.filters[4] == bsh.render.Filter.Invert(1.0)
+    assert s.effects.backdrop_filters[0] == bsh.render.Filter.Blur(bsh.geometry.px(12.0))
+    let s = style_of("-hue-rotate-30 backdrop-opacity-50", cx)
+    assert s.effects.filters[0] == bsh.render.Filter.HueRotate(bsh.geometry.deg(-30.0))
+    assert s.effects.backdrop_filters[0] == bsh.render.Filter.Opacity(0.5)
+    let s = style_of("blur-sm filter-none", cx)
+    assert s.effects.filters.len() == 0u64
+    let s = style_of("backdrop-blur-sm backdrop-filter-none", cx)
+    assert s.effects.backdrop_filters.len() == 0u64
+
+    let s = style_of("outline-2 outline-offset-2 outline-blue-500", cx)
+    assert s.paint.outline.width == bsh.geometry.px(2.0)
+    assert s.paint.outline.offset == bsh.geometry.px(2.0)
+    assert_hex_color(s.paint.outline.color, 0x2b7fffffu32)
+    assert s.paint.outline.is_visible()
+    let s = style_of("outline-dashed", cx)
+    assert s.paint.outline.style == bsh.render.BorderStyle.Dashed
+    assert s.paint.outline.width == bsh.geometry.px(3.0)
+    let s = style_of("outline-none outline-2", cx)
+    assert !s.paint.outline.is_visible()
+    assert s.paint.outline.effective_width() == bsh.geometry.px(0.0)
+    let s = style_of("outline-2 outline-hidden", cx)
+    assert !s.paint.outline.is_visible()
+    let s = style_of("outline-2 outline-dotted", cx)
+    assert s.paint.outline.style == bsh.render.BorderStyle.Dotted
+    assert s.paint.outline.width == bsh.geometry.px(2.0)
+    let s = style_of("outline", cx)
+    assert s.paint.outline.width == bsh.geometry.px(1.0)
+    assert_hex_color(s.paint.outline.color, 0x000000ffu32)
+    let s = style_of("text-red-500 outline outline-current/50", cx)
+    assert_hex_color(s.paint.outline.color, 0xfb2c3680u32)
+    let s = style_of("-outline-offset-2 outline-2 outline-red-500", cx)
+    assert s.paint.outline.offset == bsh.geometry.px(-2.0)
+
+    let pressed = Context { states: STATE_PRESSED }
+    let s = style_of("bg-linear-to-b from-zinc-700 to-zinc-800 active:bg-zinc-600", pressed)
+    assert s.effects.background_images.len() == 0u64
+    assert_hex_color(s.paint.background, 0x52525cff)
+    let s = style_of("text-red-500 bg-linear-to-b from-zinc-700 active:bg-current", pressed)
+    assert s.effects.background_images.len() == 0u64
+    assert_hex_color(s.paint.background, 0xfb2c36ff)
+    let s = style_of("bg-linear-to-b from-zinc-700 active:bg-zinc-600 active:from-zinc-500", pressed)
+    assert s.effects.background_images.len() == 1u64
+    let s = style_of("bg-linear-to-b from-zinc-700 active:bg-zinc-600 dark:bg-black",
+        Context { states: STATE_PRESSED, env: ClassEnvironment { dark: true } })
+    assert s.effects.background_images.len() == 1u64
+    let s = style_of("bg-zinc-600 bg-linear-to-b from-zinc-700", pressed)
+    assert s.effects.background_images.len() == 1u64
+}
+
+test "borders, logical edges, corners and grid styles" {
+    let ltr = Context {}
+    let rtl = Context { rtl: true }
+    assert_num("border-s-2", "borderLeftWidth", ltr, 2.0)
+    assert_num("border-s-2", "borderRightWidth", rtl, 2.0)
+    assert_num("border-e-2", "borderRightWidth", ltr, 2.0)
+    assert_num("border-e-2", "borderLeftWidth", rtl, 2.0)
+    assert_text("border-s-red-500", "borderLeftColor", ltr, "#fb2c36ff")
+    assert_text("border-s-red-500", "borderRightColor", rtl, "#fb2c36ff")
+    assert_text("border-e-current/50 text-blue-500", "borderLeftColor", rtl, "#2b7fff80")
+    assert_num("border-y-2", "borderTopWidth", ltr, 2.0)
+    assert_num("border-y-2", "borderBottomWidth", ltr, 2.0)
+    assert_num("border-l-2", "borderLeftWidth", ltr, 2.0)
+    assert_num("border-t-2", "borderTopWidth", ltr, 2.0)
+
+    let s = style_of("border-2 border-t-4 border-t-red-500 border-s-2 border-s-blue-500 border-dashed", ltr)
+    assert s.paint.border_width == bsh.geometry.px(2.0)
+    assert s.paint.border_width_of(0u8) == bsh.geometry.px(4.0)
+    assert s.paint.border_width_of(3u8) == bsh.geometry.px(2.0)
+    assert_eq_hex(s.paint.border_color_of(0u8), 0xfb2c36ff)
+    assert_eq_hex(s.paint.border_color_of(3u8), 0x2b7fffff)
+    assert s.paint.border_style == bsh.render.BorderStyle.Dashed
+    assert s.paint.is_border_visible()
+    let s = style_of("border-2 border-none", ltr)
+    assert !s.paint.is_border_visible()
+    let s = style_of("border-2 border-hidden", ltr)
+    assert !s.paint.is_border_visible()
+    let s = style_of("border-2 border-solid", ltr)
+    assert s.paint.is_border_visible()
+    let s = style_of("text-red-500 border", ltr)
+    assert_eq_hex(s.paint.border_color_of(0u8), 0xfb2c36ff)
+    let s = style_of("border-[3px]", ltr)
+    assert s.paint.border_width == bsh.geometry.px(3.0)
+    let s = style_of("border-t-[3px] border-e-[2px]", ltr)
+    assert s.paint.border_width_of(0u8) == bsh.geometry.px(3.0)
+    assert s.paint.border_width_of(1u8) == bsh.geometry.px(2.0)
+    let s = style_of("border-s-[4px]", rtl)
+    assert s.paint.border_width_of(1u8) == bsh.geometry.px(4.0)
+
+    let s = style_of("rounded-lg rounded-t-xl rounded-br-none rounded-ss-full rounded-es-[3px]", ltr)
+    assert s.paint.radius == bsh.geometry.px(8.0)
+    assert s.paint.corner_radius_of(0u8) == bsh.geometry.px(9999.0)
+    assert s.paint.corner_radius_of(1u8) == bsh.geometry.px(12.0)
+    assert s.paint.corner_radius_of(2u8) == bsh.geometry.px(0.0)
+    assert s.paint.corner_radius_of(3u8) == bsh.geometry.px(3.0)
+    let s = style_of("rounded-s-lg", ltr)
+    assert s.paint.corner_radius_of(0u8) == bsh.geometry.px(8.0)
+    assert s.paint.corner_radius_of(3u8) == bsh.geometry.px(8.0)
+    assert s.paint.corner_radius_of(1u8) == bsh.geometry.px(0.0)
+    let s = style_of("rounded-se-xl rounded-ee-md", rtl)
+    assert s.paint.corner_radius_of(0u8) == bsh.geometry.px(12.0)
+    assert s.paint.corner_radius_of(3u8) == bsh.geometry.px(6.0)
+    assert s.paint.corner_radius_of(2u8) == bsh.geometry.px(0.0)
+    let s = style_of("corner-squircle rounded-xl", ltr)
+    assert s.paint.border_curve_continuous
+
+    let s = style_of("grid grid-cols-3 gap-2 col-span-2", ltr)
+    assert s.display == bsh.render.Display.Grid
+    assert s.grid_template_columns.components.len() == 1u64
+    match s.grid_template_columns.components[0] {
+        .Repeat(rep) => {
+            assert rep.count == bsh.render.RepeatCount.Count(3u16)
+            assert rep.tracks.len() == 1u64
+            assert rep.tracks[0].max == bsh.render.TrackMax.Fraction(1.0)
+        }
+        _ => assert false
+    }
+    assert s.grid_column.start == bsh.render.GridPlacement.Span(2u16)
+    assert s.grid_column.end == bsh.render.GridPlacement.Span(2u16)
+
+    let s = style_of("grid-cols-[[a]_40px_[b]_1fr] col-[a/b] row-start-[main]", ltr)
+    assert s.grid_template_columns.components.len() == 2u64
+    assert s.grid_template_columns.line_names.len() == 3u64
+    match s.grid_column.start {
+        .NamedLine(name, 0i16) => assert name == "a",
+        _ => assert false
+    }
+    match s.grid_column.end {
+        .NamedLine(name, 0i16) => assert name == "b",
+        _ => assert false
+    }
+    match s.grid_row.start {
+        .NamedLine(name, 0i16) => assert name == "main",
+        _ => assert false
+    }
+    let s = style_of("grid-cols-none grid-flow-col auto-cols-fr auto-rows-[length:13px]", ltr)
+    assert s.grid_template_columns.components.len() == 0u64
+    assert s.grid_auto_flow == bsh.render.GridAutoFlow.Column
+    assert s.grid_auto_columns.len() == 1u64
+    match s.grid_auto_columns[0].max {
+        .Fraction(f) => assert f == 1.0,
+        _ => assert false
+    }
+    assert s.grid_auto_rows.len() == 1u64
+    assert s.grid_auto_rows[0].max == bsh.render.TrackMax.Length(bsh.geometry.DefiniteLength.from_points(bsh.geometry.px(13.0)))
+    let s = style_of("-col-[2]", ltr)
+    assert s.grid_column.start == bsh.render.GridPlacement.Line(-2i16)
+    let s = style_of("col-[number:2] row-span-[number:3] auto-cols-[length:13px]", ltr)
+    assert s.grid_column.start == bsh.render.GridPlacement.Line(2i16)
+    assert s.grid_row.start == bsh.render.GridPlacement.Span(3u16)
+    let s = style_of("justify-items-center", ltr)
+    assert s.justify_items == .Some(bsh.render.Align.Center)
+    let s = style_of("justify-self-end", ltr)
+    assert s.justify_self == .Some(bsh.render.Align.End)
+    let s = style_of("place-items-stretch place-self-auto", ltr)
+    assert s.align_items == bsh.render.Align.Stretch
+    assert s.justify_items == .Some(bsh.render.Align.Stretch)
+    assert s.justify_self is .None
+}
+
+test "placeholder, selection, pointer events and select recompose" {
+    let cx = Context {}
+    let s = style_of("placeholder:text-red-500 selection:bg-blue-500 pointer-events-box-none select-none", cx)
+    assert_eq_hex(s.font.placeholder_color, 0xfb2c36ff)
+    assert_eq_hex(s.font.selection_color, 0x2b7fffff)
+    assert s.pointer_events == .Some(bsh.render.PointerEvents.BoxNone)
+    assert s.user_select == .Some(false)
+    let s = style_of("placeholder:text-red-500/50 selection:bg-[#ff6600]/20", cx)
+    assert_eq_hex(s.font.placeholder_color, 0xfb2c3680)
+    let s = style_of("selection:bg-[#ff6600]/20", cx)
+    assert_hex_color(s.font.selection_color, 0xff660033)
+    let s = style_of("selection:bg-[#ff6600]/20 placeholder:text-[#00ff00]", cx)
+    assert_hex_color(s.font.selection_color, 0xff660033)
+    assert_hex_color(s.font.placeholder_color, 0x00ff00ff)
+    let s = style_of("pointer-events-none hover:pointer-events-box-none pointer-events-auto", cx)
+    assert s.pointer_events == .Some(bsh.render.PointerEvents.Auto)
+    let s = style_of("pointer-events-none hover:pointer-events-box-none", Context { states: STATE_HOVERED })
+    assert s.pointer_events == .Some(bsh.render.PointerEvents.BoxNone)
+    let s = style_of("select-none", cx)
+    assert s.user_select == .Some(false)
+    let s = style_of("select-text", cx)
+    assert s.user_select == .Some(true)
+    let s = style_of("select-auto", cx)
+    assert s.user_select is .None
+    let s = style_of("dark:placeholder:text-red-500 placeholder:text-blue-500", Context { env: ClassEnvironment { dark: true } })
+    assert_hex_color(s.font.placeholder_color, 0xfb2c36ff)
+}
+
+test "real application and fixture entries resolve through typed style" {
+    let cx = Context {}
+    // tests/compat/cases/paint/paint-tailwind.tsx
+    let s = style_of("size-4 translate-x-[8px] rotate-12 scale-90 rotate-x-45 skew-x-6 transform-none", cx)
+    assert s.width == bsh.geometry.Length.from_points(bsh.geometry.px(16.0))
+    assert s.height == bsh.geometry.Length.from_points(bsh.geometry.px(16.0))
+    let ops = (bsh.render.Transforms.combined(s.transforms) ?? bsh.transform.Transform.IDENTITY).ops()
+    assert ops.len() == 3u64
+    let s = style_of("size-4 translate-x-[8px] rotate-12 scale-90 rotate-x-45 translate-none scale-none rotate-none", cx)
+    let ops = (bsh.render.Transforms.combined(s.transforms) ?? bsh.transform.Transform.IDENTITY).ops()
+    assert ops.len() == 1u64
+    let s = style_of("size-4 rotate-z-30 rotate-x-45 rotate-12", cx)
+    assert (bsh.render.Transforms.combined(s.transforms) ?? bsh.transform.Transform.IDENTITY).ops().len() == 3u64
+    let s = style_of("h-1 outline-dashed outline-2", cx)
+    assert s.paint.outline.style == bsh.render.BorderStyle.Dashed
+    assert s.paint.outline.width == bsh.geometry.px(2.0)
+    let s = style_of("h-1 outline-none outline-2", cx)
+    assert !s.paint.outline.is_visible()
+    let s = style_of("h-1 outline-dotted", cx)
+    assert s.paint.outline.width == bsh.geometry.px(3.0)
+    let s = style_of("h-1 drop-shadow", cx)
+    assert s.effects.filters.len() == 2u64
+    let s = style_of("select-text selection:bg-[#ff6600]/20", cx)
+    assert s.user_select == .Some(true)
+    assert_hex_color(s.font.selection_color, 0xff660033)
+    let s = style_of("h-1 shadow-sm shadow-[#ff0000]", cx)
+    assert shadow_color_is(s.effects.box_shadows[0], .Some(0xff0000ffu32))
+    let s = style_of("h-1 shadow-sm/20", cx)
+    assert shadow_color_is(s.effects.box_shadows[0], .Some(0x00000033u32))
+    let s = style_of("h-1 drop-shadow-md drop-shadow-[#ff0000]/50", cx)
+    match s.effects.filters[0] {
+        bsh.render.Filter.DropShadow(sh) => assert shadow_color_is(sh, .Some(0xff000080u32)),
+        _ => assert false
+    }
+    let s = style_of("h-1 bg-current/50", cx)
+    assert_hex_color(s.paint.background, 0x00000080u32)
+    let s = style_of("h-1 bg-mauve-500", cx)
+    assert_hex_color(s.paint.background, 0x79697bffu32)
+    let s = style_of("h-1 bg-[image:linear-gradient(#ff0000,#0000ff)]", cx)
+    assert s.effects.background_images.len() == 1u64
+    // tests/compat/cases/base/base-token-line-heights.tsx and
+    // examples/gallery/demos/Tailwind.tsx classes that use only supported utilities.
+    let s = style_of("leading-tight text-sm", cx)
+    assert s.font.size == .Some(14.0)
+    assert s.font.line_height_multiple == .Some(1.25)
+    let s = style_of("text-sm/6", cx)
+    assert s.font.size == .Some(14.0)
+    assert s.font.line_height == .Some(24.0)
+    let s = style_of(
+        "gap-1 rounded-[10px] bg-linear-to-b from-white to-[#f9fafb] p-3 inset-shadow-[0_1px_0_#ffffff]"
+    , cx)
+    assert s.effects.box_shadows.len() == 1u64
+    assert s.effects.box_shadows[0].inset
+    assert s.effects.background_images.len() == 1u64
+    let s = style_of("grid grid-cols-2 gap-2", cx)
+    assert s.display == bsh.render.Display.Grid
+    assert s.grid_template_columns.components.len() == 1u64
+    // tests/compat/cases/paint/paint-misc.tsx and props-view-touch.tsx
+    let s = style_of("pointer-events-box-none h-5", cx)
+    assert s.pointer_events == .Some(bsh.render.PointerEvents.BoxNone)
+    // Unsupported fixture classes remain explicit unknowns.
+    for token in [
+        "cursor-nwse-resize", "perspective-[400px]", "perspective-none",
+        "whitespace-nowrap", "transition", "animate-spin", "object-cover",
+        "block", "static", "fixed", "space-x-4", "box-border", "visible",
+        "fill-red-500", "stroke-2", "accent-red-500", "tint-red-500",
+    ] {
+        assert style_has_unknown(token)
+    }
+}
+
+test "applying mixed known and unknown classes matches the Rust contract" {
+    // Rust's ClassList::apply applies known rules and ignores unknown tokens
+    // (the core logs them once); unknown_classes still reports them.
+    let c = compile("p-2 perspective-4")
+    let bad = c.unknown_classes()
+    assert bad.len() == 1u64
+    assert bad[0] == "perspective-4"
+    let s = bsh.render.Style {}
+    let failed = try {
+        c.apply(mut s, Context {})?
+        false
+    } catch {
+        bsh.render.StyleError { .. } => true
+    }
+    assert !failed
+    assert s.padding == bsh.render.Edges.all(bsh.render.pt(8.0))
+    // All-unknown classes produce no rules and leave the style untouched.
+    let unknown_only = compile("perspective-4")
+    assert unknown_only.is_empty()
+    let s = bsh.render.Style {}
+    let failed = try {
+        unknown_only.apply(mut s, Context {})?
+        false
+    } catch {
+        bsh.render.StyleError { .. } => true
+    }
+    assert !failed
+    assert s == bsh.render.Style {}
+}
+
+test "CSS parser primitives match css.rs" {
+    let theme = Theme.new()
+    assert css_number(" 2.5 ") == .Some(2.5)
+    assert css_amount("50%") == .Some(0.5)
+    assert css_angle("0.5turn") == .Some(180.0)
+    assert css_angle("rad") is .None
+    assert css_length(theme, "1.5rem") == .Some(24.0)
+    assert css_length(theme, "1pt") == .Some(4.0 / 3.0)
+    assert css_length(theme, "10px") == .Some(10.0)
+    let decoded = arbitrary("[rgb(1_2_3)]")
+    match decoded {
+        .Some(s) => assert s == "rgb(1 2 3)"
+        .None => assert false
+    }
+    assert arbitrary("[]") is .None
+    assert arbitrary("[a]junk") is .None
+    assert utility_supported("p-4")
+    assert !utility_supported("p-4.1")
+    assert format_color_packed(0x3366_99ffu32) == "#336699ff"
+    assert color_hex(bsh.color.rgb(0x336699).to_hsla()) == "#336699ff"
+}
