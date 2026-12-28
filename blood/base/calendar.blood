@@ -1,0 +1,3401 @@
+/// Pure component models for a calendar and a date picker, ported from
+/// `nsh-base`'s `calendar.rs` and `date_picker.rs`.
+///
+/// The models hold the typed state and behavior of the Rust controls without
+/// any renderer or window: Gregorian date math, ISO parsing and formatting,
+/// month grids, year ranges, disabled matchers, keyboard focus movement,
+/// single and range selection, range preview marks, month/year views, popup
+/// open state, time of day, presets and clearing.
+namespace bsh.base.calendar
+
+/// How many years a page of the year view shows.
+pub const YEARS_PER_PAGE: u32 = 20
+/// How many months a row of the month view has.
+pub const MONTHS_PER_ROW: u32 = 3
+/// How many years a row of the year view has.
+pub const YEARS_PER_ROW: u32 = 5
+/// How many years a row of a terminal's year view has.
+pub const TERMINAL_YEARS_PER_ROW: u32 = 4
+/// The most weeks a month shows.
+pub const WEEKS: u32 = 6
+/// The fewest weeks a month shows.
+pub const MIN_WEEKS: u32 = 4
+/// The lowest year a calendar date holds.
+pub const MIN_YEAR: i32 = -262143
+/// The highest year a calendar date holds.
+pub const MAX_YEAR: i32 = 262142
+
+/// A proleptic Gregorian calendar date. Month is `1..=12`, day `1..=31`.
+@derive(Copy, Eq, Ord, Show)
+pub struct Date {
+    pub year: i32
+    pub month: u32
+    pub day: u32
+}
+
+/// The first date the calendar supports (chrono's `NaiveDate::MIN`).
+pub const Date.MIN: Date = Date { year: -262143, month: 1, day: 1 }
+/// The last date the calendar supports (chrono's `NaiveDate::MAX`).
+pub const Date.MAX: Date = Date { year: 262142, month: 12, day: 31 }
+/// The Unix epoch.
+pub const Date.EPOCH: Date = Date { year: 1970, month: 1, day: 1 }
+
+priv const MIN_MONTH_DATE: Date = Date { year: -262141, month: 1, day: 1 }
+priv const MAX_MONTH_DATE: Date = Date { year: 262140, month: 12, day: 1 }
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0 { q - 1 } else { q }
+}
+
+priv fn days_from_civil(date: Date) -> i64 {
+    let y = date.year.to_i64()
+    let m = date.month.to_i64()
+    let day = date.day.to_i64()
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = floor_div(yy, 400)
+    let yoe = yy - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn civil_from_days(z: i64) -> Date {
+    let z0 = z + 719468
+    let era = floor_div(z0, 146097)
+    let doe = z0 - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    Date { year: year.to_i32(), month: m.to_u32(), day: day.to_u32() }
+}
+
+/// A date from its calendar fields, or `None` when any field is out of range.
+pub fn Date.from_ymd(year: i32, month: u32, day: u32) -> Option<Date> {
+    if year < MIN_YEAR || year > MAX_YEAR { return .None }
+    if month < 1 || month > 12 { return .None }
+    if day < 1 { return .None }
+    let limit = Date.days_in_month(year, month)
+    if day > limit { return .None }
+    .Some(Date { year, month, day })
+}
+
+/// Whether `year` is a leap year in the proleptic Gregorian calendar.
+pub fn Date.is_leap_year(year: i32) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+/// How many days `month` has in `year`; `0` for a month outside `1..=12`.
+pub fn Date.days_in_month(year: i32, month: u32) -> u32 {
+    let days: u32 = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if Date.is_leap_year(year) { 29 } else { 28 },
+        _ => 0,
+    }
+    days
+}
+
+/// How many days `year` has.
+pub fn Date.days_in_year(year: i32) -> u32 {
+    if Date.is_leap_year(year) { 366 } else { 365 }
+}
+
+/// Whether `date`'s fields form a valid supported date.
+pub fn Date.is_valid(date: Date) -> bool {
+    match Date.from_ymd(date.year, date.month, date.day) {
+        .Some(valid) => valid == date,
+        .None => false,
+    }
+}
+
+/// The day of the week, `0` Sunday through `6` Saturday.
+pub fn Date.weekday(date: Date) -> u32 {
+    let day = days_from_civil(date) + 4
+    let rem = day % 7
+    let normalized = if rem < 0 { rem + 7 } else { rem }
+    normalized.to_u32()
+}
+
+/// Days from `date` to `other` (`other - date`).
+pub fn Date.days_between(date: Date, other: Date) -> i64 {
+    days_from_civil(other) - days_from_civil(date)
+}
+
+/// The day of the year, `1..=366`.
+pub fn Date.day_of_year(date: Date) -> u32 {
+    let first = Date { year: date.year, month: 1, day: 1 }
+    (Date.days_between(first, date) + 1).to_u32()
+}
+
+/// `date` moved by `days`, or `None` past the supported date bounds.
+pub fn Date.add_days(date: Date, days: i64) -> Option<Date> {
+    let base = days_from_civil(date)
+    let target = base.saturating_add(days)
+    let min_day = days_from_civil(Date.MIN)
+    let max_day = days_from_civil(Date.MAX)
+    if target < min_day || target > max_day { return .None }
+    let back = civil_from_days(target)
+    if back.year < MIN_YEAR || back.year > MAX_YEAR { return .None }
+    .Some(back)
+}
+
+/// `date` moved by `months` calendar months, clamping the day to the end of
+/// the target month (`2024-01-31` + 1 month is `2024-02-29`).
+pub fn Date.add_months(date: Date, months: i64) -> Option<Date> {
+    let own_months = date.year.to_i64() * 12 + date.month.to_i64() - 1
+    let total = own_months.saturating_add(months)
+    let year64 = floor_div(total, 12)
+    if year64 < MIN_YEAR.to_i64() || year64 > MAX_YEAR.to_i64() {
+        return .None
+    }
+    let month = (total - year64 * 12 + 1).to_u32()
+    let year = year64.to_i32()
+    let limit = Date.days_in_month(year, month)
+    let day = if date.day > limit { limit } else { date.day }
+    .Some(Date { year, month, day })
+}
+
+/// `date` moved by `years` years, clamping a leap day in a common year.
+pub fn Date.add_years(date: Date, years: i64) -> Option<Date> {
+    date.add_months(years.saturating_mul(12))
+}
+
+/// The previous day.
+pub fn Date.pred(date: Date) -> Option<Date> {
+    date.add_days(-1)
+}
+
+/// The next day.
+pub fn Date.succ(date: Date) -> Option<Date> {
+    date.add_days(1)
+}
+
+/// The first day of the same month.
+pub fn Date.first_of_month(date: Date) -> Date {
+    Date { year: date.year, month: date.month, day: 1 }
+}
+
+/// The same month with `day`, when it falls inside that month.
+pub fn Date.with_day(date: Date, day: u32) -> Option<Date> {
+    Date.from_ymd(date.year, date.month, day)
+}
+
+/// The first day of the week holding `date`, where weeks start on `first_day`
+/// (`0` Sunday to `6` Saturday).
+pub fn Date.week_start(date: Date, first_day: u32) -> Option<Date> {
+    let back = (date.weekday() + 7 - first_day % 7) % 7
+    date.add_days(-back.to_i64())
+}
+
+/// The last day of the week holding `date`, where weeks start on `first_day`.
+pub fn Date.week_end(date: Date, first_day: u32) -> Option<Date> {
+    let back = (date.weekday() + 7 - first_day % 7) % 7
+    date.add_days((6 - back).to_i64())
+}
+
+/// Keys shared by the day grid, the month/year pickers and the date picker
+/// trigger.
+@derive(Copy, Eq, Show)
+pub enum Key {
+    Left
+    Right
+    Up
+    Down
+    Home
+    End
+    PageUp
+    PageDown
+    ShiftPageUp
+    ShiftPageDown
+    Enter
+    Space
+    Delete
+    Backspace
+}
+
+/// Where the day keys take `date`, without skipping disabled days.
+pub fn Date.stepped(date: Date, key: Key, first_day: u32) -> Option<Date> {
+    match key {
+        .Left => date.pred(),
+        .Right => date.succ(),
+        .Up => date.add_days(-7),
+        .Down => date.add_days(7),
+        .Home => date.week_start(first_day),
+        .End => date.week_end(first_day),
+        .PageUp => date.add_months(-1),
+        .PageDown => date.add_months(1),
+        .ShiftPageUp => date.add_months(-12),
+        .ShiftPageDown => date.add_months(12),
+        _ => .None,
+    }
+}
+
+/// How many days a day-key move steps when it passes over disabled days.
+pub fn key_skip(key: Key) -> i64 {
+    match key {
+        .Left => -1,
+        .Right => 1,
+        .Up => -7,
+        .Down => 7,
+        .Home => 1,
+        .End => -1,
+        .PageUp => -1,
+        .PageDown => 1,
+        .ShiftPageUp => -1,
+        .ShiftPageDown => 1,
+        _ => 0,
+    }
+}
+
+/// A `YYYY-MM-DD` ISO date, surrounded by whitespace allowed.
+pub fn parse_date(text: str) -> Option<Date> {
+    let trimmed: str = text.trim()
+    let bytes: [u8] = trimmed
+    let n = bytes.len()
+    if n < 10 { return .None }
+    let start: u64 = 0
+    let sign: i64 = 1
+    if bytes[0] == '+' || bytes[0] == '-' {
+        if bytes[0] == '-' { sign = -1 }
+        start = 1
+    }
+    let pos = start
+    while pos < n && bytes[pos] != '-' {
+        let c = bytes[pos]
+        if c < '0' || c > '9' { return .None }
+        pos += 1
+    }
+    if pos >= n { return .None }
+    let digits = pos - start
+    if digits < 4 || digits > 6 { return .None }
+    let year_abs: i64 = 0
+    let i = start
+    while i < pos {
+        let digit: i64 = (bytes[i] - '0').to_i64()
+        year_abs = year_abs * 10 + digit
+        i += 1
+    }
+    let year64 = year_abs * sign
+    if year64 < MIN_YEAR.to_i64() || year64 > MAX_YEAR.to_i64() {
+        return .None
+    }
+    if n - pos != 6 { return .None }
+    let m1 = bytes[pos + 1]
+    let m2 = bytes[pos + 2]
+    let dash = bytes[pos + 3]
+    let d1 = bytes[pos + 4]
+    let d2 = bytes[pos + 5]
+    if dash != '-' { return .None }
+    if m1 < '0' || m1 > '9' || m2 < '0' || m2 > '9' { return .None }
+    if d1 < '0' || d1 > '9' || d2 < '0' || d2 > '9' { return .None }
+    let month = (m1 - '0').to_u32() * 10 + (m2 - '0').to_u32()
+    let day = (d1 - '0').to_u32() * 10 + (d2 - '0').to_u32()
+    Date.from_ymd(year64.to_i32(), month, day)
+}
+
+/// `Date.parse` alias for [[parse_date]].
+pub fn Date.parse(text: str) -> Option<Date> {
+    parse_date(text)
+}
+
+priv fn year_text(year: i32) -> str {
+    let magnitude = if year < 0 { -(year.to_i64()) } else { year.to_i64() }
+    let digits: str = ""
+    digits.push_u64(magnitude.to_u64())
+    let pad = if digits.len() < 4 { 4 - digits.len() } else { 0 }
+    let out: str = ""
+    if year < 0 {
+        out.push("-")
+    } else if year > 9999 {
+        out.push("+")
+    }
+    let k: u64 = 0
+    while k < pad {
+        out.push("0")
+        k += 1
+    }
+    out.push(digits)
+    out
+}
+
+priv fn two_digits(value: u32) -> str {
+    let out: str = ""
+    if value < 10 { out.push("0") }
+    out.push_u64(value.to_u64())
+    out
+}
+
+/// `date` as an ISO date (`YYYY-MM-DD`, with a sign on years outside
+/// `0..=9999`).
+pub fn Date.iso(date: Date) -> str {
+    let out: str = ""
+    out.push(year_text(date.year))
+    out.push("-")
+    out.push(two_digits(date.month))
+    out.push("-")
+    out.push(two_digits(date.day))
+    out
+}
+
+/// Formats `date`, and optionally `time`, with the supported `chrono`-like
+/// specifiers `%Y`, `%m`, `%d`, `%H`, `%M`, `%S`, `%I`, `%p` and `%%`.
+/// Unknown specifiers, a lone `%`, and time specifiers when no time is given
+/// return `None` (matching `chrono`'s fallible formatting).
+pub fn format_pattern(date: Date, time: Option<TimeOfDay>, pattern: str) -> Option<str> {
+    let bytes: [u8] = pattern
+    let out: str = ""
+    let i: u64 = 0
+    let lit: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '%' {
+            if i > lit { out.push(pattern[lit..i]) }
+            i += 1
+            if i >= bytes.len() { return .None }
+            let spec = bytes[i]
+            if spec == 'Y' {
+                out.push(year_text(date.year))
+            } else if spec == 'm' {
+                out.push(two_digits(date.month))
+            } else if spec == 'd' {
+                out.push(two_digits(date.day))
+            } else if spec == '%' {
+                out.push("%")
+            } else if spec == 'H' || spec == 'M' || spec == 'S' || spec == 'I' || spec == 'p' {
+                match time {
+                    .Some(t) => {
+                        if spec == 'H' {
+                            out.push(two_digits(t.hour))
+                        } else if spec == 'M' {
+                            out.push(two_digits(t.minute))
+                        } else if spec == 'S' {
+                            out.push(two_digits(t.second))
+                        } else if spec == 'I' {
+                            let h12 = if t.hour % 12 == 0 { 12 } else { t.hour % 12 }
+                            out.push(two_digits(h12))
+                        } else if t.hour < 12 {
+                            out.push("AM")
+                        } else {
+                            out.push("PM")
+                        }
+                    }
+                    .None => return .None,
+                }
+            } else {
+                return .None
+            }
+            i += 1
+            lit = i
+        } else {
+            i += 1
+        }
+    }
+    if lit < bytes.len() { out.push(pattern[lit..bytes.len()]) }
+    .Some(out)
+}
+
+/// `date` formatted with the supported `chrono` specifiers; `None` for an
+/// unsupported specifier, a lone `%`, or a time specifier.
+pub fn Date.format(date: Date, pattern: str) -> Option<str> {
+    format_pattern(date, .None, pattern)
+}
+
+/// A time of day, `00:00:00` to `23:59:59`.
+@derive(Copy, Eq, Show)
+pub struct TimeOfDay {
+    pub hour: u32
+    pub minute: u32
+    pub second: u32
+}
+
+/// Midnight, `00:00:00`.
+pub const TimeOfDay.MIDNIGHT: TimeOfDay = TimeOfDay { hour: 0, minute: 0, second: 0 }
+
+/// A time of day from its fields, or `None` when out of range.
+pub fn TimeOfDay.from_hms(hour: u32, minute: u32, second: u32) -> Option<TimeOfDay> {
+    if hour > 23 || minute > 59 || second > 59 { return .None }
+    .Some(TimeOfDay { hour, minute, second })
+}
+
+/// `"HH:MM"` or `"HH:MM:SS"` (24-hour), surrounded by whitespace allowed.
+pub fn parse_time(text: str) -> Option<TimeOfDay> {
+    let trimmed: str = text.trim()
+    let bytes: [u8] = trimmed
+    let n = bytes.len()
+    if n != 5 && n != 8 { return .None }
+    if bytes[2] != ':' { return .None }
+    let h1 = bytes[0]
+    let h2 = bytes[1]
+    let m1 = bytes[3]
+    let m2 = bytes[4]
+    if h1 < '0' || h1 > '9' || h2 < '0' || h2 > '9' { return .None }
+    if m1 < '0' || m1 > '9' || m2 < '0' || m2 > '9' { return .None }
+    let hour = (h1 - '0').to_u32() * 10 + (h2 - '0').to_u32()
+    let minute = (m1 - '0').to_u32() * 10 + (m2 - '0').to_u32()
+    if n == 8 {
+        if bytes[5] != ':' { return .None }
+        let s1 = bytes[6]
+        let s2 = bytes[7]
+        if s1 < '0' || s1 > '9' || s2 < '0' || s2 > '9' { return .None }
+        let second = (s1 - '0').to_u32() * 10 + (s2 - '0').to_u32()
+        TimeOfDay.from_hms(hour, minute, second)
+    } else {
+        TimeOfDay.from_hms(hour, minute, 0)
+    }
+}
+
+/// `TimeOfDay.parse` alias for [[parse_time]].
+pub fn TimeOfDay.parse(text: str) -> Option<TimeOfDay> {
+    parse_time(text)
+}
+
+/// How fine a time field edits, and shows in a picker's value.
+@derive(Copy, Eq, Show)
+pub enum TimePrecision {
+    Minute
+    Second
+}
+
+/// How hours count.
+@derive(Copy, Eq, Show)
+pub enum HourCycle {
+    H23
+    H12
+}
+
+/// The `chrono` format of a time at `precision` and `cycle`.
+pub fn TimePrecision.format(precision: TimePrecision, cycle: HourCycle) -> str {
+    match precision {
+        .Minute => if cycle == .H23 { "%H:%M" } else { "%I:%M %p" },
+        .Second => if cycle == .H23 { "%H:%M:%S" } else { "%I:%M:%S %p" },
+    }
+}
+
+/// `time` without the parts finer than `precision`.
+pub fn TimePrecision.truncate(precision: TimePrecision, time: TimeOfDay) -> TimeOfDay {
+    let second = if precision == .Second { time.second } else { 0 }
+    let out = TimeOfDay.from_hms(time.hour, time.minute, second)
+    match out {
+        .Some(value) => value,
+        .None => time,
+    }
+}
+
+/// `time` as `"HH:MM"` or `"HH:MM:SS"` at `precision`.
+pub fn TimeOfDay.text(time: TimeOfDay, precision: TimePrecision) -> str {
+    let out: str = ""
+    out.push(two_digits(time.hour))
+    out.push(":")
+    out.push(two_digits(time.minute))
+    if precision == .Second {
+        out.push(":")
+        out.push(two_digits(time.second))
+    }
+    out
+}
+
+/// An ISO date and time.
+@derive(Copy, Eq, Show)
+pub struct DateTime {
+    pub date: Date
+    pub time: TimeOfDay
+}
+
+/// `date` at `time`.
+pub fn DateTime.new(date: Date, time: TimeOfDay) -> DateTime {
+    DateTime { date, time }
+}
+
+/// An ISO date, or a date and time separated by `T` or a space
+/// (`2026-10-28T09:30[:15]`). A date alone is midnight.
+pub fn parse_date_time(text: str) -> Option<DateTime> {
+    let trimmed: str = text.trim()
+    let bytes: [u8] = trimmed
+    let n = bytes.len()
+    let sep: u64 = n
+    let i: u64 = 0
+    while i < n {
+        if bytes[i] == 'T' || bytes[i] == ' ' {
+            sep = i
+            i = n
+        } else {
+            i += 1
+        }
+    }
+    if sep < n {
+        let date_part: str = trimmed[0..sep]
+        let time_part: str = trimmed[sep + 1..n]
+        let date = match parse_date(date_part) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        let time = match parse_time(time_part) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        return .Some(DateTime { date, time })
+    }
+    let date = match parse_date(trimmed) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    .Some(DateTime { date, time: TimeOfDay.MIDNIGHT })
+}
+
+/// `DateTime.parse` alias for [[parse_date_time]].
+pub fn DateTime.parse(text: str) -> Option<DateTime> {
+    parse_date_time(text)
+}
+
+/// `date_time` formatted with the supported specifiers; `None` when the
+/// pattern is unsupported or a lone `%`.
+pub fn DateTime.format(value: DateTime, pattern: str) -> Option<str> {
+    format_pattern(value.date, .Some(value.time), pattern)
+}
+
+/// `date_time` in JS form: an ISO date, or with `precision` a date and time
+/// joined by `T`.
+pub fn date_time_text(value: DateTime, precision: Option<TimePrecision>) -> str {
+    match precision {
+        .None => value.date.iso(),
+        .Some(p) => {
+            let out: str = value.date.iso()
+            out.push("T")
+            out.push(TimeOfDay.text(value.time, p))
+            out
+        }
+    }
+}
+
+/// The default accessibility display format of a date picker.
+pub fn display_format(precision: Option<TimePrecision>, cycle: HourCycle) -> str {
+    match precision {
+        .None => "%Y/%m/%d",
+        .Some(p) => {
+            let out: str = "%Y/%m/%d "
+            out.push(TimePrecision.format(p, cycle))
+            out
+        }
+    }
+}
+
+/// A calendar's value: one date, or a range's inclusive start and end.
+@derive(Copy, Eq, Show)
+pub enum DateValue {
+    Single(Option<Date>)
+    Range(Option<Date>, Option<Date>)
+}
+
+/// No value (`Single(None)`).
+pub fn DateValue.empty() -> DateValue {
+    .Single(.None)
+}
+
+/// A single date value.
+pub fn DateValue.single(date: Date) -> DateValue {
+    .Single(.Some(date))
+}
+
+/// A range value.
+pub fn DateValue.range(start: Date, end: Date) -> DateValue {
+    .Range(.Some(start), .Some(end))
+}
+
+/// Whether a date is set: the single one, or a range's start.
+pub fn DateValue.is_some(value: DateValue) -> bool {
+    match value {
+        .Single(v) => v.is_some(),
+        .Range(v, _) => v.is_some(),
+    }
+}
+
+/// Whether the value is whole: the single date, or both ends of a range.
+pub fn DateValue.is_complete(value: DateValue) -> bool {
+    match value {
+        .Single(v) => v.is_some(),
+        .Range(a, b) => a.is_some() && b.is_some(),
+    }
+}
+
+/// The single date, or a range's start.
+pub fn DateValue.start(value: DateValue) -> Option<Date> {
+    match value {
+        .Single(v) => v,
+        .Range(v, _) => v,
+    }
+}
+
+/// A range's end.
+pub fn DateValue.end(value: DateValue) -> Option<Date> {
+    match value {
+        .Range(_, v) => v,
+        .Single(_) => .None,
+    }
+}
+
+/// Whether the value is a single date, not a range.
+pub fn DateValue.is_single(value: DateValue) -> bool {
+    match value {
+        .Single(_) => true,
+        .Range(_, _) => false,
+    }
+}
+
+/// Whether `day` is the date, or an end of the range.
+pub fn DateValue.is_active(value: DateValue, day: Date) -> bool {
+    match value {
+        .Single(v) => match v {
+            .Some(d) => d == day,
+            .None => false,
+        },
+        .Range(a, b) => {
+            let a_hit = match a {
+                .Some(d) => d == day,
+                .None => false,
+            }
+            let b_hit = match b {
+                .Some(d) => d == day,
+                .None => false,
+            }
+            a_hit || b_hit
+        }
+    }
+}
+
+/// Whether `day` is inside the complete range, both ends included.
+pub fn DateValue.is_in_range(value: DateValue, day: Date) -> bool {
+    match value {
+        .Range(a, b) => match a {
+            .Some(start) => match b {
+                .Some(end) => day >= start && day <= end,
+                .None => false,
+            },
+            .None => false,
+        },
+        .Single(_) => false,
+    }
+}
+
+/// The same dates shaped as a single date (`range == false`: a range's start)
+/// or as a range (a single date its start).
+pub fn DateValue.shaped(value: DateValue, range: bool) -> DateValue {
+    match value {
+        .Single(v) => if range { .Range(v, .None) } else { .Single(v) },
+        .Range(v, end) => if range { .Range(v, end) } else { .Single(v) },
+    }
+}
+
+/// The value once `day` is picked: a range starts at it, or ends at it from
+/// an earlier start; an earlier day starts the range again.
+pub fn DateValue.picked(value: DateValue, day: Date) -> DateValue {
+    match value {
+        .Single(_) => .Single(.Some(day)),
+        .Range(start, end) => match start {
+            .Some(first) => {
+                if end.is_none() && day >= first {
+                    .Range(.Some(first), .Some(day))
+                } else {
+                    .Range(.Some(day), .None)
+                }
+            }
+            .None => .Range(.Some(day), .None),
+        },
+    }
+}
+
+priv fn join_range(start: str, end: str) -> str {
+    let out: str = start.clone()
+    out.push(" - ")
+    out.push(end)
+    out
+}
+
+/// A complete value formatted with `pattern`, a range's ends joined by
+/// `" - "`; `None` for an incomplete value or an invalid format.
+pub fn DateValue.format(value: DateValue, pattern: str) -> Option<str> {
+    match value {
+        .Single(d) => match d {
+            .Some(date) => Date.format(date, pattern),
+            .None => .None,
+        },
+        .Range(a, b) => match a {
+            .Some(start_date) => match b {
+                .Some(end_date) => {
+                    let start_text = match Date.format(start_date, pattern) {
+                        .Some(text) => text,
+                        .None => return .None,
+                    }
+                    let end_text = match Date.format(end_date, pattern) {
+                        .Some(text) => text,
+                        .None => return .None,
+                    }
+                    .Some(join_range(start_text, end_text))
+                }
+                .None => .None,
+            },
+            .None => .None,
+        },
+    }
+}
+
+/// The years a calendar's year view pages through: `start` included, `end`
+/// not.
+@derive(Copy, Eq, Show)
+pub struct YearRange {
+    pub start: i32
+    pub end: i32
+}
+
+/// A raw year range, as `YearRange::new` builds it.
+pub fn YearRange.new(start: i32, end: i32) -> YearRange {
+    YearRange { start, end }
+}
+
+/// A range with `start < end`.
+pub fn YearRange.checked(start: i32, end: i32) -> Option<YearRange> {
+    if start < end { .Some(YearRange { start, end }) } else { .None }
+}
+
+/// Whether the range is non-degenerate.
+pub fn YearRange.is_valid(range: YearRange) -> bool {
+    range.start < range.end
+}
+
+/// Whether `year` is inside the half-open range.
+pub fn YearRange.contains(range: YearRange, year: i32) -> bool {
+    year >= range.start && year < range.end
+}
+
+/// Which dates a calendar does not let the user pick. `DayOfWeek` is a bit
+/// mask: bit `0` is Sunday through bit `6` Saturday.
+@derive(Copy)
+pub enum Matcher {
+    DayOfWeek(u8)
+    Interval { before: Option<Date>, after: Option<Date> }
+    Range { from: Option<Date>, to: Option<Date> }
+    Custom(fn(Date) -> bool)
+}
+
+/// A day-of-week matcher from days `0` (Sunday) to `6` (Saturday), or `None`
+/// when any day is out of range.
+pub fn Matcher.day_of_week(days: [u32]) -> Option<Matcher> {
+    let mask: u8 = 0
+    for day in days {
+        if day > 6 { return .None }
+        let bit: u8 = 1u8 << day.to_u8()
+        mask = mask | bit
+    }
+    .Some(.DayOfWeek(mask))
+}
+
+/// A validated day-of-week bit mask.
+pub fn Matcher.day_mask(mask: u8) -> Option<Matcher> {
+    if (mask & 0x80u8) != 0 { .None } else { .Some(.DayOfWeek(mask)) }
+}
+
+/// The days before `before` and after `after`.
+pub fn Matcher.interval(before: Option<Date>, after: Option<Date>) -> Matcher {
+    .Interval { before, after }
+}
+
+/// The days from `from` to `to`, inclusive (an unset end is open).
+pub fn Matcher.range(from: Option<Date>, to: Option<Date>) -> Matcher {
+    .Range { from, to }
+}
+
+/// A predicate matcher.
+pub fn Matcher.custom(f: fn(Date) -> bool) -> Matcher {
+    .Custom(f)
+}
+
+/// Whether `matcher` is well formed.
+pub fn Matcher.is_valid(matcher: Matcher) -> bool {
+    match matcher {
+        .DayOfWeek(mask) => (mask & 0x80u8) == 0,
+        .Interval { .. } => true,
+        .Range { .. } => true,
+        .Custom(_) => true,
+    }
+}
+
+/// Whether `day` is disabled by `matcher`.
+pub fn Matcher.matched(matcher: Matcher, day: Date) -> bool {
+    match matcher {
+        .DayOfWeek(mask) => {
+            let bit: u8 = 1u8 << day.weekday().to_u8()
+            (mask & bit) != 0
+        }
+        .Interval { before, after } => {
+            let before_hit = match before {
+                .Some(b) => day < b,
+                .None => false,
+            }
+            let after_hit = match after {
+                .Some(a) => day > a,
+                .None => false,
+            }
+            before_hit || after_hit
+        }
+        .Range { from, to } => {
+            let from_ok = match from {
+                .Some(f) => day >= f,
+                .None => true,
+            }
+            let to_ok = match to {
+                .Some(t) => day <= t,
+                .None => true,
+            }
+            from_ok && to_ok
+        }
+        .Custom(f) => f(day),
+    }
+}
+
+/// Where a day is in a range: its start, its end (a one-day range is both),
+/// or a day between.
+@derive(Copy, Eq, Show, std.Default)
+pub struct Span {
+    pub start: bool
+    pub end: bool
+    pub middle: bool
+}
+
+/// An empty span.
+pub fn Span.none() -> Span {
+    Span { start: false, end: false, middle: false }
+}
+
+/// Where `day` lies in `start..=end`.
+pub fn Span.of(day: Date, start: Date, end: Date) -> Span {
+    Span { start: day == start, end: day == end, middle: day > start && day < end }
+}
+
+/// What a value makes of a day.
+@derive(Copy, Eq, Show, std.Default)
+pub struct Marks {
+    pub selected: bool
+    pub start: bool
+    pub end: bool
+    pub middle: bool
+    pub preview: Span
+}
+
+/// No marks.
+pub fn Marks.none() -> Marks {
+    Marks { selected: false, start: false, end: false, middle: false, preview: Span.none() }
+}
+
+/// What `value` marks on `day`; for a half range, the preview reaches to
+/// `reach` when it is on or after the start.
+pub fn Marks.of(value: DateValue, day: Date, reach: Option<Date>) -> Marks {
+    match value {
+        .Single(v) => {
+            let selected = match v {
+                .Some(d) => d == day,
+                .None => false,
+            }
+            Marks { selected, start: false, end: false, middle: false, preview: Span.none() }
+        }
+        .Range(a, b) => match a {
+            .Some(start) => match b {
+                .Some(end) => {
+                    let span = Span.of(day, start, end)
+                    Marks {
+                        selected: day >= start && day <= end,
+                        start: span.start,
+                        end: span.end,
+                        middle: span.middle,
+                        preview: Span.none(),
+                    }
+                }
+                .None => {
+                    let preview = Span.none()
+                    match reach {
+                        .Some(r) => {
+                            if r >= start { preview = Span.of(day, start, r) }
+                        }
+                        .None => {}
+                    }
+                    Marks {
+                        selected: day == start,
+                        start: false,
+                        end: false,
+                        middle: false,
+                        preview,
+                    }
+                }
+            },
+            .None => Marks.none(),
+        },
+    }
+}
+
+/// What a calendar item is.
+@derive(Copy, Eq, Show)
+pub enum CalendarItemKind {
+    Previous
+    MonthToggle
+    YearToggle
+    Next
+    Weekday
+    Day
+    Month
+    Year
+}
+
+/// An item as a renderer draws it, with its state carried separately in
+/// marks/classes.
+@derive(Copy, Eq, Show)
+pub struct CalendarEntry {
+    pub kind: CalendarItemKind
+    pub value: i32
+    pub date: Option<Date>
+    pub year: i32
+    pub month: u32
+    pub today: bool
+    pub outside: bool
+}
+
+/// A day entry for the month page showing it.
+pub fn CalendarEntry.day(page: Date, date: Date, today: Date) -> CalendarEntry {
+    CalendarEntry {
+        kind: .Day,
+        value: date.day.to_i32(),
+        date: .Some(date),
+        year: page.year,
+        month: page.month,
+        today: date == today,
+        outside: date.month != page.month,
+    }
+}
+
+/// A weekday column heading entry (`at` is the column, `0..7`).
+pub fn CalendarEntry.weekday(first_day: u32, at: u32) -> CalendarEntry {
+    let value = ((first_day % 7 + at % 7) % 7).to_i32()
+    CalendarEntry {
+        kind: .Weekday,
+        value,
+        date: .None,
+        year: 0,
+        month: 0,
+        today: false,
+        outside: false,
+    }
+}
+
+/// A month item of the month view or a month title.
+pub fn CalendarEntry.month_item(page: Date, month: u32, kind: CalendarItemKind) -> CalendarEntry {
+    CalendarEntry {
+        kind,
+        value: month.to_i32(),
+        date: .None,
+        year: page.year,
+        month,
+        today: false,
+        outside: false,
+    }
+}
+
+/// A year item of the year view or the year toggle.
+pub fn CalendarEntry.year_item(year: i32, kind: CalendarItemKind) -> CalendarEntry {
+    CalendarEntry {
+        kind,
+        value: year,
+        date: .None,
+        year,
+        month: 0,
+        today: false,
+        outside: false,
+    }
+}
+
+/// A Previous or Next navigation item.
+pub fn CalendarEntry.nav(kind: CalendarItemKind) -> CalendarEntry {
+    CalendarEntry {
+        kind,
+        value: 0,
+        date: .None,
+        year: 0,
+        month: 0,
+        today: false,
+        outside: false,
+    }
+}
+
+/// The first day the weeks of `month` show, with weeks starting on `first_day`
+/// (`0` Sunday). `month` is expected to be the first of its month.
+pub fn first_shown(month: Date, first_day: u32) -> Date {
+    let offset = (month.weekday() + 7 - first_day % 7) % 7
+    match month.add_days(-offset.to_i64()) {
+        .Some(day) => day,
+        .None => month,
+    }
+}
+
+/// The month of `day` (the first of it), clamped two years inside the
+/// supported date bounds so the weeks around the page still exist.
+pub fn month_of(day: Date) -> Date {
+    let clamped = day
+    if clamped < MIN_MONTH_DATE {
+        clamped = MIN_MONTH_DATE
+    } else if clamped > MAX_MONTH_DATE {
+        clamped = MAX_MONTH_DATE
+    }
+    Date { year: clamped.year, month: clamped.month, day: 1 }
+}
+
+/// How many weeks `month` shows, starting on `first_day`: four to six.
+pub fn week_count(month: Date, first_day: u32) -> u32 {
+    let start = first_shown(month, first_day)
+    let next = match month.add_months(1) {
+        .Some(value) => value,
+        .None => month,
+    }
+    let days = Date.days_between(start, next)
+    if days <= 0 { return MIN_WEEKS }
+    ((days + 6) / 7).to_u32()
+}
+
+/// Whole weeks showing `month`, starting on `first_day`, including the days
+/// of the months around it.
+pub fn weeks(month: Date, first_day: u32) -> Vec<Vec<Date>> {
+    let count = week_count(month, first_day)
+    let start = first_shown(month, first_day)
+    let result: Vec<Vec<Date>> = []
+    let w: u32 = 0
+    while w < count {
+        let row: Vec<Date> = []
+        let d: u32 = 0
+        while d < 7 {
+            let offset = w * 7 + d
+            match start.add_days(offset.to_i64()) {
+                .Some(day) => row.push(day),
+                .None => {}
+            }
+            d += 1
+        }
+        result.push(row)
+        w += 1
+    }
+    result
+}
+
+/// Which view the calendar shows.
+@derive(Copy, Eq, Show)
+pub enum ViewMode {
+    Day
+    Month
+    Year
+}
+
+/// The props that shape a calendar grid.
+pub struct CalendarConfig {
+    pub range: bool = false
+    pub number_of_months: u32 = 1
+    pub first_day_of_week: u32 = 0
+    pub default_month: Option<Date> = .None
+    pub year_range: Option<YearRange> = .None
+    pub disabled_matcher: Option<Matcher> = .None
+    pub terminal: bool = false
+}
+
+/// The last picked value and the day pressed, so a value echoed back shows
+/// that day rather than the start of its range.
+@derive(Copy, Eq, Show)
+pub struct PickedDay {
+    pub value: DateValue
+    pub day: Date
+}
+
+/// The event a user pick reports.
+@derive(Copy, Eq, Show)
+pub enum CalendarEvent {
+    Change(DateValue)
+    ChangeStart(DateValue)
+}
+
+/// A calendar's state: what it shows, the value as the user left it, and the
+/// focus stops.
+pub struct CalendarState {
+    pub config: CalendarConfig
+    pub controlled: Option<DateValue>
+    pub own: DateValue
+    pub draft: Option<DateValue>
+    pub picked: Option<PickedDay>
+    pub view: ViewMode
+    pub page: Date
+    pub year_page: i32
+    pub today: Date
+    pub cursor: Option<Date>
+    pub reach: Option<Date>
+    pub focus_to: Option<Date>
+    pub days_focused: bool
+    pub focused_cell: Option<i32>
+    pub pick_cursor: Option<i32>
+    pub pick_focus_to: Option<i32>
+    pub picker_focused: bool
+    pub picker_cell: Option<i32>
+}
+
+/// A new calendar state showing the controlled value, else `default_value`,
+/// else the month of `default_month`, else `today`'s month.
+pub fn CalendarState.new(
+    config: CalendarConfig,
+    controlled: Option<DateValue>,
+    default_value: DateValue,
+    today: Date,
+) -> CalendarState {
+    let own = default_value.shaped(config.range)
+    let raw = match controlled {
+        .Some(value) => value,
+        .None => own,
+    }
+    let initial = raw.shaped(config.range)
+    let first = today
+    match initial.start() {
+        .Some(day) => {
+            first = day
+        }
+        .None => match config.default_month {
+            .Some(month) => {
+                first = month
+            }
+            .None => {}
+        },
+    }
+    let page = month_of(first)
+    CalendarState {
+        config: config.clone(),
+        controlled,
+        own,
+        draft: .None,
+        picked: .None,
+        view: .Day,
+        page,
+        year_page: 0,
+        today,
+        cursor: .None,
+        reach: .None,
+        focus_to: .None,
+        days_focused: false,
+        focused_cell: .None,
+        pick_cursor: .None,
+        pick_focus_to: .None,
+        picker_focused: false,
+        picker_cell: .None,
+    }
+}
+
+/// The committed value: the controlled value when set, else the calendar's
+/// own, shaped to the current range mode.
+pub fn CalendarState.current_value(s: CalendarState) -> DateValue {
+    let raw = match s.controlled {
+        .Some(value) => value,
+        .None => s.own,
+    }
+    raw.shaped(s.config.range)
+}
+
+/// The value shown on the grid: an in-progress half range, else committed.
+pub fn CalendarState.shown(s: CalendarState) -> DateValue {
+    match s.draft {
+        .Some(value) => value,
+        .None => s.current_value(),
+    }
+}
+
+/// The number of months shown, at least one.
+pub fn CalendarState.months(s: CalendarState) -> u32 {
+    if s.config.number_of_months < 1 { 1 } else { s.config.number_of_months }
+}
+
+/// The effective `[start, end)` years: the configured range when valid, else
+/// fifty years either side of today.
+pub fn CalendarState.years(s: CalendarState) -> YearRange {
+    match s.config.year_range {
+        .Some(range) => {
+            if range.start < range.end {
+                range
+            } else {
+                YearRange { start: s.today.year - 50, end: s.today.year + 50 }
+            }
+        }
+        .None => YearRange { start: s.today.year - 50, end: s.today.year + 50 },
+    }
+}
+
+/// Whether `day` is disabled by the configured matcher.
+pub fn CalendarState.disabled(s: CalendarState, day: Date) -> bool {
+    match s.config.disabled_matcher {
+        .Some(matcher) => Matcher.matched(matcher, day),
+        .None => false,
+    }
+}
+
+/// Whether `day` lies in the shown months.
+pub fn CalendarState.shows(s: CalendarState, day: Date) -> bool {
+    let last = match s.page.add_months(s.months().to_i64()) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    day >= s.page && day < last
+}
+
+/// Turns the calendar to the month of the value's start, when it has one.
+pub fn CalendarState.turn_to(mut s: CalendarState, value: DateValue) {
+    match value.start() {
+        .Some(day) => {
+            s.page = month_of(day)
+        }
+        .None => {}
+    }
+}
+
+/// Turns the calendar to `day`'s month unless it is already shown.
+pub fn CalendarState.show(mut s: CalendarState, day: Date) {
+    if !s.shows(day) {
+        s.turn_to(DateValue.single(day))
+    }
+}
+
+/// Applies a new controlled value: clears a half-range draft and either shows
+/// the just-picked day (when the value echoes it) or turns to the value.
+pub fn CalendarState.set_controlled(mut s: CalendarState, value: Option<DateValue>) {
+    let old = s.current_value()
+    s.controlled = value
+    let next = s.current_value()
+    if next == old { return }
+    s.draft = .None
+    let picked = s.picked
+    s.picked = .None
+    match picked {
+        .Some(entry) => {
+            if entry.value == next {
+                s.show(entry.day)
+            } else {
+                s.turn_to(next)
+            }
+        }
+        .None => s.turn_to(next),
+    }
+}
+
+/// Changes the range mode (shaping the value), keeping the page unless the
+/// shaped value's start moves it.
+pub fn CalendarState.set_range(mut s: CalendarState, range: bool) {
+    let old = s.shown()
+    s.config.range = range
+    let next = s.shown()
+    if next != old {
+        match next.start() {
+            .Some(day) => {
+                if !s.shows(day) { s.show(day) }
+            }
+            .None => {}
+        }
+    }
+}
+
+/// Sets the number of months shown, releasing focus and pending focus targets
+/// that fall outside the remaining months (mirroring the view's shrink effect).
+pub fn CalendarState.set_number_of_months(mut s: CalendarState, months: u32) {
+    s.config.number_of_months = months
+    match s.focus_to {
+        .Some(day) => {
+            if !s.shows(day) { s.focus_to = .None }
+        }
+        .None => {}
+    }
+    if s.days_focused {
+        match s.cursor {
+            .Some(day) => {
+                if !s.shows(day) {
+                    s.days_focused = false
+                    s.focused_cell = .None
+                    s.cursor = .None
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+/// The first year of the multiple-of-twenty page holding `year`.
+pub fn CalendarState.year_page_of(s: CalendarState, year: i32) -> i32 {
+    let range = s.years()
+    let start = range.start.to_i64()
+    let diff = year.to_i64() - start
+    let page = start + floor_div(diff, YEARS_PER_PAGE.to_i64()) * YEARS_PER_PAGE.to_i64()
+    page.to_i32()
+}
+
+/// Whether `page` starts a valid aligned page within `years`.
+pub fn year_page_valid(years: YearRange, page: i32) -> bool {
+    if page < years.start || page >= years.end { return false }
+    let diff = page.to_i64() - years.start.to_i64()
+    diff % YEARS_PER_PAGE.to_i64() == 0
+}
+
+/// Realigns `page` to `years` when it is out of range or misaligned after a
+/// range update, using the pick cursor or shown month year as the target.
+pub fn CalendarState.realign_year_page(s: CalendarState, years: YearRange, page: i32) -> i32 {
+    if year_page_valid(years, page) { return page }
+    let year = s.page.year
+    match s.pick_cursor {
+        .Some(cursor) => {
+            year = cursor
+        }
+        .None => {}
+    }
+    let clamped = if year < years.start {
+        years.start
+    } else if year >= years.end {
+        years.end - 1
+    } else {
+        year
+    }
+    s.year_page_of(clamped)
+}
+
+/// The first year of the shown year page, always aligned within [[years]].
+pub fn CalendarState.aligned_year_page(s: CalendarState) -> i32 {
+    s.realign_year_page(s.years(), s.year_page)
+}
+
+/// How many years a row of the year view has.
+pub fn CalendarState.years_per_row(s: CalendarState) -> i32 {
+    if s.config.terminal {
+        TERMINAL_YEARS_PER_ROW.to_i32()
+    } else {
+        YEARS_PER_ROW.to_i32()
+    }
+}
+
+/// The years the shown page holds, within the effective range.
+pub fn CalendarState.page_years(s: CalendarState) -> YearRange {
+    let years = s.years()
+    let page = s.aligned_year_page()
+    let start = if page > years.start { page } else { years.start }
+    let upper = page.saturating_add(YEARS_PER_PAGE.to_i32())
+    let end = if upper < years.end { upper } else { years.end }
+    YearRange { start, end }
+}
+
+/// Synchronizes the year page and picker cursor/focus after `year_range` or
+/// the page changes while the year view is open.
+pub fn CalendarState.sync_year_page(mut s: CalendarState) {
+    if s.view != .Year { return }
+    let years = s.years()
+    let current = s.year_page
+    let aligned = s.realign_year_page(years, current)
+    let upper = aligned.saturating_add(YEARS_PER_PAGE.to_i32())
+    let page_end = if upper < years.end { upper } else { years.end }
+    let next_cursor = s.pick_cursor
+    if s.picker_focused {
+        let base = match s.pick_cursor {
+            .Some(cursor) => cursor,
+            .None => s.page.year,
+        }
+        let clamped = if base < aligned {
+            aligned
+        } else if base >= page_end {
+            page_end - 1
+        } else {
+            base
+        }
+        next_cursor = .Some(clamped)
+    } else {
+        match s.pick_cursor {
+            .Some(cursor) => {
+                if cursor < aligned || cursor >= page_end {
+                    next_cursor = .None
+                }
+            }
+            .None => {}
+        }
+    }
+    let next_focus: Option<i32> = .None
+    let have_target = false
+    let target: i32 = 0
+    if s.picker_focused {
+        match next_cursor {
+            .Some(value) => {
+                target = value
+                have_target = true
+            }
+            .None => {}
+        }
+    }
+    if have_target {
+        let target_cell = target - aligned
+        if s.picker_cell != .Some(target_cell) {
+            next_focus = .Some(target)
+        } else {
+            match s.pick_focus_to {
+                .Some(value) => {
+                    if value >= aligned && value < page_end {
+                        next_focus = .Some(value)
+                    }
+                }
+                .None => {}
+            }
+        }
+    } else {
+        match s.pick_focus_to {
+            .Some(value) => {
+                if value >= aligned && value < page_end {
+                    next_focus = .Some(value)
+                }
+            }
+            .None => {}
+        }
+    }
+    if current != aligned || s.pick_cursor != next_cursor || s.pick_focus_to != next_focus {
+        s.year_page = aligned
+        s.pick_cursor = next_cursor
+        s.pick_focus_to = next_focus
+    }
+}
+
+/// How many items a row of the month or year view has.
+pub fn CalendarState.pick_per_row(s: CalendarState) -> i32 {
+    if s.view == .Month { MONTHS_PER_ROW.to_i32() } else { s.years_per_row() }
+}
+
+/// The first and last month or year of the picker row containing `value`.
+pub fn CalendarState.pick_row(s: CalendarState, value: i32) -> (i32, i32) {
+    let per = s.pick_per_row()
+    let first: i32 = 1
+    let last: i32 = 12
+    if s.view != .Month {
+        let years = s.years()
+        let page = s.aligned_year_page()
+        first = if page > years.start { page } else { years.start }
+        last = years.end - 1
+    }
+    let shifted = value.to_i64() - first.to_i64()
+    let start64 = first.to_i64()
+        + floor_div(shifted, per.to_i64()) * per.to_i64()
+    let start = start64.to_i32()
+    let lo = if start < first { first } else { start }
+    let raw_hi = start + per - 1
+    let hi = if raw_hi > last { last } else { raw_hi }
+    (lo, hi)
+}
+
+/// The month or year view's Tab stop: the keyboard's month/year, else the
+/// shown one, else (a page without it) the page's first.
+pub fn CalendarState.pick_stop(s: CalendarState) -> i32 {
+    if s.view == .Month {
+        match s.pick_cursor {
+            .Some(month) => {
+                if month >= 1 && month <= 12 { return month }
+            }
+            .None => {}
+        }
+        return s.page.month.to_i32()
+    }
+    let years = s.years()
+    let page = s.page_years()
+    let shown = s.page.year
+    match s.pick_cursor {
+        .Some(year) => {
+            if year >= page.start && year < page.end { return year }
+        }
+        .None => {}
+    }
+    if shown >= page.start && shown < page.end { return shown }
+    if page.start < page.end { return page.start }
+    if shown < years.start {
+        years.start
+    } else if shown >= years.end {
+        years.end - 1
+    } else {
+        shown
+    }
+}
+
+/// Picks a month or year of the picker: shows that month's days and hands the
+/// focus to them when `refocus` is set.
+pub fn CalendarState.choose(mut s: CalendarState, value: i32, refocus: bool) -> bool {
+    let is_month = s.view == .Month
+    if is_month {
+        if value < 1 || value > 12 { return false }
+    } else if s.view == .Year {
+        let years = s.years()
+        if value < years.start || value >= years.end { return false }
+    } else {
+        return false
+    }
+    let year = if is_month { s.page.year } else { value }
+    let month = if is_month { value.to_u32() } else { s.page.month }
+    match Date.from_ymd(year, month, 1) {
+        .Some(date) => {
+            s.page = month_of(date)
+        }
+        .None => {}
+    }
+    s.set_view(.Day)
+    if refocus { s.focus_days_request() }
+    true
+}
+
+/// Switches to `view`, clearing focus state from the view being torn down.
+pub fn CalendarState.set_view(mut s: CalendarState, view: ViewMode) {
+    if s.view == view { return }
+    s.view = view
+    s.picker_cell = .None
+    s.focused_cell = .None
+    s.days_focused = false
+    s.picker_focused = false
+    s.pick_cursor = .None
+    s.pick_focus_to = .None
+    s.cursor = .None
+    if view != .Day {
+        s.focus_to = .None
+    }
+}
+
+/// Toggles the month or year picker view.
+pub fn CalendarState.toggle_view(mut s: CalendarState, opens: ViewMode) -> ViewMode {
+    let next: ViewMode = if s.view == opens { .Day } else { opens }
+    if next == .Year {
+        let years = s.years()
+        let year = s.page.year
+        if year < years.start {
+            year = years.start
+        } else if year >= years.end {
+            year = years.end - 1
+        }
+        let page = s.year_page_of(year)
+        s.year_page = page
+    }
+    s.set_view(next)
+    next
+}
+
+/// Toggles the month picker.
+pub fn CalendarState.toggle_month(mut s: CalendarState) -> ViewMode {
+    s.toggle_view(.Month)
+}
+
+/// Toggles the year picker.
+pub fn CalendarState.toggle_year(mut s: CalendarState) -> ViewMode {
+    s.toggle_view(.Year)
+}
+
+/// Whether Previous/Next is disabled in the current view.
+pub fn CalendarState.nav_disabled(s: CalendarState, previous: bool) -> bool {
+    match s.view {
+        .Day => false,
+        .Month => true,
+        .Year => {
+            let years = s.years()
+            let page = s.aligned_year_page()
+            if previous {
+                page <= years.start
+            } else {
+                page.saturating_add(YEARS_PER_PAGE.to_i32()) >= years.end
+            }
+        }
+    }
+}
+
+/// Previous (`forward == false`) or Next in the current view. Returns whether
+/// the page changed.
+pub fn CalendarState.navigate(mut s: CalendarState, forward: bool) -> bool {
+    if s.nav_disabled(!forward) { return false }
+    match s.view {
+        .Day => {
+            let delta: i64 = if forward { 1 } else { -1 }
+            match s.page.add_months(delta) {
+                .Some(month) => {
+                    s.page = month_of(month)
+                }
+                .None => {}
+            }
+            true
+        }
+        .Month => false,
+        .Year => {
+            let years = s.years()
+            let current = s.aligned_year_page()
+            let step = YEARS_PER_PAGE.to_i32()
+            let target = if forward {
+                current.saturating_add(step)
+            } else {
+                current.saturating_sub(step)
+            }
+            if target >= years.end {
+                target = years.end - 1
+            }
+            if target < years.start {
+                target = years.start
+            }
+            let page = s.year_page_of(target)
+            s.year_page = page
+            true
+        }
+    }
+}
+
+/// The day the days' Tab stop sits on: the keyboard's day when shown and
+/// enabled, else the selected shown day, else today, else the first shown
+/// day; a disabled choice moves to the first enabled day forward, else back.
+pub fn CalendarState.stop(s: CalendarState) -> Date {
+    let page = s.page
+    let last = match page.add_months(s.months().to_i64()) {
+        .Some(value) => value,
+        .None => Date.MAX,
+    }
+    match s.cursor {
+        .Some(day) => {
+            if day >= page && day < last && !s.disabled(day) { return day }
+        }
+        .None => {}
+    }
+    let base = page
+    let have = false
+    match s.shown().start() {
+        .Some(day) => {
+            if day >= page && day < last {
+                base = day
+                have = true
+            }
+        }
+        .None => {}
+    }
+    if !have {
+        if s.today >= page && s.today < last {
+            base = s.today
+        } else {
+            base = page
+        }
+    }
+    if !s.disabled(base) { return base }
+    let d = base
+    while d < last {
+        if !s.disabled(d) { return d }
+        let next_day = d.succ()
+        match next_day {
+            .Some(value) => { d = value }
+            .None => { break }
+        }
+    }
+    d = base
+    let searching = true
+    while searching {
+        if d >= page && !s.disabled(d) { return d }
+        let previous = d.pred()
+        match previous {
+            .Some(prev) => {
+                if prev >= page {
+                    d = prev
+                } else {
+                    searching = false
+                }
+            }
+            .None => { searching = false }
+        }
+    }
+    base
+}
+
+/// The first day from `to` toward `from` (stepping by `skip` days) that takes
+/// focus, within a year; `to` itself when it is enabled or reaches `from`.
+pub fn CalendarState.enabled_toward(
+    s: CalendarState,
+    to: Date,
+    from: Date,
+    skip: i64,
+) -> Option<Date> {
+    let step = if skip < 0 { -skip } else { skip }
+    if step == 0 { return .None }
+    let limit = 366 / step
+    let day = to
+    let i: i64 = 0
+    while i <= limit {
+        if day == from || !s.disabled(day) { return .Some(day) }
+        match day.add_days(skip) {
+            .Some(next) => { day = next }
+            .None => { return .None }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Requests keyboard focus for the days' stop.
+pub fn CalendarState.focus_days_request(mut s: CalendarState) {
+    let day = s.stop()
+    s.focus_to = .Some(day)
+}
+
+/// Gives a day response focus (the UI calls this from its focus event).
+pub fn CalendarState.focus_day(mut s: CalendarState, day: Date, cell: i32) {
+    s.days_focused = true
+    s.focused_cell = .Some(cell)
+    s.cursor = .Some(day)
+    s.reach = .Some(day)
+}
+
+/// Leaves the days, clearing the keyboard's day.
+pub fn CalendarState.blur_days(mut s: CalendarState) {
+    s.days_focused = false
+    s.focused_cell = .None
+    s.cursor = .None
+}
+
+/// Gives a month/year picker item focus.
+pub fn CalendarState.focus_pick(mut s: CalendarState, value: i32, cell: i32) {
+    s.picker_focused = true
+    s.picker_cell = .Some(cell)
+    s.pick_cursor = .Some(value)
+}
+
+/// Leaves the month/year picker, forgetting its cursor.
+pub fn CalendarState.blur_pick(mut s: CalendarState) {
+    s.picker_focused = false
+    s.picker_cell = .None
+    s.pick_cursor = .None
+}
+
+/// Moves the keyboard to `day`, turning the shown months to include it.
+pub fn CalendarState.move_to(mut s: CalendarState, day: Date) {
+    if !s.shows(day) {
+        let first = s.page
+        let target_month = month_of(day)
+        if day < first {
+            s.page = target_month
+        } else {
+            let count = s.months()
+            let back = if count > 1 { (count - 1).to_i64() } else { 0 }
+            match target_month.add_months(-back) {
+                .Some(month) => { s.page = month_of(month) }
+                .None => { s.page = target_month }
+            }
+        }
+    }
+    s.cursor = .Some(day)
+    s.focus_to = .Some(day)
+    s.reach = .Some(day)
+}
+
+/// Updates the range preview reach from a pointer over an enabled day.
+pub fn CalendarState.hover(mut s: CalendarState, day: Date) {
+    if s.reach != .Some(day) && !s.disabled(day) {
+        s.reach = .Some(day)
+    }
+}
+
+/// The day keys while the days have focus. Movement skips disabled days and
+/// turns the shown months; Return and Space pick the stop day. Left and Right
+/// swap in a right-to-left layout.
+pub fn CalendarState.handle_day_key(
+    mut s: CalendarState,
+    key: Key,
+    rtl: bool,
+) -> Option<CalendarEvent> {
+    if !s.days_focused { return .None }
+    if key == .Enter || key == .Space {
+        let day = s.stop()
+        return s.pick(day)
+    }
+    let effective = key
+    if rtl {
+        if key == .Left {
+            effective = .Right
+        } else if key == .Right {
+            effective = .Left
+        }
+    }
+    let skip = key_skip(effective)
+    if skip == 0 { return .None }
+    let first = s.config.first_day_of_week
+    let from = s.stop()
+    let target = match from.stepped(effective, first) {
+        .Some(day) => day,
+        .None => return .None,
+    }
+    let reached = s.enabled_toward(target, from, skip)
+    match reached {
+        .Some(day) => s.move_to(day),
+        .None => {}
+    }
+    .None
+}
+
+/// Picks `day` as the user: disabled days are ignored, an incomplete range
+/// starts a draft, and a complete pick commits in an uncontrolled calendar or
+/// reports back for the app to set in a controlled one.
+pub fn CalendarState.pick(mut s: CalendarState, day: Date) -> Option<CalendarEvent> {
+    if s.disabled(day) { return .None }
+    let next = s.shown().picked(day)
+    s.picked = .Some(PickedDay { value: next, day })
+    if !next.is_complete() {
+        s.draft = .Some(next)
+        s.show(day)
+        return .Some(.ChangeStart(next))
+    }
+    let committed = s.current_value()
+    if committed == next {
+        s.show(day)
+        s.picked = .None
+    }
+    s.draft = .None
+    if s.controlled.is_none() {
+        s.own = next
+        s.show(day)
+        s.picked = .None
+    }
+    .Some(.Change(next))
+}
+
+/// The picker keys while a month or year item has focus. Movement stays in
+/// range and turns the year page past its end; Return and Space choose.
+pub fn CalendarState.handle_pick_key(mut s: CalendarState, key: Key, rtl: bool) -> bool {
+    if !s.picker_focused { return false }
+    if key == .Enter || key == .Space {
+        let value = s.pick_stop()
+        return s.choose(value, true)
+    }
+    let effective = key
+    if rtl {
+        if key == .Left {
+            effective = .Right
+        } else if key == .Right {
+            effective = .Left
+        }
+    }
+    let from = s.pick_stop()
+    let per = s.pick_per_row()
+    let next: Option<i32> = match effective {
+        .Left => .Some(from.saturating_sub(1)),
+        .Right => .Some(from.saturating_add(1)),
+        .Up => .Some(from.saturating_sub(per)),
+        .Down => .Some(from.saturating_add(per)),
+        .Home => {
+            let row = s.pick_row(from)
+            .Some(row.0)
+        }
+        .End => {
+            let row = s.pick_row(from)
+            .Some(row.1)
+        }
+        .PageUp => {
+            if s.view == .Year {
+                let years = s.years()
+                let value = from.saturating_sub(YEARS_PER_PAGE.to_i32())
+                if value < years.start { .Some(years.start) } else { .Some(value) }
+            } else {
+                .None
+            }
+        }
+        .PageDown => {
+            if s.view == .Year {
+                let years = s.years()
+                let last = years.end - 1
+                let value = from.saturating_add(YEARS_PER_PAGE.to_i32())
+                if value > last { .Some(last) } else { .Some(value) }
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+    let to = match next {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let fits = if s.view == .Month {
+        to >= 1 && to <= 12
+    } else {
+        let years = s.years()
+        to >= years.start && to < years.end
+    }
+    if !fits || to == from { return false }
+    if s.view == .Year {
+        let page = s.page_years()
+        if to < page.start || to >= page.end {
+            let next_page = s.year_page_of(to)
+            s.year_page = next_page
+        }
+    }
+    s.pick_cursor = .Some(to)
+    s.pick_focus_to = .Some(to)
+    let cell = if s.view == .Month { to } else { to - s.aligned_year_page() }
+    s.picker_cell = .Some(cell)
+    true
+}
+
+/// A date picker's value: one date and time, or a range of them.
+@derive(Copy, Eq, Show)
+pub enum DateTimeValue {
+    Single(Option<DateTime>)
+    Range(Option<DateTime>, Option<DateTime>)
+}
+
+/// No value (`Single(None)`).
+pub fn DateTimeValue.empty() -> DateTimeValue {
+    .Single(.None)
+}
+
+/// A single date and time value.
+pub fn DateTimeValue.single(value: DateTime) -> DateTimeValue {
+    .Single(.Some(value))
+}
+
+/// A range of dates and times.
+pub fn DateTimeValue.range(start: DateTime, end: DateTime) -> DateTimeValue {
+    .Range(.Some(start), .Some(end))
+}
+
+/// The single date and time, or a range's start.
+pub fn DateTimeValue.start(value: DateTimeValue) -> Option<DateTime> {
+    match value {
+        .Single(v) => v,
+        .Range(v, _) => v,
+    }
+}
+
+/// A range's end.
+pub fn DateTimeValue.end(value: DateTimeValue) -> Option<DateTime> {
+    match value {
+        .Range(_, v) => v,
+        .Single(_) => .None,
+    }
+}
+
+/// Whether the value is set: a single date, or a range's start.
+pub fn DateTimeValue.is_some(value: DateTimeValue) -> bool {
+    match value {
+        .Single(v) => v.is_some(),
+        .Range(v, _) => v.is_some(),
+    }
+}
+
+/// Whether the value is whole.
+pub fn DateTimeValue.is_complete(value: DateTimeValue) -> bool {
+    match value {
+        .Single(v) => v.is_some(),
+        .Range(a, b) => a.is_some() && b.is_some(),
+    }
+}
+
+/// The dates of this value.
+pub fn DateTimeValue.date(value: DateTimeValue) -> DateValue {
+    match value {
+        .Single(v) => match v {
+            .Some(dt) => .Single(.Some(dt.date)),
+            .None => .Single(.None),
+        },
+        .Range(a, b) => {
+            let start: Option<Date> = match a {
+                .Some(dt) => .Some(dt.date),
+                .None => .None,
+            }
+            let end: Option<Date> = match b {
+                .Some(dt) => .Some(dt.date),
+                .None => .None,
+            }
+            .Range(start, end)
+        }
+    }
+}
+
+/// `dates` with the times `start` and `end`.
+pub fn DateTimeValue.of(dates: DateValue, start: TimeOfDay, end: TimeOfDay) -> DateTimeValue {
+    match dates {
+        .Single(v) => match v {
+            .Some(day) => .Single(.Some(DateTime { date: day, time: start })),
+            .None => .Single(.None),
+        },
+        .Range(a, b) => {
+            let start_value: Option<DateTime> = match a {
+                .Some(day) => .Some(DateTime { date: day, time: start }),
+                .None => .None,
+            }
+            let end_value: Option<DateTime> = match b {
+                .Some(day) => .Some(DateTime { date: day, time: end }),
+                .None => .None,
+            }
+            .Range(start_value, end_value)
+        }
+    }
+}
+
+/// A complete value formatted with `pattern`, a range's ends joined by
+/// `" - "`.
+pub fn DateTimeValue.format(value: DateTimeValue, pattern: str) -> Option<str> {
+    match value {
+        .Single(v) => match v {
+            .Some(dt) => DateTime.format(dt, pattern),
+            .None => .None,
+        },
+        .Range(a, b) => match a {
+            .Some(start_dt) => match b {
+                .Some(end_dt) => {
+                    let start_text = match DateTime.format(start_dt, pattern) {
+                        .Some(text) => text,
+                        .None => return .None,
+                    }
+                    let end_text = match DateTime.format(end_dt, pattern) {
+                        .Some(text) => text,
+                        .None => return .None,
+                    }
+                    .Some(join_range(start_text, end_text))
+                }
+                .None => .None,
+            },
+            .None => .None,
+        },
+    }
+}
+
+/// Why a date picker's popup opened or closed.
+@derive(Copy, Eq, Show)
+pub enum OpenChangeReason {
+    TriggerPress
+    PressOutside
+    BackdropPress
+    Swipe
+    Cancel
+    Select
+    Hover
+    Focus
+    LongPress
+    ContextMenu
+    InputChange
+}
+
+/// The value of a date picker change, with the picker's time precision.
+@derive(Copy, Eq, Show)
+pub struct PickedDate {
+    pub value: DateTimeValue
+    pub time_precision: Option<TimePrecision>
+}
+
+/// An event a date picker reports.
+@derive(Copy, Eq, Show)
+pub enum DatePickerEvent {
+    Change(PickedDate)
+    ChangeStart(PickedDate)
+    OpenChange { open: bool, reason: OpenChangeReason }
+    Cancel
+}
+
+/// The props that shape a date picker.
+pub struct DatePickerConfig {
+    pub calendar: CalendarConfig
+    pub disabled: bool = false
+    pub open: Option<bool> = .None
+    pub default_open: bool = false
+    pub cleanable: bool = false
+    pub time_precision: Option<TimePrecision> = .None
+    pub default_time: Option<TimeOfDay> = .None
+    pub sheet: bool = false
+}
+
+/// A date picker configuration with the default calendar and picker props.
+pub fn DatePickerConfig.new(calendar: CalendarConfig) -> DatePickerConfig {
+    DatePickerConfig {
+        calendar: calendar.clone(),
+        disabled: false,
+        open: .None,
+        default_open: false,
+        cleanable: false,
+        time_precision: .None,
+        default_time: .None,
+        sheet: false,
+    }
+}
+
+/// A date picker's state: its value, open state, time draft and calendar grid.
+pub struct DatePickerState {
+    pub config: DatePickerConfig
+    pub calendar: CalendarState
+    pub own_value: DateTimeValue
+    pub controlled_value: Option<DateTimeValue>
+    pub open_own: bool
+    pub open_controlled: Option<bool>
+    pub asked: Option<bool>
+    pub closed_by: Option<OpenChangeReason>
+    pub time_start: Option<TimeOfDay>
+    pub time_end: Option<TimeOfDay>
+    pub trigger_focused: bool
+}
+
+/// A new date picker state. `controlled_value` is the app's value; when
+/// absent the picker owns `default_value`.
+pub fn DatePickerState.new(
+    config: DatePickerConfig,
+    controlled_value: Option<DateTimeValue>,
+    default_value: DateTimeValue,
+    today: Date,
+) -> DatePickerState {
+    let current = match controlled_value {
+        .Some(value) => value,
+        .None => default_value,
+    }
+    let dates = current.date().shaped(config.calendar.range)
+    let cal = CalendarState.new(config.calendar.clone(), .Some(dates), dates, today)
+    let time_start: Option<TimeOfDay> = match current.start() {
+        .Some(dt) => .Some(dt.time),
+        .None => .None,
+    }
+    let time_end: Option<TimeOfDay> = match current.end() {
+        .Some(dt) => .Some(dt.time),
+        .None => .None,
+    }
+    let open_value = match config.open {
+        .Some(value) => value,
+        .None => config.default_open,
+    }
+    let shown = open_value && !config.disabled
+    if shown && !config.sheet {
+        cal.focus_days_request()
+    }
+    DatePickerState {
+        config: config.clone(),
+        calendar: cal,
+        own_value: default_value,
+        controlled_value,
+        open_own: config.default_open,
+        open_controlled: config.open,
+        asked: .None,
+        closed_by: .None,
+        time_start,
+        time_end,
+        trigger_focused: false,
+    }
+}
+
+/// The current value: the app's controlled value, else the picker's own.
+pub fn DatePickerState.current_value(s: DatePickerState) -> DateTimeValue {
+    match s.controlled_value {
+        .Some(value) => value,
+        .None => s.own_value,
+    }
+}
+
+/// The picker's current date value, shaped to its range mode.
+pub fn DatePickerState.date(s: DatePickerState) -> DateValue {
+    s.current_value().date().shaped(s.config.calendar.range)
+}
+
+/// Whether the popup is shown (open and not disabled).
+pub fn DatePickerState.is_open(s: DatePickerState) -> bool {
+    let raw = match s.open_controlled {
+        .Some(value) => value,
+        .None => s.open_own,
+    }
+    raw && !s.config.disabled
+}
+
+/// Whether the time field is shown: a single date with a precision.
+pub fn DatePickerState.edits_time(s: DatePickerState) -> bool {
+    s.config.time_precision.is_some() && !s.config.calendar.range
+}
+
+/// The picker's default time (`00:00` unless configured).
+pub fn DatePickerState.default_time(s: DatePickerState) -> TimeOfDay {
+    match s.config.default_time {
+        .Some(time) => time,
+        .None => TimeOfDay.MIDNIGHT,
+    }
+}
+
+/// The current start and end times, falling back to the default time; an
+/// unset end takes the start.
+pub fn DatePickerState.times(s: DatePickerState) -> (TimeOfDay, TimeOfDay) {
+    let fallback = s.default_time()
+    let start = match s.time_start {
+        .Some(time) => time,
+        .None => fallback,
+    }
+    let end = match s.time_end {
+        .Some(time) => time,
+        .None => start,
+    }
+    (start, end)
+}
+
+/// Resets the times from the current value after the value changed.
+pub fn DatePickerState.sync_times_from_value(mut s: DatePickerState) {
+    let value = s.current_value()
+    match value.start() {
+        .Some(dt) => { s.time_start = .Some(dt.time) }
+        .None => { s.time_start = .None }
+    }
+    match value.end() {
+        .Some(dt) => { s.time_end = .Some(dt.time) }
+        .None => { s.time_end = .None }
+    }
+}
+
+/// Resets the calendar grid to the current date value (as a fresh popup
+/// content does), optionally requesting focus for the day stop.
+pub fn DatePickerState.reset_calendar(mut s: DatePickerState, focus: bool) {
+    let dates = s.date()
+    let today = s.calendar.today
+    let cal = CalendarState.new(s.config.calendar.clone(), .Some(dates), dates, today)
+    if focus && !s.config.sheet { cal.focus_days_request() }
+    s.calendar = cal
+}
+
+/// Updates the value, syncing times and calendar when the effective value
+/// changed, and returns the reported `Change` event.
+pub fn DatePickerState.report(mut s: DatePickerState, next: DateTimeValue) -> DatePickerEvent {
+    let old = s.current_value()
+    if s.controlled_value.is_none() {
+        s.own_value = next
+    }
+    let current = s.current_value()
+    if current != old {
+        s.sync_times_from_value()
+        let dates = s.date()
+        s.calendar.set_controlled(.Some(dates))
+    }
+    .Change(PickedDate { value: next, time_precision: s.config.time_precision })
+}
+
+/// Applies a controlled value prop. A changed effective value resets the
+/// time draft and feeds the calendar date.
+pub fn DatePickerState.set_controlled_value(mut s: DatePickerState, value: Option<DateTimeValue>) {
+    let old = s.current_value()
+    s.controlled_value = value
+    let current = s.current_value()
+    if current != old {
+        s.sync_times_from_value()
+        let dates = s.date()
+        s.calendar.set_controlled(.Some(dates))
+    }
+}
+
+/// Applies a controlled `open` prop.
+pub fn DatePickerState.set_open_controlled(mut s: DatePickerState, value: Option<bool>) {
+    let old_shown = s.is_open()
+    s.open_controlled = value
+    match s.asked {
+        .Some(asked) => {
+            let raw = match value {
+                .Some(v) => v,
+                .None => s.open_own,
+            }
+            if raw == asked {
+                s.asked = .None
+            } else if !asked && raw {
+                s.asked = .None
+                s.closed_by = .None
+            }
+        }
+        .None => {}
+    }
+    let new_shown = s.is_open()
+    if old_shown != new_shown {
+        s.reset_calendar(new_shown)
+    }
+}
+
+/// Applies a `disabled` prop. Disabling closes an uncontrolled popup and
+/// drops trigger focus, so re-enabling does not reopen it.
+pub fn DatePickerState.set_disabled(mut s: DatePickerState, disabled: bool) {
+    let old_shown = s.is_open()
+    s.config.disabled = disabled
+    if disabled {
+        s.trigger_focused = false
+        if s.open_controlled.is_none() && s.open_own {
+            s.open_own = false
+        }
+    }
+    let new_shown = s.is_open()
+    if old_shown != new_shown {
+        s.reset_calendar(new_shown)
+    }
+}
+
+/// Requests an open-state change. Uncontrolled state follows at once;
+/// controlled state records the request and reports `OpenChange` for the app.
+pub fn DatePickerState.request_open(
+    mut s: DatePickerState,
+    next: bool,
+    reason: OpenChangeReason,
+) -> Option<DatePickerEvent> {
+    if s.config.disabled { return .None }
+    let raw = match s.open_controlled {
+        .Some(value) => value,
+        .None => s.open_own,
+    }
+    let effective = match s.asked {
+        .Some(value) => value,
+        .None => raw,
+    }
+    if effective == next { return .None }
+    let old_shown = s.is_open()
+    if !next {
+        s.closed_by = .Some(reason)
+    }
+    if s.open_controlled.is_none() {
+        s.open_own = next
+    } else {
+        s.asked = .Some(next)
+    }
+    let new_shown = s.is_open()
+    if old_shown != new_shown {
+        s.reset_calendar(new_shown)
+    }
+    .Some(.OpenChange { open: next, reason })
+}
+
+/// The reason a requested close kept, read once (none when the app closed it
+/// or kept it open).
+pub fn DatePickerState.take_closed_by(mut s: DatePickerState) -> Option<OpenChangeReason> {
+    let reason = s.closed_by
+    s.closed_by = .None
+    reason
+}
+
+/// The trigger's focus event.
+pub fn DatePickerState.focus_trigger(mut s: DatePickerState) {
+    if !s.config.disabled { s.trigger_focused = true }
+}
+
+/// The trigger's blur event.
+pub fn DatePickerState.blur_trigger(mut s: DatePickerState) {
+    s.trigger_focused = false
+}
+
+/// A press on the trigger: toggles the popup.
+pub fn DatePickerState.trigger_press(mut s: DatePickerState) -> Vec<DatePickerEvent> {
+    let events: Vec<DatePickerEvent> = []
+    if s.config.disabled { return events }
+    let raw = match s.open_controlled {
+        .Some(value) => value,
+        .None => s.open_own,
+    }
+    match s.request_open(!raw, .TriggerPress) {
+        .Some(ev) => events.push(ev),
+        .None => {}
+    }
+    events
+}
+
+/// The trigger's keys while focused: Return toggles, Delete/Backspace clear a
+/// cleanable value while the popup is closed.
+pub fn DatePickerState.trigger_key(
+    mut s: DatePickerState,
+    key: Key,
+) -> Vec<DatePickerEvent> {
+    let events: Vec<DatePickerEvent> = []
+    if !s.trigger_focused || s.config.disabled { return events }
+    if key == .Enter {
+        let raw = match s.open_controlled {
+            .Some(value) => value,
+            .None => s.open_own,
+        }
+        match s.request_open(!raw, .TriggerPress) {
+            .Some(ev) => events.push(ev),
+            .None => {}
+        }
+        return events
+    }
+    if key == .Delete || key == .Backspace {
+        if !s.is_open() && s.config.cleanable {
+            return s.clear()
+        }
+    }
+    events
+}
+
+/// Clears the value (when set), reporting `Change` and closing the popup.
+pub fn DatePickerState.clear(mut s: DatePickerState) -> Vec<DatePickerEvent> {
+    let events: Vec<DatePickerEvent> = []
+    if s.config.disabled { return events }
+    if !s.date().is_some() { return events }
+    let fallback = s.default_time()
+    s.time_start = .Some(fallback)
+    s.time_end = .Some(fallback)
+    let none = DateValue.empty().shaped(s.config.calendar.range)
+    let next = DateTimeValue.of(none, fallback, fallback)
+    events.push(s.report(next))
+    match s.request_open(false, .Select) {
+        .Some(ev) => events.push(ev),
+        .None => {}
+    }
+    events
+}
+
+/// A fallback reason for dismissing the popup: reports `Cancel` and asks it
+/// to close with `reason`.
+pub fn DatePickerState.dismiss(
+    mut s: DatePickerState,
+    reason: OpenChangeReason,
+) -> Vec<DatePickerEvent> {
+    let events: Vec<DatePickerEvent> = []
+    events.push(.Cancel)
+    match s.request_open(false, reason) {
+        .Some(ev) => events.push(ev),
+        .None => {}
+    }
+    events
+}
+
+/// A preset chosen: sets its value (and times), reports `Change`, and closes
+/// the popup with reason `Select`.
+pub fn DatePickerState.select_preset(
+    mut s: DatePickerState,
+    value: DateTimeValue,
+) -> Vec<DatePickerEvent> {
+    let events: Vec<DatePickerEvent> = []
+    if s.config.disabled { return events }
+    let fallback = s.default_time()
+    let start = match value.start() {
+        .Some(dt) => dt.time,
+        .None => fallback,
+    }
+    let end = match value.end() {
+        .Some(dt) => dt.time,
+        .None => fallback,
+    }
+    s.time_start = .Some(start)
+    s.time_end = .Some(end)
+    events.push(s.report(value))
+    match s.request_open(false, .Select) {
+        .Some(ev) => events.push(ev),
+        .None => {}
+    }
+    events
+}
+
+/// A change of the time field: sets the start time, keeps the computed end,
+/// and reports the value when a date is complete (for a single date with a
+/// precision, or any complete value whose time is edited).
+pub fn DatePickerState.select_time(
+    mut s: DatePickerState,
+    time: TimeOfDay,
+) -> Vec<DatePickerEvent> {
+    let events: Vec<DatePickerEvent> = []
+    if s.config.disabled { return events }
+    let current = s.times()
+    s.time_start = .Some(time)
+    s.time_end = .Some(current.1)
+    let dates = s.date()
+    if dates.is_complete() {
+        let updated = s.times()
+        let next = DateTimeValue.of(dates, updated.0, updated.1)
+        events.push(s.report(next))
+    }
+    events
+}
+
+/// A day picked in the picker's calendar. A half range emits `ChangeStart`
+/// and keeps the popup open; a complete date emits `Change`, closes unless
+/// the desktop time editor keeps it open, and `timePrecision` desktop repeat
+/// pick of the selected day closes without a change.
+pub fn DatePickerState.pick_day(
+    mut s: DatePickerState,
+    day: Date,
+) -> Vec<DatePickerEvent> {
+    let events: Vec<DatePickerEvent> = []
+    if s.config.disabled { return events }
+    let picked = s.calendar.pick(day)
+    let change = match picked {
+        .Some(ev) => ev,
+        .None => return events,
+    }
+    match change {
+        .ChangeStart(dates) => {
+            let times = s.times()
+            let value = DateTimeValue.of(dates, times.0, times.1)
+            events.push(.ChangeStart(PickedDate {
+                value,
+                time_precision: s.config.time_precision,
+            }))
+            events
+        }
+        .Change(dates) => {
+            let times = s.times()
+            let complete = DateTimeValue.of(dates, times.0, times.1)
+            if s.edits_time() && !s.config.sheet {
+                if dates == s.date() {
+                    match s.request_open(false, .Select) {
+                        .Some(ev) => events.push(ev),
+                        .None => {}
+                    }
+                    return events
+                }
+                events.push(s.report(complete))
+                return events
+            }
+            events.push(s.report(complete))
+            match s.request_open(false, .Select) {
+                .Some(ev) => events.push(ev),
+                .None => {}
+            }
+            events
+        }
+    }
+}
+
+/// The text screen readers show for the trigger: the current value in
+/// `date_format`, or, when `date_format` is empty, the picker's default
+/// format and precision for `cycle`.
+pub fn DatePickerState.trigger_text(
+    s: DatePickerState,
+    date_format: str,
+    cycle: HourCycle,
+) -> Option<str> {
+    let pattern: str = if date_format.is_empty() {
+        display_format(s.config.time_precision, cycle)
+    } else {
+        date_format.clone()
+    }
+    let times = s.times()
+    let value = DateTimeValue.of(s.date(), times.0, times.1)
+    value.format(pattern)
+}
+
+priv fn day_is_tenth(date: Date) -> bool {
+    date.day == 10
+}
+
+test "iso dates parse, validate and format across bounds and signs" {
+    let date = d(2026, 10, 28)
+    assert parse_date("2026-10-28") == .Some(date)
+    assert parse_date(" 2026-10-28 ") == .Some(date)
+    let max_day: Option<Date> = parse_date("+262142-12-31")
+    assert max_day == .Some(Date.MAX)
+    let min_day: Option<Date> = parse_date("-262143-01-01")
+    assert min_day == .Some(Date.MIN)
+    assert Date.MIN.iso() == "-262143-01-01"
+    assert Date.MAX.iso() == "+262142-12-31"
+    assert date.iso() == "2026-10-28"
+    assert Date.EPOCH.iso() == "1970-01-01"
+    assert parse_date("2026-02-29") == .None
+    assert parse_date("2024-02-29") == .Some(d(2024, 2, 29))
+    assert parse_date("2026-13-01") == .None
+    assert parse_date("2026-00-10") == .None
+    assert parse_date("2026-10-00") == .None
+    assert parse_date("2026-1-1") == .None
+    assert parse_date("tomorrow") == .None
+    assert parse_date("262143-01-01") == .None
+    assert Date.is_valid(d(2026, 10, 28))
+    assert !Date.is_valid(Date { year: 2026, month: 2, day: 30 })
+    assert Date.from_ymd(2026, 10, 28) == .Some(date)
+    assert parse_date("2026-10-28") == Date.parse("2026-10-28")
+}
+
+test "typed date math handles leap years, months and bounds" {
+    assert Date.is_leap_year(2024)
+    assert !Date.is_leap_year(2025)
+    assert Date.is_leap_year(2000)
+    assert !Date.is_leap_year(1900)
+    assert Date.is_leap_year(0)
+    assert Date.days_in_month(2024, 2) == 29
+    assert Date.days_in_month(2025, 2) == 28
+    assert Date.days_in_month(2025, 4) == 30
+    assert Date.days_in_month(2025, 12) == 31
+    assert Date.days_in_month(2025, 13) == 0
+    assert Date.days_in_year(2024) == 366
+    assert Date.days_in_year(2025) == 365
+
+    assert d(2025, 2, 28).succ() == .Some(d(2025, 3, 1))
+    assert d(2024, 2, 28).succ() == .Some(d(2024, 2, 29))
+    assert d(2025, 1, 1).pred() == .Some(d(2024, 12, 31))
+    assert d(2024, 1, 31).add_months(1) == .Some(d(2024, 2, 29))
+    assert d(2024, 1, 31).add_months(13) == .Some(d(2025, 2, 28))
+    assert d(2024, 2, 29).add_years(1) == .Some(d(2025, 2, 28))
+    assert d(2024, 3, 31).add_months(-1) == .Some(d(2024, 2, 29))
+    assert d(2024, 1, 1).add_days(60) == .Some(d(2024, 3, 1))
+    assert d(2024, 1, 1).days_between(d(2024, 1, 1)) == 0
+    assert d(2024, 1, 1).days_between(d(2024, 3, 1)) == 60
+    assert d(2024, 1, 1).day_of_year() == 1
+    assert d(2024, 12, 31).day_of_year() == 366
+    assert Date.MIN.pred() == .None
+    assert Date.MAX.succ() == .None
+    assert Date.add_days(Date.MIN, -1) == .None
+    assert Date.add_months(Date.MIN, -1).is_none()
+    assert Date.add_months(Date.MAX, 1) == .None
+    assert d(2024, 1, 31).with_day(30) == .Some(d(2024, 1, 30))
+    assert d(2024, 2, 1).with_day(30) == .None
+    assert d(2024, 2, 10).first_of_month() == d(2024, 2, 1)
+}
+
+test "weekdays, week starts and key steps match the calendar rules" {
+    assert d(1970, 1, 1).weekday() == 4
+    assert d(2025, 8, 1).weekday() == 5
+    assert d(2023, 1, 1).weekday() == 0
+    assert d(2025, 8, 1).week_start(0) == .Some(d(2025, 7, 27))
+    assert d(2025, 8, 1).week_end(0) == .Some(d(2025, 8, 2))
+    assert d(2025, 8, 1).week_start(1) == .Some(d(2025, 7, 28))
+    assert d(2025, 8, 1).week_end(1) == .Some(d(2025, 8, 3))
+    assert d(2026, 10, 28).stepped(.Left, 0) == .Some(d(2026, 10, 27))
+    assert d(2026, 10, 28).stepped(.Right, 0) == .Some(d(2026, 10, 29))
+    assert d(2026, 10, 28).stepped(.Up, 0) == .Some(d(2026, 10, 21))
+    assert d(2026, 10, 28).stepped(.Down, 0) == .Some(d(2026, 11, 4))
+    assert d(2026, 10, 28).stepped(.Home, 1) == .Some(d(2026, 10, 26))
+    assert d(2026, 10, 28).stepped(.End, 1) == .Some(d(2026, 11, 1))
+    assert d(2026, 10, 28).stepped(.PageUp, 0) == .Some(d(2026, 9, 28))
+    assert d(2026, 10, 28).stepped(.PageDown, 0) == .Some(d(2026, 11, 28))
+    assert d(2026, 10, 28).stepped(.ShiftPageDown, 0) == .Some(d(2027, 10, 28))
+    assert d(2026, 10, 28).stepped(.Enter, 0) == .None
+    assert key_skip(.Home) == 1
+    assert key_skip(.End) == -1
+    assert key_skip(.PageUp) == -1
+}
+
+test "formatting supports valid patterns and rejects bad ones" {
+    let day = d(2025, 2, 10)
+    assert Date.format(day, "%Y/%m/%d") == .Some("2025/02/10")
+    for format in ["%Q", "%Z", "%", "%H"] {
+        assert Date.format(day, format) == .None
+        assert DateValue.range(day, day).format(format) == .None
+    }
+    let v = DateTime.new(day, TimeOfDay { hour: 9, minute: 5, second: 0 })
+    assert DateTime.format(v, "%H:%M") == .Some("09:05")
+    assert DateTime.format(v, "%I:%M %p") == .Some("09:05 AM")
+    assert DateTime.format(v, "%Y-%m-%d %H:%M:%S") == .Some("2025-02-10 09:05:00")
+    for format in ["%Q", "%Z", "%"] {
+        assert DateTime.format(v, format) == .None
+        assert DateTimeValue.single(v).format(format) == .None
+        assert DateTimeValue.range(v, v).format(format) == .None
+    }
+    assert DateValue.range(d(2025, 2, 10), d(2025, 2, 12)).format("%Y/%m/%d") == .Some("2025/02/10 - 2025/02/12")
+    assert DateValue.empty().format("%Y/%m/%d") == .None
+    assert DateValue.single(day).format("%Y/%m/%d") == .Some("2025/02/10")
+    assert DateValue.single(day).shaped(true) == .Range(.Some(day), .None)
+    assert DateValue.range(day, day).shaped(true) == DateValue.range(day, day)
+    assert DateValue.range(day, day).shaped(false) == DateValue.single(day)
+}
+
+test "times and date-times parse and show at each precision" {
+    let date = d(2026, 10, 28)
+    assert parse_time("09:30") == .Some(TimeOfDay { hour: 9, minute: 30, second: 0 })
+    assert parse_time("09:30:15") == .Some(TimeOfDay { hour: 9, minute: 30, second: 15 })
+    assert parse_time("25:00") == .None
+    assert parse_time("09:60") == .None
+    assert parse_time("9:30") == .None
+    assert parse_date_time("2026-10-28") == .Some(DateTime.new(date, TimeOfDay.MIDNIGHT))
+    assert parse_date_time("2026-10-28T09:30") == .Some(DateTime.new(date, TimeOfDay { hour: 9, minute: 30, second: 0 }))
+    assert parse_date_time("2026-10-28 09:30:15") == .Some(DateTime.new(date, TimeOfDay { hour: 9, minute: 30, second: 15 }))
+    assert parse_date_time("2026-10-28T25:00") == .None
+    assert parse_date_time("tomorrow") == .None
+    let v = DateTime.new(date, TimeOfDay { hour: 9, minute: 5, second: 0 })
+    assert date_time_text(v, .None) == "2026-10-28"
+    assert date_time_text(v, .Some(.Minute)) == "2026-10-28T09:05"
+    assert date_time_text(v, .Some(.Second)) == "2026-10-28T09:05:00"
+    assert TimeOfDay.text(v.time, .Minute) == "09:05"
+    assert TimeOfDay.text(v.time, .Second) == "09:05:00"
+    assert TimePrecision.truncate(.Minute, TimeOfDay { hour: 9, minute: 5, second: 15 }) == TimeOfDay { hour: 9, minute: 5, second: 0 }
+    assert display_format(.None, .H23) == "%Y/%m/%d"
+    assert display_format(.Some(.Minute), .H23) == "%Y/%m/%d %H:%M"
+    assert display_format(.Some(.Second), .H12) == "%Y/%m/%d %I:%M:%S %p"
+}
+
+test "range values pick, complete, restart and shape" {
+    let a = d(2025, 2, 10)
+    let b = d(2025, 2, 12)
+    let empty_range: DateValue = .Range(.None, .None)
+    let v = empty_range.picked(a)
+    assert v == .Range(.Some(a), .None)
+    assert !v.is_complete()
+    assert v.is_some()
+    let v = v.picked(b)
+    assert v == .Range(.Some(a), .Some(b))
+    assert v.is_complete()
+    assert v.is_active(a)
+    assert v.is_active(b)
+    assert v.is_in_range(d(2025, 2, 11))
+    assert !v.is_in_range(d(2025, 2, 13))
+    assert v.picked(a) == .Range(.Some(a), .None)
+    assert DateValue.range(b, a).picked(a) == .Range(.Some(a), .None)
+    assert DateValue.range(a, b).shaped(false) == DateValue.single(a)
+    assert DateValue.single(a).shaped(true) == .Range(.Some(a), .None)
+    assert DateValue.range(a, b).start() == .Some(a)
+    assert DateValue.range(a, b).end() == .Some(b)
+    assert DateValue.single(a).end() == .None
+    assert DateValue.single(a).is_single()
+    assert !DateValue.range(a, b).is_single()
+    assert DateValue.single(a).is_active(a)
+    assert !DateValue.single(a).is_in_range(a)
+    assert DateValue.empty().is_some() == false
+    assert DateValue.empty().is_complete() == false
+    // An inverted range selects nothing between its ends.
+    assert !DateValue.range(b, a).is_in_range(d(2025, 2, 11))
+}
+
+test "half ranges preview marks and complete ranges mark their ends and middle" {
+    let start = d(2026, 10, 20)
+    let reach = d(2026, 10, 23)
+    let half = DateValue.range(start, start).picked(start)
+    assert half == .Range(.Some(start), .None)
+    let m = Marks.of(half, start, .Some(reach))
+    assert m.preview == Span { start: true, end: false, middle: false }
+    assert m.selected
+    assert !m.start && !m.end && !m.middle
+    let middle = Marks.of(half, d(2026, 10, 21), .Some(reach))
+    assert middle.preview == Span { start: false, end: false, middle: true }
+    assert !middle.selected
+    let end = Marks.of(half, reach, .Some(reach))
+    assert end.preview == Span { start: false, end: true, middle: false }
+    let other = Marks.of(half, d(2026, 10, 24), .Some(reach))
+    assert other.preview == Span.none()
+    let same = Marks.of(half, start, .Some(start))
+    assert same.preview == Span { start: true, end: true, middle: false }
+    let before = Marks.of(half, start, .Some(d(2026, 10, 19)))
+    assert before.preview == Span.none()
+    let no_reach = Marks.of(half, start, .None)
+    assert no_reach.preview == Span.none()
+
+    let whole = DateValue.range(start, reach)
+    let mid = Marks.of(whole, d(2026, 10, 21), .Some(d(2026, 10, 25)))
+    assert mid.selected && mid.middle && !mid.start && !mid.end
+    assert mid.preview == Span.none()
+    let whole_start = Marks.of(whole, start, .None)
+    assert whole_start.selected && whole_start.start && !whole_start.end && !whole_start.middle
+    let one_day = Marks.of(DateValue.range(start, start), start, .None)
+    assert one_day.start && one_day.end && !one_day.middle
+    // Inverted ranges select nothing between them.
+    let inverted = DateValue.range(reach, start)
+    assert !Marks.of(inverted, start, .None).selected
+    let empty = Marks.of(DateValue.empty(), start, .Some(reach))
+    assert !empty.selected && empty.preview == Span.none()
+}
+
+test "matchers disable what they say and validate their inputs" {
+    let sunday = d(2026, 10, 25)
+    let maybe_weekend = Matcher.day_of_week([0, 6])
+    assert maybe_weekend is .Some(.DayOfWeek(_))
+    let weekend = match maybe_weekend {
+        .Some(value) => value,
+        .None => Matcher.interval(.None, .None),
+    }
+    let weekend_mask = match weekend {
+        .DayOfWeek(mask) => mask,
+        .Interval { .. } => 0u8,
+        .Range { .. } => 0u8,
+        .Custom(_) => 0u8,
+    }
+    assert weekend_mask == 0b0100_0001u8
+    assert weekend.matched(sunday)
+    assert weekend.matched(d(2026, 10, 24))
+    assert !weekend.matched(d(2026, 10, 23))
+    assert Matcher.day_of_week([7]).is_none()
+    assert Matcher.day_mask(0x80u8).is_none()
+    assert Matcher.day_mask(0x7fu8) is .Some(_)
+    let interval = Matcher.interval(.Some(d(2026, 10, 10)), .Some(d(2026, 10, 20)))
+    assert interval.matched(d(2026, 10, 9))
+    assert !interval.matched(d(2026, 10, 10))
+    assert !interval.matched(d(2026, 10, 15))
+    assert !interval.matched(d(2026, 10, 20))
+    assert interval.matched(d(2026, 10, 21))
+    let range = Matcher.range(.Some(d(2026, 10, 10)), .None)
+    assert !range.matched(d(2026, 10, 9))
+    assert range.matched(d(2026, 10, 10))
+    assert range.matched(d(2030, 1, 1))
+    let predicate: fn(Date) -> bool = day_is_tenth
+    let custom = Matcher.custom(predicate)
+    assert custom.matched(d(2026, 10, 10))
+    assert !custom.matched(d(2026, 10, 11))
+    assert Matcher.is_valid(weekend)
+    assert Matcher.is_valid(custom)
+    assert !Matcher.is_valid(.DayOfWeek(0x80u8))
+}
+
+test "month grids are whole weeks starting on the first day" {
+    let sunday_grid = weeks(d(2025, 8, 1), 0)
+    assert sunday_grid.len() == 6
+    assert sunday_grid[0][0] == d(2025, 7, 27)
+    assert sunday_grid[5][0] == d(2025, 8, 31)
+    assert sunday_grid[5][6] == d(2025, 9, 6)
+    let monday_grid = weeks(d(2025, 8, 1), 1)
+    assert monday_grid.len() == 5
+    assert monday_grid[0][0] == d(2025, 7, 28)
+    assert monday_grid[4][6] == d(2025, 8, 31)
+    assert week_count(d(2025, 8, 1), 0) == 6
+    assert week_count(d(2025, 8, 1), 1) == 5
+    let feb = weeks(d(2025, 2, 1), 1)
+    assert feb.len() >= 4 && feb.len() <= 6
+    assert month_of(d(2026, 10, 28)) == d(2026, 10, 1)
+    let first = month_of(Date.MIN)
+    let last = month_of(Date.MAX)
+    assert first == d(-262141, 1, 1)
+    assert last == d(262140, 12, 1)
+    match first.add_months(-1) {
+        .Some(previous) => assert month_of(previous) == first,
+        .None => assert false,
+    }
+    match last.add_months(1) {
+        .Some(next) => assert month_of(next) == last,
+        .None => assert false,
+    }
+    let extreme = weeks(month_of(Date.MIN), 1)
+    assert extreme.len() >= 4 && extreme.len() <= 6
+    let extreme_last = weeks(month_of(Date.MAX), 0)
+    assert extreme_last.len() >= 4 && extreme_last.len() <= 6
+}
+
+test "entries describe days, weekdays, months, years and navigation" {
+    let page = d(2026, 10, 1)
+    let entry = CalendarEntry.day(page, d(2026, 10, 5), d(2026, 10, 5))
+    assert entry.kind == .Day
+    assert entry.value == 5
+    assert entry.date == .Some(d(2026, 10, 5))
+    assert entry.year == 2026 && entry.month == 10
+    assert entry.today && !entry.outside
+    let outside = CalendarEntry.day(page, d(2026, 11, 1), d(2026, 10, 5))
+    assert outside.outside && !outside.today
+    let weekday = CalendarEntry.weekday(1, 0)
+    assert weekday.kind == .Weekday && weekday.value == 1
+    let month_item = CalendarEntry.month_item(page, 10, .Month)
+    assert month_item.kind == .Month && month_item.month == 10 && month_item.value == 10
+    let year_item = CalendarEntry.year_item(2027, .Year)
+    assert year_item.kind == .Year && year_item.year == 2027 && year_item.month == 0
+    let nav = CalendarEntry.nav(.Next)
+    assert nav.kind == .Next && nav.value == 0 && nav.year == 0
+}
+
+priv fn calendar_config() -> CalendarConfig {
+    CalendarConfig {}
+}
+
+test "calendar stop ignores stale cursors and disabled days" {
+    let today = d(2026, 10, 28)
+    let state = CalendarState.new(
+        calendar_config(),
+        .None,
+        DateValue.single(d(2026, 10, 15)),
+        today,
+    )
+    assert state.stop() == d(2026, 10, 15)
+    state.cursor = .Some(d(2026, 10, 20))
+    assert state.stop() == d(2026, 10, 20)
+
+    state.controlled = .Some(DateValue.single(d(2026, 12, 10)))
+    state.turn_to(DateValue.single(d(2026, 12, 10)))
+    assert state.stop() == d(2026, 12, 10)
+
+    state.config.disabled_matcher = .Some(Matcher.interval(.Some(d(2027, 1, 4)), .None))
+    state.page = d(2027, 1, 1)
+    state.controlled = .None
+    state.own = DateValue.empty()
+    assert state.stop() == d(2027, 1, 4)
+
+    state.config.disabled_matcher = .None
+    state.config.number_of_months = 2
+    state.controlled = .Some(DateValue.empty())
+    state.page = d(2026, 10, 1)
+    state.cursor = .Some(d(2026, 11, 15))
+    assert state.stop() == d(2026, 11, 15)
+    state.set_number_of_months(1)
+    assert state.stop() == d(2026, 10, 28)
+
+    // A disabled cursor falls back and a changing custom predicate moves the stop.
+    state.controlled = .Some(DateValue.single(d(2026, 10, 15)))
+    state.page = d(2026, 10, 1)
+    state.config.number_of_months = 1
+    state.cursor = .Some(d(2026, 10, 20))
+    assert state.stop() == d(2026, 10, 20)
+    state.config.disabled_matcher = .Some(Matcher.interval(.None, .Some(d(2026, 10, 19))))
+    assert state.stop() == d(2026, 10, 15)
+    state.config.disabled_matcher = .Some(Matcher.interval(.None, .Some(d(2026, 10, 14))))
+    assert state.stop() == d(2026, 10, 14)
+
+    state.config.disabled_matcher = .None
+    state.controlled = .Some(DateValue.empty())
+    state.cursor = .Some(d(2026, 10, 28))
+    assert state.stop() == d(2026, 10, 28)
+    let predicate: fn(Date) -> bool = day_is_twenty_eighth
+    state.config.disabled_matcher = .Some(Matcher.custom(predicate))
+    assert state.stop() == d(2026, 10, 29)
+}
+
+priv fn day_is_twenty_eighth(date: Date) -> bool {
+    date.day == 28
+}
+
+priv fn day_is_twenty_ninth(date: Date) -> bool {
+    date.day == 29
+}
+
+test "calendar picker stop and year pages respect bounds" {
+    let today = d(2026, 10, 28)
+    assert YearRange.checked(2020, 2030) == .Some(YearRange.new(2020, 2030))
+    assert YearRange.checked(2030, 2020).is_none()
+    assert YearRange.new(2020, 2030).is_valid()
+    assert !YearRange.new(2030, 2020).is_valid()
+    assert YearRange.new(2020, 2030).contains(2020)
+    assert !YearRange.new(2020, 2030).contains(2030)
+    let state = CalendarState.new(calendar_config(), .None, DateValue.empty(), today)
+    state.view = .Month
+    state.pick_cursor = .Some(2027)
+    assert state.pick_stop() == 10
+    state.pick_cursor = .Some(4)
+    assert state.pick_stop() == 4
+
+    state.view = .Year
+    state.year_page = 2016
+    state.pick_cursor = .Some(2040)
+    assert state.pick_stop() == 2026
+    state.pick_cursor = .Some(2020)
+    assert state.pick_stop() == 2020
+
+    state.pick_cursor = .None
+    state.config.year_range = .Some(YearRange.new(1990, 2010))
+    state.view = .Year
+    state.year_page = 2016
+    assert state.page_years() == YearRange.new(1990, 2010)
+    assert state.pick_stop() == 1990
+    state.year_page = 1976
+    assert state.page_years() == YearRange.new(1990, 2010)
+    state.config.year_range = .Some(YearRange.new(2020, 2050))
+    assert state.page_years() == YearRange.new(2020, 2040)
+    assert state.pick_stop() == 2026
+    assert !state.choose(2016, false)
+    assert state.view == .Year
+    assert state.page == d(2026, 10, 1)
+    assert state.choose(2030, false)
+    assert state.view == .Day
+    assert state.page == d(2030, 10, 1)
+}
+
+test "day focus movement skips disabled days and turns the page" {
+    let today = d(2026, 10, 28)
+    let state = CalendarState.new(
+        calendar_config(),
+        .None,
+        DateValue.single(d(2026, 10, 28)),
+        today,
+    )
+    state.focus_day(d(2026, 10, 28), 3)
+    assert state.focus_to == .None
+
+    // Right skips a disabled day.
+    let predicate: fn(Date) -> bool = day_is_twenty_ninth
+    state.config.disabled_matcher = .Some(Matcher.custom(predicate))
+    state.handle_day_key(.Right, false)
+    assert state.cursor == .Some(d(2026, 10, 30))
+    assert state.focus_to == .Some(d(2026, 10, 30))
+    assert state.reach == .Some(d(2026, 10, 30))
+
+    // Home and End reach the week's ends around disabled days.
+    state.config.disabled_matcher = .None
+    state.move_to(d(2026, 10, 28))
+    state.handle_day_key(.Home, false)
+    assert state.cursor == .Some(d(2026, 10, 25))
+    state.handle_day_key(.End, false)
+    assert state.cursor == .Some(d(2026, 10, 31))
+
+    // Page Down a month, Shift+Page Down a year.
+    state.move_to(d(2026, 10, 28))
+    state.handle_day_key(.PageDown, false)
+    assert state.cursor == .Some(d(2026, 11, 28))
+    state.handle_day_key(.ShiftPageDown, false)
+    assert state.cursor == .Some(d(2027, 11, 28))
+
+    // Left and Right swap in RTL.
+    state.move_to(d(2026, 10, 28))
+    state.handle_day_key(.Left, true)
+    assert state.cursor == .Some(d(2026, 10, 29))
+    state.handle_day_key(.Right, true)
+    assert state.cursor == .Some(d(2026, 10, 28))
+
+    // Moving past the shown months turns one month (or aligns the last of several).
+    state.config.number_of_months = 1
+    state.page = d(2026, 10, 1)
+    state.move_to(d(2026, 10, 31))
+    state.handle_day_key(.Right, false)
+    assert state.cursor == .Some(d(2026, 11, 1))
+    assert state.page == d(2026, 11, 1)
+    state.config.number_of_months = 2
+    state.page = d(2026, 10, 1)
+    state.move_to(d(2026, 11, 30))
+    state.handle_day_key(.Right, false)
+    assert state.cursor == .Some(d(2026, 12, 1))
+    assert state.page == d(2026, 11, 1)
+    state.handle_day_key(.Left, false)
+    assert state.cursor == .Some(d(2026, 11, 30))
+    assert state.page == d(2026, 11, 1)
+
+    // Return picks the stop day; disabled days take no pick.
+    state.config.number_of_months = 1
+    state.page = d(2026, 10, 1)
+    state.move_to(d(2026, 10, 28))
+    state.config.disabled_matcher = .Some(Matcher.range(.Some(d(2026, 11, 1)), .Some(d(2030, 1, 1))))
+    let ev = state.handle_day_key(.Enter, false)
+    assert ev == .Some(.Change(DateValue.single(d(2026, 10, 28))))
+    // Re-picking in an uncontrolled calendar commits the same value.
+    assert state.stop() == d(2026, 10, 28)
+}
+
+test "calendar picks single and range values with draft semantics" {
+    let today = d(2026, 10, 28)
+    let state = CalendarState.new(calendar_config(), .None, DateValue.empty(), today)
+    assert state.pick(d(2026, 10, 20)) == .Some(.Change(DateValue.single(d(2026, 10, 20))))
+    assert state.current_value() == DateValue.single(d(2026, 10, 20))
+    assert state.draft == .None
+
+    let config = calendar_config()
+    config.range = true
+    let ranged = CalendarState.new(config, .None, DateValue.empty(), today)
+    assert ranged.pick(d(2026, 10, 20)) == .Some(.ChangeStart(.Range(.Some(d(2026, 10, 20)), .None)))
+    assert ranged.draft == .Some(.Range(.Some(d(2026, 10, 20)), .None))
+    assert ranged.current_value() == .Range(.None, .None)
+    assert ranged.shown() == .Range(.Some(d(2026, 10, 20)), .None)
+    assert ranged.pick(d(2026, 10, 23)) == .Some(.Change(DateValue.range(d(2026, 10, 20), d(2026, 10, 23))))
+    assert ranged.draft == .None
+    assert ranged.current_value() == DateValue.range(d(2026, 10, 20), d(2026, 10, 23))
+    // An earlier day starts a new range.
+    assert ranged.pick(d(2026, 10, 21)) == .Some(.ChangeStart(.Range(.Some(d(2026, 10, 21)), .None)))
+    assert ranged.current_value() == DateValue.range(d(2026, 10, 20), d(2026, 10, 23))
+    // Disabled days are ignored.
+    ranged.config.disabled_matcher = .Some(Matcher.range(.Some(d(2026, 10, 25)), .Some(d(2030, 1, 1))))
+    assert ranged.pick(d(2026, 10, 26)) == .None
+    assert ranged.draft == .Some(.Range(.Some(d(2026, 10, 21)), .None))
+    // A controlled value update clears the draft and shows the echoed day.
+    ranged.set_controlled(.Some(DateValue.range(d(2026, 10, 21), d(2026, 10, 28))))
+    assert ranged.draft == .None
+    assert ranged.current_value() == DateValue.range(d(2026, 10, 21), d(2026, 10, 28))
+    // Picking a disabled day in a single calendar emits nothing.
+    let predicate: fn(Date) -> bool = day_is_twentieth
+    state.config.disabled_matcher = .Some(Matcher.custom(predicate))
+    assert state.pick(d(2026, 10, 20)) == .None
+}
+
+priv fn day_is_twentieth(date: Date) -> bool {
+    date.day == 20
+}
+
+test "calendar view toggles, navigation and year range alignment" {
+    let today = d(2026, 10, 28)
+    let config = calendar_config()
+    config.disabled_matcher = .None
+    let state = CalendarState.new(
+        config,
+        .None,
+        DateValue.single(d(2026, 10, 28)),
+        today,
+    )
+    assert state.view == .Day
+    assert !state.nav_disabled(true) && !state.nav_disabled(false)
+    assert state.navigate(false)
+    assert state.page == d(2026, 9, 1)
+    assert state.navigate(true)
+    assert state.page == d(2026, 10, 1)
+
+    assert state.toggle_month() == .Month
+    assert state.nav_disabled(true) && state.nav_disabled(false)
+    assert !state.navigate(true)
+    assert state.pick_stop() == 10
+    assert state.handle_pick_key(.Right, false) == false
+    state.focus_pick(10, 10)
+    assert state.handle_pick_key(.Right, false)
+    assert state.pick_cursor == .Some(11)
+    assert state.handle_pick_key(.Up, false)
+    assert state.pick_cursor == .Some(8)
+    assert state.handle_pick_key(.Home, false)
+    assert state.pick_cursor == .Some(7)
+    assert state.handle_pick_key(.End, false)
+    assert state.pick_cursor == .Some(9)
+    assert state.handle_pick_key(.Enter, false)
+    assert state.view == .Day
+    assert state.page == d(2026, 9, 1)
+    assert state.focus_to == .Some(d(2026, 9, 1))
+
+    assert state.toggle_year() == .Year
+    assert state.view == .Year
+    assert state.year_page == 2016
+    assert state.pick_stop() == 2026
+    assert state.page_years() == YearRange.new(2016, 2036)
+    state.focus_pick(2026, 10)
+    assert state.handle_pick_key(.Down, false)
+    assert state.pick_cursor == .Some(2031)
+    assert state.handle_pick_key(.PageDown, false)
+    assert state.pick_cursor == .Some(2051)
+    assert state.year_page == 2036
+    assert state.page_years() == YearRange.new(2036, 2056)
+    assert state.handle_pick_key(.PageDown, false)
+    assert state.pick_cursor == .Some(2071)
+    assert state.year_page == 2056
+    assert state.page_years() == YearRange.new(2056, 2076)
+    assert state.handle_pick_key(.PageUp, false)
+    assert state.pick_cursor == .Some(2051)
+    assert state.year_page == 2036
+    // Out-of-range years are rejected by choose.
+    state.config.year_range = .Some(YearRange.new(2020, 2035))
+    state.year_page = 2020
+    assert !state.choose(2050, false)
+    assert state.view == .Year
+    assert state.page == d(2026, 9, 1)
+    assert state.page_years() == YearRange.new(2020, 2035)
+    state.focus_pick(2034, 14)
+    assert state.handle_pick_key(.Right, false) == false
+    state.focus_pick(2030, 10)
+    assert state.handle_pick_key(.Right, false)
+    assert state.pick_cursor == .Some(2031)
+    assert state.handle_pick_key(.Enter, false)
+    assert state.view == .Day
+    assert state.page == d(2031, 9, 1)
+}
+
+test "calendar hover updates preview reach only on enabled changed days" {
+    let today = d(2026, 10, 28)
+    let config = calendar_config()
+    config.range = true
+    let state = CalendarState.new(config, .None, DateValue.empty(), today)
+    state.pick(d(2026, 10, 20))
+    state.hover(d(2026, 10, 22))
+    assert state.reach == .Some(d(2026, 10, 22))
+    state.hover(d(2026, 10, 23))
+    assert state.reach == .Some(d(2026, 10, 23))
+    state.config.disabled_matcher = .Some(Matcher.range(.Some(d(2026, 10, 25)), .Some(d(2030, 1, 1))))
+    state.hover(d(2026, 10, 26))
+    assert state.reach == .Some(d(2026, 10, 23))
+}
+
+test "date picker values show dates or dates with times" {
+    let date = d(2026, 10, 28)
+    let dt = DateTime.new(date, TimeOfDay { hour: 9, minute: 5, second: 0 })
+    assert DateTimeValue.single(dt).date() == DateValue.single(date)
+    assert DateTimeValue.range(dt, dt).date() == DateValue.range(date, date)
+    let dates = DateValue.range(date, date)
+    assert DateTimeValue.of(dates, TimeOfDay { hour: 1, minute: 30, second: 0 }, TimeOfDay { hour: 2, minute: 0, second: 0 })
+        == DateTimeValue.range(
+            DateTime.new(date, TimeOfDay { hour: 1, minute: 30, second: 0 }),
+            DateTime.new(date, TimeOfDay { hour: 2, minute: 0, second: 0 }),
+        )
+    let value = DateTimeValue.single(dt)
+    assert value.format("%Y/%m/%d %H:%M") == .Some("2026/10/28 09:05")
+    assert value.end() == .None
+    assert value.start() == .Some(dt)
+    assert value.is_complete()
+    let none = DateTimeValue.empty()
+    assert !none.is_some() && !none.is_complete()
+}
+
+test "date picker trigger opens, picks a single date and closes" {
+    let today = d(2026, 10, 28)
+    let state = DatePickerState.new(
+        DatePickerConfig.new(calendar_config()),
+        .None,
+        DateTimeValue.empty(),
+        today,
+    )
+    assert !state.is_open()
+    state.focus_trigger()
+    let opened = state.trigger_key(.Enter)
+    assert opened.len() == 1
+    assert opened[0] == .OpenChange { open: true, reason: .TriggerPress }
+    assert state.is_open()
+    assert state.calendar.focus_to == .Some(d(2026, 10, 28))
+    let picked = state.pick_day(d(2026, 10, 20))
+    assert picked.len() == 2
+    assert picked[0] == .Change(PickedDate { value: DateTimeValue.single(DateTime.new(d(2026, 10, 20), TimeOfDay.MIDNIGHT)), time_precision: .None })
+    assert picked[1] == .OpenChange { open: false, reason: .Select }
+    assert !state.is_open()
+    assert state.current_value() == DateTimeValue.single(DateTime.new(d(2026, 10, 20), TimeOfDay.MIDNIGHT))
+
+    // Toggle closed then open by press.
+    let toggled = state.trigger_press()
+    assert toggled.len() == 1
+    assert toggled[0] == .OpenChange { open: true, reason: .TriggerPress }
+    assert state.is_open()
+    state.trigger_press()
+    assert !state.is_open()
+    // Dismiss reports Cancel and asks to close.
+    state.trigger_press()
+    let dismissed = state.dismiss(.Cancel)
+    assert dismissed.len() == 2
+    assert dismissed[0] == .Cancel
+    assert dismissed[1] == .OpenChange { open: false, reason: .Cancel }
+    // Disabled picker never opens or reports a change.
+    state.set_disabled(true)
+    assert state.trigger_press().is_empty()
+    assert state.pick_day(d(2026, 10, 21)).is_empty()
+}
+
+test "date picker range start stays open and completes with times" {
+    let today = d(2026, 10, 28)
+    let config = calendar_config()
+    config.range = true
+    let state = DatePickerState.new(
+        DatePickerConfig.new(config),
+        .None,
+        DateTimeValue.empty(),
+        today,
+    )
+    state.trigger_press()
+    let first = state.pick_day(d(2026, 10, 20))
+    assert first.len() == 1
+    assert first[0] == .ChangeStart(PickedDate {
+        value: .Range(
+            .Some(DateTime.new(d(2026, 10, 20), TimeOfDay.MIDNIGHT)),
+            .None,
+        ),
+        time_precision: .None,
+    })
+    assert state.is_open()
+    assert state.current_value() == DateTimeValue.empty()
+    assert state.calendar.draft == .Some(DateValue.range(d(2026, 10, 20), d(2026, 10, 20)).picked(d(2026, 10, 20)))
+    let second = state.pick_day(d(2026, 10, 23))
+    assert second.len() == 2
+    assert second[0] == .Change(PickedDate {
+        value: DateTimeValue.range(
+            DateTime.new(d(2026, 10, 20), TimeOfDay.MIDNIGHT),
+            DateTime.new(d(2026, 10, 23), TimeOfDay.MIDNIGHT),
+        ),
+        time_precision: .None,
+    })
+    assert second[1] == .OpenChange { open: false, reason: .Select }
+    assert !state.is_open()
+    assert state.current_value() == DateTimeValue.range(
+        DateTime.new(d(2026, 10, 20), TimeOfDay.MIDNIGHT),
+        DateTime.new(d(2026, 10, 23), TimeOfDay.MIDNIGHT),
+    )
+}
+
+test "date picker time precision keeps the desktop popup open and closes on repeat" {
+    let today = d(2026, 10, 28)
+    let config = calendar_config()
+    config.range = false
+    let picker = DatePickerConfig.new(config)
+    picker.time_precision = .Some(.Minute)
+    picker.default_time = .Some(TimeOfDay { hour: 9, minute: 0, second: 0 })
+    let state = DatePickerState.new(picker, .None, DateTimeValue.empty(), today)
+    assert state.edits_time()
+    state.trigger_press()
+    let picked = state.pick_day(d(2026, 10, 20))
+    assert picked.len() == 1
+    assert picked[0] == .Change(PickedDate {
+        value: DateTimeValue.single(DateTime.new(d(2026, 10, 20), TimeOfDay { hour: 9, minute: 0, second: 0 })),
+        time_precision: .Some(.Minute),
+    })
+    assert state.is_open()
+    // A repeat press of the selected day closes without reporting a change.
+    let repeat = state.pick_day(d(2026, 10, 20))
+    assert repeat.len() == 1
+    assert repeat[0] == .OpenChange { open: false, reason: .Select }
+    assert !state.is_open()
+    // Editing the time reports a change when a date is complete.
+    state.trigger_press()
+    let time_events = state.select_time(TimeOfDay { hour: 10, minute: 30, second: 0 })
+    assert time_events.len() == 1
+    assert time_events[0] == .Change(PickedDate {
+        value: DateTimeValue.single(DateTime.new(d(2026, 10, 20), TimeOfDay { hour: 10, minute: 30, second: 0 })),
+        time_precision: .Some(.Minute),
+    })
+    assert state.times() == (TimeOfDay { hour: 10, minute: 30, second: 0 }, TimeOfDay { hour: 10, minute: 30, second: 0 })
+
+    // In a sheet a tap still picks and closes.
+    let sheet_config = picker
+    sheet_config.sheet = true
+    let sheet = DatePickerState.new(sheet_config, .None, DateTimeValue.empty(), today)
+    sheet.trigger_press()
+    let tap = sheet.pick_day(d(2026, 10, 20))
+    assert tap.len() == 2
+    assert tap[1] == .OpenChange { open: false, reason: .Select }
+    assert !sheet.is_open()
+}
+
+test "date picker presets, clearing and controlled state follow the props" {
+    let today = d(2026, 10, 28)
+    let picker = DatePickerConfig.new(calendar_config())
+    picker.cleanable = true
+    let first = DateTimeValue.single(DateTime.new(d(2026, 10, 20), TimeOfDay.MIDNIGHT))
+    let state = DatePickerState.new(picker, .None, first, today)
+    state.trigger_press()
+    let preset = DateTimeValue.single(DateTime.new(d(2026, 10, 28), TimeOfDay { hour: 8, minute: 15, second: 0 }))
+    let events = state.select_preset(preset)
+    assert events.len() == 2
+    assert events[0] == .Change(PickedDate { value: preset, time_precision: .None })
+    assert events[1] == .OpenChange { open: false, reason: .Select }
+    assert !state.is_open()
+    assert state.current_value() == preset
+
+    // Clear reports a change to none and closes.
+    state.trigger_press()
+    let cleared = state.clear()
+    assert cleared.len() == 2
+    assert cleared[0] == .Change(PickedDate { value: DateTimeValue.empty(), time_precision: .None })
+    assert cleared[1] == .OpenChange { open: false, reason: .Select }
+    assert !state.current_value().is_some()
+    // Clearing an empty value reports nothing.
+    assert state.clear().is_empty()
+    // Delete on a closed, cleanable trigger clears; then nothing to clear.
+    state.set_controlled_value(.None)
+    state.own_value = first
+    state.focus_trigger()
+    let deleted = state.trigger_key(.Delete)
+    assert deleted.len() == 1
+    assert deleted[0] == .Change(PickedDate { value: DateTimeValue.empty(), time_precision: .None })
+    assert state.trigger_key(.Delete).is_empty()
+
+    // Controlled value and open do not follow the user until the app sets them.
+    let controlled_picker = DatePickerConfig.new(calendar_config())
+    controlled_picker.open = .Some(false)
+    let start = DateTimeValue.single(DateTime.new(d(2026, 10, 10), TimeOfDay.MIDNIGHT))
+    let controlled = DatePickerState.new(controlled_picker, .Some(start), DateTimeValue.empty(), today)
+    let req = controlled.trigger_press()
+    assert req.len() == 1
+    assert req[0] == .OpenChange { open: true, reason: .TriggerPress }
+    assert !controlled.is_open()
+    // A repeated request before the app answers is deduplicated.
+    assert controlled.trigger_press().is_empty()
+    controlled.set_open_controlled(.Some(true))
+    assert controlled.is_open()
+    let picked = controlled.pick_day(d(2026, 10, 12))
+    assert picked.len() == 2
+    assert picked[1] == .OpenChange { open: false, reason: .Select }
+    assert controlled.is_open()
+    // The value stays the controller's until set.
+    assert controlled.current_value() == start
+    let next = DateTimeValue.single(DateTime.new(d(2026, 10, 12), TimeOfDay.MIDNIGHT))
+    controlled.set_controlled_value(.Some(next))
+    assert controlled.current_value() == next
+    controlled.set_open_controlled(.Some(false))
+    assert !controlled.is_open()
+    assert controlled.take_closed_by() == .Some(.Select)
+}
+
+test "date picker trigger text uses the display format and precision" {
+    let today = d(2026, 10, 28)
+    let picker = DatePickerConfig.new(calendar_config())
+    picker.time_precision = .Some(.Minute)
+    let value = DateTimeValue.single(DateTime.new(d(2026, 10, 28), TimeOfDay { hour: 9, minute: 5, second: 0 }))
+    let state = DatePickerState.new(picker, .Some(value), DateTimeValue.empty(), today)
+    assert state.trigger_text("", .H23) == .Some("2026/10/28 09:05")
+    assert state.trigger_text("%Y-%m-%d", .H23) == .Some("2026-10-28")
+    assert state.trigger_text("%Q", .H23) == .None
+    // Default time fills a date lacking one.
+    let no_time_picker = DatePickerConfig {
+        calendar: calendar_config(),
+        disabled: false,
+        open: .None,
+        default_open: false,
+        cleanable: false,
+        time_precision: .Some(.Minute),
+        default_time: .Some(TimeOfDay { hour: 7, minute: 45, second: 0 }),
+        sheet: false,
+    }
+    let empty = DatePickerState.new(no_time_picker, .None, DateTimeValue.empty(), today)
+    let picked = empty.pick_day(d(2026, 10, 28))
+    assert picked.len() == 1
+    assert picked[0] == .Change(PickedDate {
+        value: DateTimeValue.single(DateTime.new(d(2026, 10, 28), TimeOfDay { hour: 7, minute: 45, second: 0 })),
+        time_precision: .Some(.Minute),
+    })
+}
+
+priv fn d(year: i32, month: u32, day: u32) -> Date {
+    let parsed = Date.from_ymd(year, month, day)
+    match parsed {
+        .Some(value) => value,
+        .None => Date.EPOCH,
+    }
+}

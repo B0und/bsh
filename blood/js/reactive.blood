@@ -1,0 +1,2010 @@
+/// Native reactive graph for JavaScript surfaces. All persistent state is
+/// reachable from the per-context STATE object or captured by Native.function
+/// values; bridge references never escape a host call.
+namespace bsh.js
+
+const RX_NONE: u32 = 4294967295
+const RX_DISPOSED: u32 = 4294967293
+const RX_MAX_RUNS: u64 = 1000000
+const RX_MAX_STREAK: u32 = 10000
+const RX_KEY: str = "__bsh_reactive_graph"
+
+const RX_SIGNAL: u32 = 0
+const RX_MEMO: u32 = 1
+const RX_EFFECT: u32 = 2
+const RX_USER_EFFECT: u32 = 3
+const RX_ROOT: u32 = 4
+const RX_FREE: u32 = 5
+
+const RX_CLEAN: u32 = 0
+const RX_STALE: u32 = 1
+const RX_PENDING: u32 = 2
+
+const RX_EQ_DEFAULT: u32 = 0
+const RX_EQ_NEVER: u32 = 1
+const RX_EQ_CUSTOM: u32 = 2
+
+const RX_OP_READ: u32 = 1
+const RX_OP_SIGNAL_SET: u32 = 2
+const RX_OP_SIGNAL_UPDATE: u32 = 3
+const RX_OP_EFFECT_RUN: u32 = 4
+const RX_OP_LINKED_SOURCE: u32 = 5
+const RX_OP_LINKED_VALUE: u32 = 6
+const RX_OP_LINKED_SET: u32 = 7
+const RX_OP_LINKED_UPDATE: u32 = 8
+const RX_OP_CONTEXT_CALL: u32 = 9
+const RX_OP_PROVIDER_RUN: u32 = 10
+const RX_OP_CHILDREN_READ: u32 = 11
+const RX_OP_CHILDREN_RUN: u32 = 12
+const RX_OP_EXPORT_SIGNAL: u32 = 20
+const RX_OP_EXPORT_COMPUTED: u32 = 21
+const RX_OP_EXPORT_LINKED: u32 = 22
+const RX_OP_EXPORT_EFFECT: u32 = 23
+const RX_OP_EXPORT_BATCH: u32 = 24
+const RX_OP_EXPORT_UNTRACKED: u32 = 25
+const RX_OP_EXPORT_CLEANUP: u32 = 26
+const RX_OP_EXPORT_CONTEXT: u32 = 27
+const RX_OP_EXPORT_CONTEXT_PROVIDER: u32 = 28
+
+// --- Small JS value helpers ------------------------------------------------
+
+priv fn rx_get_num(cx: Cx, obj: u32, key: str) -> u32 needs { Native } {
+    if obj == 0 {
+        return 0
+    }
+    Native.numeric(cx, Cx.get(cx, obj, key)).to_u32()
+}
+
+priv fn rx_get_u64(cx: Cx, obj: u32, key: str) -> u64 needs { Native } {
+    if obj == 0 {
+        return 0
+    }
+    Native.numeric(cx, Cx.get(cx, obj, key)).to_u64()
+}
+
+priv fn rx_get_flag(cx: Cx, obj: u32, key: str) -> bool needs { Native } {
+    if obj == 0 {
+        return false
+    }
+    Native.truthy(cx, Cx.get(cx, obj, key)) != 0
+}
+
+priv fn rx_set_num(cx: Cx, obj: u32, key: str, n: u32) needs { Native } {
+    Cx.set(cx, obj, key, Cx.num(cx, n))
+}
+
+priv fn rx_set_u64(cx: Cx, obj: u32, key: str, n: u64) needs { Native } {
+    Cx.set(cx, obj, key, Native.number(cx, n.to_f64()))
+}
+
+priv fn rx_set_flag(cx: Cx, obj: u32, key: str, b: bool) needs { Native } {
+    Cx.set(cx, obj, key, Cx.flag(cx, b))
+}
+
+priv fn rx_list_value(cx: Cx, list: u32, i: u32) -> u32 needs { Native } {
+    Native.numeric(cx, Native.at(cx, list, i)).to_u32()
+}
+
+priv fn rx_list_pop(cx: Cx, list: u32) -> u32 needs { Native } {
+    let len = Native.length(cx, list)
+    if len == 0 {
+        return UNDEFINED
+    }
+    let v = Native.at(cx, list, len - 1)
+    Native.truncate(cx, list, len - 1)
+    v
+}
+
+priv fn rx_list_remove_id(cx: Cx, list: u32, id: u32) needs { Native } {
+    let len = Native.length(cx, list)
+    let i = 0
+    while i < len {
+        let v = rx_list_value(cx, list, i)
+        if v == id {
+            let last = len - 1
+            if i != last {
+                Native.put(cx, list, i, Native.at(cx, list, last))
+            }
+            Native.truncate(cx, list, last)
+            return
+        }
+        i += 1
+    }
+}
+
+// --- Graph state -----------------------------------------------------------
+
+priv fn rx_new_node(cx: Cx, kind: u32, gen: u32) -> u32 needs { Native } {
+    let n = Native.object(cx)
+    Cx.set(cx, n, "k", Cx.num(cx, kind))
+    Cx.set(cx, n, "gen", Cx.num(cx, gen))
+    Cx.set(cx, n, "state", Cx.num(cx, RX_CLEAN))
+    Cx.set(cx, n, "value", UNDEFINED)
+    Cx.set(cx, n, "func", UNDEFINED)
+    Cx.set(cx, n, "eqk", Cx.num(cx, RX_EQ_DEFAULT))
+    Cx.set(cx, n, "eq", UNDEFINED)
+    rx_set_u64(cx, n, "ua", 0)
+    Cx.set(cx, n, "failed", Cx.num(cx, 0))
+    rx_set_u64(cx, n, "lr", 0)
+    Cx.set(cx, n, "orphan", Cx.num(cx, 0))
+    Cx.set(cx, n, "parked", Cx.num(cx, 0))
+    Cx.set(cx, n, "oid", Cx.num(cx, RX_NONE))
+    Cx.set(cx, n, "ogen", Cx.num(cx, 0))
+    Cx.set(cx, n, "handle", Cx.num(cx, 0))
+    Cx.set(cx, n, "disposed", Cx.num(cx, 0))
+    Cx.set(cx, n, "src", Native.list(cx))
+    Cx.set(cx, n, "obs", Native.list(cx))
+    Cx.set(cx, n, "own", Native.list(cx))
+    Cx.set(cx, n, "cl", Native.list(cx))
+    Cx.set(cx, n, "ctx", UNDEFINED)
+    n
+}
+
+priv fn rx_ensure_graph(cx: Cx) -> u32 needs { Native } {
+    let g = Cx.get(cx, STATE, RX_KEY)
+    if g != 0 && Cx.kind(cx, g) == .Object {
+        return g
+    }
+    let g = Native.object(cx)
+    let nodes = Native.list(cx)
+    Cx.push(cx, nodes, UNDEFINED)
+    Cx.set(cx, g, "nodes", nodes)
+    Cx.set(cx, g, "updates", UNDEFINED)
+    Cx.set(cx, g, "effects", UNDEFINED)
+    Cx.set(cx, g, "owner", Cx.num(cx, RX_NONE))
+    Cx.set(cx, g, "listener", Cx.num(cx, RX_NONE))
+    Cx.set(cx, g, "running", Cx.num(cx, RX_NONE))
+    rx_set_u64(cx, g, "exec", 1)
+    rx_set_u64(cx, g, "runs", 0)
+    rx_set_u64(cx, g, "run_seq", 0)
+    Cx.set(cx, g, "run_node", Cx.num(cx, RX_NONE))
+    Cx.set(cx, g, "run_streak", Cx.num(cx, 0))
+    Cx.set(cx, g, "haserr", Cx.num(cx, 0))
+    Cx.set(cx, g, "err", UNDEFINED)
+    Cx.set(cx, g, "flushable", Cx.num(cx, 0))
+    Cx.set(cx, STATE, RX_KEY, g)
+    g
+}
+
+priv fn rx_graph_num(cx: Cx, g: u32, key: str) -> u32 needs { Native } {
+    rx_get_num(cx, g, key)
+}
+
+priv fn rx_graph_set_num(cx: Cx, g: u32, key: str, n: u32) needs { Native } {
+    rx_set_num(cx, g, key, n)
+}
+
+priv fn rx_graph_u64(cx: Cx, g: u32, key: str) -> u64 needs { Native } {
+    rx_get_u64(cx, g, key)
+}
+
+priv fn rx_graph_set_u64(cx: Cx, g: u32, key: str, n: u64) needs { Native } {
+    rx_set_u64(cx, g, key, n)
+}
+
+priv fn rx_node_at(cx: Cx, g: u32, id: u32) -> u32 needs { Native } {
+    let nodes = Cx.get(cx, g, "nodes")
+    let len = Native.length(cx, nodes)
+    if id >= len {
+        return UNDEFINED
+    }
+    Native.at(cx, nodes, id)
+}
+
+priv fn rx_node_num(cx: Cx, node: u32, key: str) -> u32 needs { Native } {
+    rx_get_num(cx, node, key)
+}
+
+priv fn rx_node_set_num(cx: Cx, node: u32, key: str, n: u32) needs { Native } {
+    rx_set_num(cx, node, key, n)
+}
+
+priv fn rx_node_u64(cx: Cx, node: u32, key: str) -> u64 needs { Native } {
+    rx_get_u64(cx, node, key)
+}
+
+priv fn rx_node_set_u64(cx: Cx, node: u32, key: str, n: u64) needs { Native } {
+    rx_set_u64(cx, node, key, n)
+}
+
+priv fn rx_alloc_node(cx: Cx, g: u32, kind: u32) -> u32 needs { Native } {
+    // Node ids are stable logical handles: 0 is reserved as "no owner" by
+    // the Blood surface, and disposed slots are never reused under an old id.
+    let nodes = Cx.get(cx, g, "nodes")
+    let id = Native.length(cx, nodes)
+    Cx.push(cx, nodes, rx_new_node(cx, kind, 1))
+    id
+}
+
+priv fn rx_node_live(cx: Cx, node: u32) -> bool needs { Native } {
+    if node == 0 {
+        return false
+    }
+    rx_node_num(cx, node, "k") != RX_FREE && rx_node_num(cx, node, "disposed") == 0
+}
+
+priv fn rx_node_is_computation(cx: Cx, node: u32) -> bool needs { Native } {
+    let k = rx_node_num(cx, node, "k")
+    k == RX_MEMO || k == RX_EFFECT || k == RX_USER_EFFECT
+}
+
+priv fn rx_has_slot(cx: Cx, g: u32, id: u32, gen: u32) -> bool needs { Native } {
+    if id >= RX_DISPOSED {
+        return false
+    }
+    let node = rx_node_at(cx, g, id)
+    if node == 0 {
+        return false
+    }
+    rx_node_num(cx, node, "k") != RX_FREE && rx_node_num(cx, node, "gen") == gen
+}
+
+priv fn rx_live_slot(cx: Cx, g: u32, id: u32, gen: u32) -> bool needs { Native } {
+    if !rx_has_slot(cx, g, id, gen) {
+        return false
+    }
+    let node = rx_node_at(cx, g, id)
+    rx_node_num(cx, node, "disposed") == 0
+}
+
+priv fn rx_make_handle(cx: Cx, id: u32, gen: u32) -> u32 needs { Native } {
+    let h = Native.list(cx)
+    Cx.push(cx, h, Cx.num(cx, id))
+    Cx.push(cx, h, Cx.num(cx, gen))
+    h
+}
+
+priv fn rx_handle_parts(cx: Cx, h: u32) -> (u32, u32) needs { Native } {
+    if h == 0 || Cx.kind(cx, h) != .Array {
+        return (RX_NONE, 0)
+    }
+    let id = Native.numeric(cx, Native.at(cx, h, 0)).to_u32()
+    let gen = Native.numeric(cx, Native.at(cx, h, 1)).to_u32()
+    (id, gen)
+}
+
+// --- Context frames and owners --------------------------------------------
+
+priv fn rx_find_frame(cx: Cx, frame: u32, key: u32) -> u32 needs { Native } {
+    let f = frame
+    while f != 0 && Cx.kind(cx, f) == .Object {
+        let k = Cx.get(cx, f, "k")
+        if Native.equal(cx, k, key) != 0 {
+            return f
+        }
+        f = Cx.get(cx, f, "p")
+    }
+    0
+}
+
+priv fn rx_provide(cx: Cx, g: u32, key: u32, value: u32) needs { Native } {
+    let owner_id = rx_graph_num(cx, g, "owner")
+    if owner_id >= RX_DISPOSED {
+        return
+    }
+    let owner = rx_node_at(cx, g, owner_id)
+    if owner == 0 || !rx_node_live(cx, owner) {
+        return
+    }
+    let parent = Cx.get(cx, owner, "ctx")
+    let frame = Native.object(cx)
+    Cx.set(cx, frame, "k", key)
+    Cx.set(cx, frame, "v", value)
+    Cx.set(cx, frame, "p", parent)
+    Cx.set(cx, owner, "ctx", frame)
+}
+
+priv fn rx_save_node(cx: Cx, g: u32, id: u32) -> (u32, u32, u64) needs { Native } {
+    if id >= RX_DISPOSED {
+        return (id, 0, 0)
+    }
+    let node = rx_node_at(cx, g, id)
+    if node == 0 {
+        return (id, 0, 0)
+    }
+    (id, rx_node_num(cx, node, "gen"), rx_node_u64(cx, node, "lr"))
+}
+
+priv fn rx_kept(cx: Cx, g: u32, id: u32, gen: u32, lr: u64, gone: u32) -> u32 needs { Native } {
+    if id >= RX_DISPOSED {
+        return id
+    }
+    let node = rx_node_at(cx, g, id)
+    if node == 0 {
+        return gone
+    }
+    if rx_node_num(cx, node, "k") == RX_FREE
+        || rx_node_num(cx, node, "disposed") != 0
+        || rx_node_num(cx, node, "gen") != gen
+        || rx_node_u64(cx, node, "lr") != lr
+    {
+        return gone
+    }
+    id
+}
+
+priv fn rx_enter_owner(cx: Cx, g: u32, id: u32) -> (u32, u32, u64) needs { Native } {
+    let cur = rx_graph_num(cx, g, "owner")
+    let (sid, sgen, slr) = rx_save_node(cx, g, cur)
+    let next = id
+    if id < RX_DISPOSED {
+        let n = rx_node_at(cx, g, id)
+        if n == 0 || !rx_node_live(cx, n) {
+            next = RX_NONE
+        }
+    }
+    rx_graph_set_num(cx, g, "owner", next)
+    (sid, sgen, slr)
+}
+
+priv fn rx_leave_owner(cx: Cx, g: u32, id: u32, gen: u32, lr: u64) needs { Native } {
+    rx_graph_set_num(cx, g, "owner", rx_kept(cx, g, id, gen, lr, RX_DISPOSED))
+}
+
+priv fn rx_enter_listener(cx: Cx, g: u32, id: u32) -> (u32, u32, u64) needs { Native } {
+    let cur = rx_graph_num(cx, g, "listener")
+    let (sid, sgen, slr) = rx_save_node(cx, g, cur)
+    rx_graph_set_num(cx, g, "listener", id)
+    (sid, sgen, slr)
+}
+
+priv fn rx_leave_listener(cx: Cx, g: u32, id: u32, gen: u32, lr: u64) needs { Native } {
+    rx_graph_set_num(cx, g, "listener", rx_kept(cx, g, id, gen, lr, RX_NONE))
+}
+
+priv fn rx_owner_of(cx: Cx, g: u32, id: u32) -> u32 needs { Native } {
+    let node = rx_node_at(cx, g, id)
+    if node == 0 || rx_node_num(cx, node, "k") == RX_FREE {
+        return RX_NONE
+    }
+    let owner = rx_node_num(cx, node, "oid")
+    if owner >= RX_DISPOSED {
+        return owner
+    }
+    let ogen = rx_node_num(cx, node, "ogen")
+    if rx_has_slot(cx, g, owner, ogen) {
+        return owner
+    }
+    RX_NONE
+}
+
+// --- Errors and host calls -------------------------------------------------
+
+priv fn rx_keep_error(cx: Cx, g: u32, err: u32) needs { Native } {
+    if !rx_get_flag(cx, g, "haserr") {
+        Cx.set(cx, g, "err", err)
+        rx_set_flag(cx, g, "haserr", true)
+    }
+}
+
+priv fn rx_take_error(cx: Cx, g: u32) -> u32 needs { Native } {
+    if !rx_get_flag(cx, g, "haserr") {
+        return UNDEFINED
+    }
+    rx_set_flag(cx, g, "haserr", false)
+    let err = Cx.get(cx, g, "err")
+    Cx.set(cx, g, "err", UNDEFINED)
+    err
+}
+
+priv fn rx_call_graph(cx: Cx, g: u32, f: u32, args: [u32]) -> Option<u32> needs { Native } {
+    let r = Native.call(cx, f, UNDEFINED, args)
+    if Native.failed(cx) != 0 {
+        let err = Native.error(cx)
+        rx_keep_error(cx, g, err)
+        return .None
+    }
+    .Some(r)
+}
+
+priv fn rx_in_round(cx: Cx, g: u32) -> bool needs { Native } {
+    Cx.get(cx, g, "updates") != 0
+}
+
+priv fn rx_reset_runs(cx: Cx, g: u32) needs { Native } {
+    let runs = rx_graph_u64(cx, g, "runs")
+    if runs > RX_MAX_RUNS {
+        let nodes = Cx.get(cx, g, "nodes")
+        let len = Native.length(cx, nodes)
+        let i = 0
+        while i < len {
+            let n = Native.at(cx, nodes, i)
+            if rx_node_live(cx, n)
+                && rx_node_is_computation(cx, n)
+                && rx_node_num(cx, n, "state") != RX_CLEAN
+            {
+                rx_node_set_num(cx, n, "orphan", 1)
+            }
+            i += 1
+        }
+    }
+    rx_graph_set_u64(cx, g, "runs", 0)
+    rx_graph_set_num(cx, g, "run_node", RX_NONE)
+    rx_graph_set_num(cx, g, "run_streak", 0)
+}
+
+priv fn rx_finish_result(cx: Cx, g: u32, value: u32) -> u32 needs { Native } {
+    if rx_in_round(cx, g) {
+        return value
+    }
+    rx_reset_runs(cx, g)
+    if rx_get_flag(cx, g, "haserr") {
+        let err = rx_take_error(cx, g)
+        let _ = Native.rethrow(cx, err)
+        return EXCEPTION
+    }
+    value
+}
+
+priv fn rx_finish_void(cx: Cx, g: u32) needs { Native } {
+    let _ = rx_finish_result(cx, g, UNDEFINED)
+}
+
+// --- Tracked dependencies --------------------------------------------------
+
+priv fn rx_track(cx: Cx, g: u32, source_id: u32) needs { Native } {
+    let l = rx_graph_num(cx, g, "listener")
+    if l >= RX_DISPOSED {
+        return
+    }
+    let listener = rx_node_at(cx, g, l)
+    if listener == 0 || !rx_node_live(cx, listener) || !rx_node_is_computation(cx, listener) {
+        return
+    }
+    let srcs = Cx.get(cx, listener, "src")
+    let len = Native.length(cx, srcs)
+    if len > 0 && rx_list_value(cx, srcs, len - 1) == source_id {
+        return
+    }
+    Cx.push(cx, srcs, Cx.num(cx, source_id))
+    let source = rx_node_at(cx, g, source_id)
+    if source != 0 {
+        let obs = Cx.get(cx, source, "obs")
+        Cx.push(cx, obs, Cx.num(cx, l))
+    }
+}
+
+priv fn rx_unlink_sources(cx: Cx, g: u32, id: u32) needs { Native } {
+    let node = rx_node_at(cx, g, id)
+    if node == 0 {
+        return
+    }
+    let srcs = Cx.get(cx, node, "src")
+    while Native.length(cx, srcs) > 0 {
+        let sv = rx_list_pop(cx, srcs)
+        let sid = Native.numeric(cx, sv).to_u32()
+        let source = rx_node_at(cx, g, sid)
+        if source != 0 {
+            rx_list_remove_id(cx, Cx.get(cx, source, "obs"), id)
+        }
+    }
+}
+
+priv fn rx_unlink_observers(cx: Cx, g: u32, id: u32) needs { Native } {
+    let node = rx_node_at(cx, g, id)
+    if node == 0 {
+        return
+    }
+    let obs = Cx.get(cx, node, "obs")
+    while Native.length(cx, obs) > 0 {
+        let ov = rx_list_pop(cx, obs)
+        let oid = Native.numeric(cx, ov).to_u32()
+        let observer = rx_node_at(cx, g, oid)
+        if observer != 0 {
+            rx_list_remove_id(cx, Cx.get(cx, observer, "src"), id)
+        }
+    }
+}
+
+// --- Equality and signals --------------------------------------------------
+
+priv fn rx_equals_option(cx: Cx, options: u32) -> (u32, u32) needs { Native } {
+    if options == 0 || Cx.kind(cx, options) != .Object {
+        return (RX_EQ_DEFAULT, UNDEFINED)
+    }
+    let e = Cx.get(cx, options, "equals")
+    if Native.failed(cx) != 0 {
+        return (RX_EQ_DEFAULT, UNDEFINED)
+    }
+    let ek = Cx.kind(cx, e)
+    if ek == .Function {
+        return (RX_EQ_CUSTOM, e)
+    }
+    if ek == .Bool && Native.truthy(cx, e) == 0 {
+        return (RX_EQ_NEVER, UNDEFINED)
+    }
+    (RX_EQ_DEFAULT, UNDEFINED)
+}
+
+priv fn rx_changed(cx: Cx, g: u32, id: u32, next: u32) -> bool needs { Native } {
+    let mark = Native.mark(cx)
+    defer Native.release(cx, mark)
+    let node = rx_node_at(cx, g, id)
+    if node == 0 || rx_node_num(cx, node, "k") == RX_FREE {
+        return false
+    }
+    let eqk = rx_node_num(cx, node, "eqk")
+    if eqk == RX_EQ_NEVER {
+        return true
+    }
+    if eqk == RX_EQ_CUSTOM {
+        let eq = Cx.get(cx, node, "eq")
+        let prev = Cx.get(cx, node, "value")
+        let gen = rx_node_num(cx, node, "gen")
+        let args: [u32] = [prev, next]
+        let compared = rx_call_graph(cx, g, eq, args)
+        if compared is .Some(same) {
+            let changed = Native.truthy(cx, same) == 0
+            return changed && rx_live_slot(cx, g, id, gen)
+        }
+        return rx_live_slot(cx, g, id, gen)
+    }
+    let prev = Cx.get(cx, node, "value")
+    Native.equal(cx, prev, next) == 0
+}
+
+priv fn rx_create_signal_core(cx: Cx, g: u32, value: u32, options: u32) -> u32 needs { Native } {
+    let (eqk, eqfn) = rx_equals_option(cx, options)
+    if Native.failed(cx) != 0 {
+        return RX_NONE
+    }
+    let id = rx_alloc_node(cx, g, RX_SIGNAL)
+    let node = rx_node_at(cx, g, id)
+    Cx.set(cx, node, "value", value)
+    Cx.set(cx, node, "eqk", Cx.num(cx, eqk))
+    Cx.set(cx, node, "eq", eqfn)
+    Cx.set(cx, node, "handle", Cx.num(cx, 1))
+    id
+}
+
+priv fn rx_make_read_function(cx: Cx, id: u32, gen: u32) -> u32 needs { Native } {
+    let h = rx_make_handle(cx, id, gen)
+    Native.function(cx, RX_OP_READ, h)
+}
+
+priv fn rx_make_signal_function(cx: Cx, id: u32, gen: u32) -> u32 needs { Native } {
+    let h = rx_make_handle(cx, id, gen)
+    let read = Native.function(cx, RX_OP_READ, h)
+    let set = Native.function(cx, RX_OP_SIGNAL_SET, h)
+    let update = Native.function(cx, RX_OP_SIGNAL_UPDATE, h)
+    Cx.set(cx, read, "set", set)
+    Cx.set(cx, read, "update", update)
+    read
+}
+
+priv fn rx_queue(cx: Cx, g: u32, key: str, id: u32) needs { Native } {
+    let q = Cx.get(cx, g, key)
+    if q == 0 {
+        let list = Native.list(cx)
+        Cx.set(cx, g, key, list)
+        Cx.push(cx, list, Cx.num(cx, id))
+    } else {
+        Cx.push(cx, q, Cx.num(cx, id))
+    }
+}
+
+priv fn rx_notify_observers(cx: Cx, g: u32, id: u32) needs { Native } {
+    let node = rx_node_at(cx, g, id)
+    if node == 0 {
+        return
+    }
+    let obs = Cx.get(cx, node, "obs")
+    let i = 0
+    while i < Native.length(cx, obs) {
+        let o = rx_list_value(cx, obs, i)
+        i += 1
+        let on = rx_node_at(cx, g, o)
+        if on == 0 || !rx_node_live(cx, on) {
+            continue
+        }
+        let state = rx_node_num(cx, on, "state")
+        let clean = state == RX_CLEAN
+        let orphaned = !clean && rx_node_num(cx, on, "orphan") != 0
+        let kind = rx_node_num(cx, on, "k")
+        let observed = Native.length(cx, Cx.get(cx, on, "obs")) > 0
+        if clean || orphaned {
+            if kind == RX_MEMO {
+                rx_queue(cx, g, "updates", o)
+            } else {
+                rx_queue(cx, g, "effects", o)
+            }
+            if orphaned {
+                rx_node_set_num(cx, on, "orphan", 0)
+            }
+            if observed {
+                rx_mark_downstream(cx, g, o)
+            }
+        }
+        rx_node_set_num(cx, on, "state", RX_STALE)
+    }
+}
+
+priv fn rx_mark_downstream(cx: Cx, g: u32, id: u32) needs { Native } {
+    let node = rx_node_at(cx, g, id)
+    if node == 0 {
+        return
+    }
+    let obs = Cx.get(cx, node, "obs")
+    let i = 0
+    while i < Native.length(cx, obs) {
+        let o = rx_list_value(cx, obs, i)
+        i += 1
+        let on = rx_node_at(cx, g, o)
+        if on == 0 || !rx_node_live(cx, on) {
+            continue
+        }
+        let state = rx_node_num(cx, on, "state")
+        let clean = state == RX_CLEAN
+        let orphaned = !clean && rx_node_num(cx, on, "orphan") != 0
+        let kind = rx_node_num(cx, on, "k")
+        let observed = Native.length(cx, Cx.get(cx, on, "obs")) > 0
+        if clean || orphaned {
+            if clean {
+                rx_node_set_num(cx, on, "state", RX_PENDING)
+            }
+            if kind == RX_MEMO {
+                rx_queue(cx, g, "updates", o)
+            } else {
+                rx_queue(cx, g, "effects", o)
+            }
+            if orphaned {
+                rx_node_set_num(cx, on, "orphan", 0)
+            }
+            if observed {
+                rx_mark_downstream(cx, g, o)
+            }
+        }
+    }
+}
+
+priv fn rx_notify_body(cx: Cx, g: u32, id: u32) needs { Native } {
+    let mark = Native.mark(cx)
+    defer Native.release(cx, mark)
+    rx_notify_observers(cx, g, id)
+}
+
+priv fn rx_write_node(cx: Cx, g: u32, id: u32, next: u32) needs { Native } {
+    let node = rx_node_at(cx, g, id)
+    if node == 0 || !rx_node_live(cx, node) {
+        return
+    }
+    let gen = rx_node_num(cx, node, "gen")
+    if !rx_changed(cx, g, id, next) {
+        return
+    }
+    if !rx_live_slot(cx, g, id, gen) {
+        return
+    }
+    let node = rx_node_at(cx, g, id)
+    Cx.set(cx, node, "value", next)
+    let observed = Native.length(cx, Cx.get(cx, node, "obs")) > 0
+    if !observed {
+        return
+    }
+    let updates = Cx.get(cx, g, "updates")
+    if updates == 0 {
+        let code = rx_begin_updates(cx, g, false)
+        if rx_live_slot(cx, g, id, gen) {
+            rx_notify_body(cx, g, id)
+        }
+        if code != 0 {
+            rx_end_updates(cx, g, code)
+        }
+    } else if rx_live_slot(cx, g, id, gen) {
+        rx_notify_body(cx, g, id)
+    }
+}
+
+priv fn rx_read_node(cx: Cx, g: u32, id: u32) -> u32 needs { Native } {
+    let node = rx_node_at(cx, g, id)
+    if node == 0 {
+        return UNDEFINED
+    }
+    let kind = rx_node_num(cx, node, "k")
+    if kind == RX_FREE {
+        return UNDEFINED
+    }
+    if rx_node_live(cx, node) {
+        if kind == RX_MEMO
+            && (rx_node_num(cx, node, "state") != RX_CLEAN
+                || rx_node_num(cx, node, "failed") != 0)
+        {
+            let gen = rx_node_num(cx, node, "gen")
+            let stale_or_failed = rx_node_num(cx, node, "state") == RX_STALE
+                || rx_node_num(cx, node, "failed") != 0
+            let last = Cx.get(cx, node, "value")
+            if stale_or_failed {
+                rx_update_computation(cx, g, id)
+            } else {
+                let saved = Cx.get(cx, g, "updates")
+                Cx.set(cx, g, "updates", UNDEFINED)
+                let code = rx_begin_updates(cx, g, false)
+                if code != 0 {
+                    rx_look_upstream(cx, g, id, RX_NONE)
+                    rx_end_updates(cx, g, code)
+                } else {
+                    rx_look_upstream(cx, g, id, RX_NONE)
+                }
+                Cx.set(cx, g, "updates", saved)
+            }
+            if !rx_has_slot(cx, g, id, gen) {
+                return last
+            }
+            let cur = rx_node_at(cx, g, id)
+            if rx_node_live(cx, cur) {
+                rx_track(cx, g, id)
+            }
+            return Cx.get(cx, cur, "value")
+        }
+        rx_track(cx, g, id)
+        return Cx.get(cx, node, "value")
+    }
+    Cx.get(cx, node, "value")
+}
+
+priv fn rx_read_handle(cx: Cx, g: u32, id: u32, gen: u32) -> u32 needs { Native } {
+    if !rx_has_slot(cx, g, id, gen) {
+        return UNDEFINED
+    }
+    rx_read_node(cx, g, id)
+}
+
+// --- Scheduling ------------------------------------------------------------
+
+priv fn rx_begin_updates(cx: Cx, g: u32, init: bool) -> u32 needs { Native } {
+    let updates = Cx.get(cx, g, "updates")
+    if updates != 0 {
+        return 0
+    }
+    if !init {
+        Cx.set(cx, g, "updates", Native.list(cx))
+    }
+    let effects = Cx.get(cx, g, "effects")
+    let code: u32 = 1
+    if effects != 0 {
+        code = 2
+    } else {
+        Cx.set(cx, g, "effects", Native.list(cx))
+    }
+    let exec = rx_graph_u64(cx, g, "exec") + 1
+    rx_graph_set_u64(cx, g, "exec", exec)
+    code
+}
+
+priv fn rx_count_run(cx: Cx, g: u32, id: u32) -> bool needs { Native } {
+    let runs = rx_graph_u64(cx, g, "runs") + 1
+    rx_graph_set_u64(cx, g, "runs", runs)
+    let streak = rx_graph_num(cx, g, "run_streak")
+    let last = rx_graph_num(cx, g, "run_node")
+    let next_streak = if id == last { streak.wrapping_add(1) } else { 1 }
+    rx_graph_set_num(cx, g, "run_node", id)
+    rx_graph_set_num(cx, g, "run_streak", next_streak)
+    if runs <= RX_MAX_RUNS && next_streak <= RX_MAX_STREAK {
+        return true
+    }
+    Cx.set(cx, g, "updates", Native.list(cx))
+    Cx.set(cx, g, "effects", Native.list(cx))
+    if runs == RX_MAX_RUNS + 1 || next_streak == RX_MAX_STREAK + 1 {
+        let _ = Native.raise(cx, "potential infinite loop: an effect keeps changing what it reads")
+        let err = Native.error(cx)
+        rx_keep_error(cx, g, err)
+    }
+    false
+}
+
+priv fn rx_run_queued(cx: Cx, g: u32, id: u32) needs { Native } {
+    let node = rx_node_at(cx, g, id)
+    if node == 0 {
+        return
+    }
+    if rx_node_num(cx, node, "state") == RX_CLEAN
+        || !rx_node_live(cx, node)
+        || !rx_node_is_computation(cx, node)
+    {
+        return
+    }
+    rx_run_top(cx, g, id)
+}
+
+priv fn rx_run_queued_updates(cx: Cx, g: u32) needs { Native } {
+    let mark = Native.mark(cx)
+    defer Native.release(cx, mark)
+    let updates = Cx.get(cx, g, "updates")
+    if updates == 0 {
+        return
+    }
+    let i = 0
+    while i < Native.length(cx, updates) {
+        let next = rx_list_value(cx, updates, i)
+        i += 1
+        if !rx_count_run(cx, g, next) {
+            break
+        }
+        rx_run_queued(cx, g, next)
+    }
+    Cx.set(cx, g, "updates", UNDEFINED)
+}
+
+priv fn rx_run_effects(cx: Cx, g: u32, effects: u32) needs { Native } {
+    let mark = Native.mark(cx)
+    defer Native.release(cx, mark)
+    let len = Native.length(cx, effects)
+    let pass: u32 = 0
+    while pass < 2 {
+        let user = pass == 1
+        let i = 0
+        while i < len {
+            let e = rx_list_value(cx, effects, i)
+            i += 1
+            let node = rx_node_at(cx, g, e)
+            if node == 0 {
+                continue
+            }
+            let kind = rx_node_num(cx, node, "k")
+            let is_user = kind == RX_USER_EFFECT
+            let is_render = kind == RX_EFFECT
+            if (user && is_user) || (!user && is_render) {
+                if rx_count_run(cx, g, e) {
+                    rx_run_queued(cx, g, e)
+                }
+            }
+        }
+        pass += 1
+    }
+}
+
+priv fn rx_complete_updates(cx: Cx, g: u32, wait: bool) needs { Native } {
+    rx_run_queued_updates(cx, g)
+    if wait {
+        return
+    }
+    loop {
+        let effects = Cx.get(cx, g, "effects")
+        Cx.set(cx, g, "effects", UNDEFINED)
+        if effects == 0 || Native.length(cx, effects) == 0 {
+            break
+        }
+        Cx.set(cx, g, "updates", Native.list(cx))
+        Cx.set(cx, g, "effects", Native.list(cx))
+        let exec = rx_graph_u64(cx, g, "exec") + 1
+        rx_graph_set_u64(cx, g, "exec", exec)
+        rx_run_effects(cx, g, effects)
+        rx_run_queued_updates(cx, g)
+    }
+}
+
+priv fn rx_end_updates(cx: Cx, g: u32, code: u32) needs { Native } {
+    if code == 0 {
+        return
+    }
+    let wait = code == 2
+    rx_complete_updates(cx, g, wait)
+    if !wait {
+        rx_reset_runs(cx, g)
+    }
+}
+
+priv fn rx_update_computation(cx: Cx, g: u32, id: u32) needs { Native } {
+    let node = rx_node_at(cx, g, id)
+    if node == 0 || !rx_node_live(cx, node) {
+        return
+    }
+    let gen = rx_node_num(cx, node, "gen")
+    rx_node_set_num(cx, node, "failed", 0)
+    rx_node_set_num(cx, node, "orphan", 0)
+    rx_node_set_num(cx, node, "parked", 0)
+    rx_clean_node(cx, g, id)
+    if !rx_live_slot(cx, g, id, gen) {
+        return
+    }
+    let exec = rx_graph_u64(cx, g, "exec")
+    rx_run_computation(cx, g, id, exec)
+}
+
+priv fn rx_run_top_entry(cx: Cx, g: u32, node_id: u32, ignore: u32) needs { Native } {
+    let n = rx_node_at(cx, g, node_id)
+    if n == 0 || !rx_node_live(cx, n) || rx_node_num(cx, n, "parked") != 0 {
+        return
+    }
+    let st = rx_node_num(cx, n, "state")
+    if st == RX_STALE {
+        rx_update_computation(cx, g, node_id)
+    } else if st == RX_PENDING {
+        let saved = Cx.get(cx, g, "updates")
+        Cx.set(cx, g, "updates", UNDEFINED)
+        let code = rx_begin_updates(cx, g, false)
+        if code != 0 {
+            rx_look_upstream(cx, g, node_id, ignore)
+            rx_end_updates(cx, g, code)
+        } else {
+            rx_look_upstream(cx, g, node_id, ignore)
+        }
+        Cx.set(cx, g, "updates", saved)
+    }
+}
+
+priv fn rx_run_top(cx: Cx, g: u32, id: u32) needs { Native } {
+    let node = rx_node_at(cx, g, id)
+    if node == 0 || !rx_node_live(cx, node) || !rx_node_is_computation(cx, node) {
+        return
+    }
+    let st = rx_node_num(cx, node, "state")
+    if st == RX_CLEAN {
+        return
+    }
+    if st == RX_PENDING {
+        rx_look_upstream(cx, g, id, RX_NONE)
+        return
+    }
+    let exec = rx_graph_u64(cx, g, "exec")
+    let ancestors: Vec<u32> = []
+    let at = rx_owner_of(cx, g, id)
+    while at < RX_DISPOSED {
+        let n = rx_node_at(cx, g, at)
+        if n == 0 || rx_node_num(cx, n, "k") == RX_FREE {
+            break
+        }
+        let ua = rx_node_u64(cx, n, "ua")
+        if ua != 0 && ua >= exec {
+            break
+        }
+        if rx_node_num(cx, n, "state") != RX_CLEAN && rx_node_is_computation(cx, n) {
+            ancestors.push(at)
+        }
+        at = rx_owner_of(cx, g, at)
+    }
+    let k = ancestors.len()
+    while k > 0 {
+        k -= 1
+        let a: u32 = ancestors[k]
+        rx_run_top_entry(cx, g, a, id)
+    }
+    rx_run_top_entry(cx, g, id, id)
+}
+
+priv fn rx_look_upstream(cx: Cx, g: u32, id: u32, ignore: u32) needs { Native } {
+    let node = rx_node_at(cx, g, id)
+    if node == 0 || rx_node_num(cx, node, "k") == RX_FREE {
+        return
+    }
+    let gen = rx_node_num(cx, node, "gen")
+    rx_node_set_num(cx, node, "state", RX_CLEAN)
+    rx_node_set_num(cx, node, "orphan", 0)
+    let i: u32 = 0
+    loop {
+        if !rx_has_slot(cx, g, id, gen) {
+            break
+        }
+        let cur = rx_node_at(cx, g, id)
+        let srcs = Cx.get(cx, cur, "src")
+        if i >= Native.length(cx, srcs) {
+            break
+        }
+        let source = rx_list_value(cx, srcs, i)
+        i += 1
+        let sn = rx_node_at(cx, g, source)
+        if sn == 0 || rx_node_num(cx, sn, "k") != RX_MEMO {
+            continue
+        }
+        let sst = rx_node_num(cx, sn, "state")
+        if sst == RX_STALE {
+            let sua = rx_node_u64(cx, sn, "ua")
+            let exec = rx_graph_u64(cx, g, "exec")
+            if source != ignore && (sua == 0 || sua < exec) {
+                rx_run_top(cx, g, source)
+            }
+        } else if sst == RX_PENDING {
+            rx_look_upstream(cx, g, source, ignore)
+        }
+    }
+}
+
+priv fn rx_run_computation(cx: Cx, g: u32, id: u32, time: u64) needs { Native } {
+    let node = rx_node_at(cx, g, id)
+    if node == 0 {
+        return
+    }
+    let func = Cx.get(cx, node, "func")
+    if Cx.kind(cx, func) == .Empty {
+        return
+    }
+    let prev = Cx.get(cx, node, "value")
+    let gen = rx_node_num(cx, node, "gen")
+    let (sl_id, sl_gen, sl_lr) = rx_save_node(cx, g, rx_graph_num(cx, g, "listener"))
+    let (so_id, so_gen, so_lr) = rx_save_node(cx, g, rx_graph_num(cx, g, "owner"))
+    let run_prev = rx_graph_num(cx, g, "running")
+    let (sr_id, sr_gen, _) = rx_save_node(cx, g, run_prev)
+    // Running keeps only the slot and its generation (enter_running in core).
+    rx_graph_set_num(cx, g, "listener", id)
+    rx_graph_set_num(cx, g, "owner", id)
+    rx_graph_set_num(cx, g, "running", id)
+    let seq = rx_graph_u64(cx, g, "run_seq") + 1
+    rx_graph_set_u64(cx, g, "run_seq", seq)
+    let n = rx_node_at(cx, g, id)
+    rx_node_set_num(cx, n, "failed", 0)
+    rx_node_set_u64(cx, n, "lr", seq)
+    let args: [u32] = [prev]
+    let result = rx_call_graph(cx, g, func, args)
+    rx_graph_set_num(
+        cx,
+        g,
+        "listener",
+        rx_kept(cx, g, sl_id, sl_gen, sl_lr, RX_NONE),
+    )
+    rx_graph_set_num(
+        cx,
+        g,
+        "owner",
+        rx_kept(cx, g, so_id, so_gen, so_lr, RX_DISPOSED),
+    )
+    let restore_run = RX_DISPOSED
+    if sr_id >= RX_DISPOSED {
+        restore_run = sr_id
+    } else if rx_live_slot(cx, g, sr_id, sr_gen) {
+        restore_run = sr_id
+    }
+    rx_graph_set_num(cx, g, "running", restore_run)
+    if !rx_has_slot(cx, g, id, gen) {
+        return
+    }
+    let cur = rx_node_at(cx, g, id)
+    if rx_node_u64(cx, cur, "lr") != seq {
+        return
+    }
+    match result {
+        .None => {
+            let is_memo = rx_node_num(cx, cur, "k") == RX_MEMO
+            if is_memo {
+                rx_rollback_owned(cx, g, id, gen)
+            }
+            if rx_has_slot(cx, g, id, gen) {
+                let n2 = rx_node_at(cx, g, id)
+                if rx_node_u64(cx, n2, "lr") == seq {
+                    if is_memo && rx_node_live(cx, n2) {
+                        rx_node_set_num(cx, n2, "failed", 1)
+                    }
+                    rx_node_set_u64(cx, n2, "ua", time)
+                }
+            }
+        }
+        .Some(next) => {
+            let n2 = rx_node_at(cx, g, id)
+            if !rx_node_live(cx, n2) {
+                return
+            }
+            let ua = rx_node_u64(cx, n2, "ua")
+            if ua == 0 || ua <= time {
+                let first = ua == 0
+                let kind = rx_node_num(cx, n2, "k")
+                let notify = !first && kind == RX_MEMO
+                rx_node_set_num(cx, n2, "failed", 0)
+                rx_node_set_u64(cx, n2, "ua", time)
+                if notify {
+                    rx_write_node(cx, g, id, next)
+                } else {
+                    Cx.set(cx, n2, "value", next)
+                }
+            }
+        }
+    }
+}
+
+// --- Cleaning, disposal, rollback -----------------------------------------
+
+priv fn rx_clean_node(cx: Cx, g: u32, id: u32) needs { Native } {
+    let node = rx_node_at(cx, g, id)
+    if node == 0 || rx_node_num(cx, node, "k") == RX_FREE {
+        return
+    }
+    rx_unlink_sources(cx, g, id)
+    let n = rx_node_at(cx, g, id)
+    if Native.length(cx, Cx.get(cx, n, "own")) == 0
+        && Native.length(cx, Cx.get(cx, n, "cl")) == 0
+    {
+        rx_node_set_num(cx, n, "state", RX_CLEAN)
+        return
+    }
+    rx_clean_owner(cx, g, id)
+}
+
+priv fn rx_clean_owner(cx: Cx, g: u32, id: u32) needs { Native } {
+    let mark = Native.mark(cx)
+    defer Native.release(cx, mark)
+    let node = rx_node_at(cx, g, id)
+    if node == 0 {
+        return
+    }
+    let gen = rx_node_num(cx, node, "gen")
+    loop {
+        if !rx_has_slot(cx, g, id, gen) {
+            break
+        }
+        let n = rx_node_at(cx, g, id)
+        let own = Cx.get(cx, n, "own")
+        let olen = Native.length(cx, own)
+        if olen < 2 {
+            break
+        }
+        let cid = rx_list_value(cx, own, olen - 2)
+        let cgen = rx_list_value(cx, own, olen - 1)
+        Native.truncate(cx, own, olen - 2)
+        let child = rx_node_at(cx, g, cid)
+        if child == 0 || !rx_node_live(cx, child) || rx_node_num(cx, child, "gen") != cgen {
+            continue
+        }
+        rx_dispose_node(cx, g, cid)
+    }
+    loop {
+        if !rx_has_slot(cx, g, id, gen) {
+            break
+        }
+        let n = rx_node_at(cx, g, id)
+        let cl = Cx.get(cx, n, "cl")
+        let clen = Native.length(cx, cl)
+        if clen == 0 {
+            break
+        }
+        let f = Native.at(cx, cl, clen - 1)
+        Native.truncate(cx, cl, clen - 1)
+        let args: [u32] = []
+        let r = Native.call(cx, f, UNDEFINED, args)
+        if Native.failed(cx) != 0 {
+            let err = Native.error(cx)
+            rx_keep_error(cx, g, err)
+        }
+        let _ = r
+    }
+    if rx_has_slot(cx, g, id, gen) {
+        let n = rx_node_at(cx, g, id)
+        rx_node_set_num(cx, n, "state", RX_CLEAN)
+    }
+}
+
+priv fn rx_rollback_owned(cx: Cx, g: u32, id: u32, gen: u32) needs { Native } {
+    if !rx_has_slot(cx, g, id, gen) {
+        return
+    }
+    let node = rx_node_at(cx, g, id)
+    let own = Cx.get(cx, node, "own")
+    let len = Native.length(cx, own)
+    let ids: Vec<u32> = []
+    let gens: Vec<u32> = []
+    let i: u32 = 0
+    while i + 1 < len {
+        ids.push(rx_list_value(cx, own, i))
+        gens.push(rx_list_value(cx, own, i + 1))
+        i += 2
+    }
+    Native.truncate(cx, own, 0)
+    let j = 0
+    while j < ids.len() {
+        let cid: u32 = ids[j]
+        let cgen: u32 = gens[j]
+        if rx_live_slot(cx, g, cid, cgen) {
+            rx_dispose_node(cx, g, cid)
+        }
+        j += 1
+    }
+}
+
+priv fn rx_clear_list(cx: Cx, list: u32) needs { Native } {
+    Native.truncate(cx, list, 0)
+}
+
+priv fn rx_dispose_node(cx: Cx, g: u32, id: u32) needs { Native } {
+    let node = rx_node_at(cx, g, id)
+    if node == 0 || !rx_node_live(cx, node) {
+        return
+    }
+    let gen = rx_node_num(cx, node, "gen")
+    rx_node_set_num(cx, node, "disposed", 1)
+    if rx_graph_num(cx, g, "owner") == id {
+        rx_graph_set_num(cx, g, "owner", RX_DISPOSED)
+    }
+    if rx_graph_num(cx, g, "running") == id {
+        rx_graph_set_num(cx, g, "running", RX_DISPOSED)
+    }
+    rx_clean_node(cx, g, id)
+    if !rx_has_slot(cx, g, id, gen) {
+        return
+    }
+    rx_unlink_observers(cx, g, id)
+    let n = rx_node_at(cx, g, id)
+    rx_node_set_num(cx, n, "state", RX_CLEAN)
+    rx_node_set_num(cx, n, "orphan", 0)
+    if rx_node_num(cx, n, "handle") != 0 {
+        Cx.set(cx, n, "func", UNDEFINED)
+        Cx.set(cx, n, "eq", UNDEFINED)
+        rx_node_set_num(cx, n, "eqk", RX_EQ_DEFAULT)
+        Cx.set(cx, n, "ctx", UNDEFINED)
+        rx_node_set_num(cx, n, "oid", RX_NONE)
+        rx_node_set_num(cx, n, "ogen", 0)
+        rx_node_set_num(cx, n, "disposed", 1)
+    } else {
+        rx_node_set_num(cx, n, "k", RX_FREE)
+        Cx.set(cx, n, "value", UNDEFINED)
+        Cx.set(cx, n, "func", UNDEFINED)
+        Cx.set(cx, n, "eq", UNDEFINED)
+        rx_node_set_num(cx, n, "eqk", RX_EQ_DEFAULT)
+        Cx.set(cx, n, "ctx", UNDEFINED)
+        rx_node_set_num(cx, n, "oid", RX_NONE)
+        rx_node_set_num(cx, n, "ogen", 0)
+        rx_node_set_num(cx, n, "disposed", 1)
+        rx_clear_list(cx, Cx.get(cx, n, "src"))
+        rx_clear_list(cx, Cx.get(cx, n, "obs"))
+        rx_clear_list(cx, Cx.get(cx, n, "own"))
+        rx_clear_list(cx, Cx.get(cx, n, "cl"))
+    }
+}
+
+// --- Effects, memos, signatures -------------------------------------------
+
+priv fn rx_create_memo_core(
+    cx: Cx,
+    g: u32,
+    func: u32,
+    value: u32,
+    options: u32,
+    handle: bool,
+) -> u32 needs { Native } {
+    let (eqk, eqfn) = rx_equals_option(cx, options)
+    if Native.failed(cx) != 0 {
+        return RX_NONE
+    }
+    let owner_id = rx_graph_num(cx, g, "owner")
+    let gone = owner_id == RX_DISPOSED
+    let have_owner = false
+    let ogen: u32 = 0
+    let octx: u32 = UNDEFINED
+    if owner_id < RX_DISPOSED {
+        let owner = rx_node_at(cx, g, owner_id)
+        if owner != 0 && rx_node_live(cx, owner) {
+            have_owner = true
+            ogen = rx_node_num(cx, owner, "gen")
+            octx = Cx.get(cx, owner, "ctx")
+        }
+    }
+    let id = rx_alloc_node(cx, g, RX_MEMO)
+    let node = rx_node_at(cx, g, id)
+    let ngen = rx_node_num(cx, node, "gen")
+    Cx.set(cx, node, "func", func)
+    Cx.set(cx, node, "value", value)
+    Cx.set(cx, node, "eqk", Cx.num(cx, eqk))
+    Cx.set(cx, node, "eq", eqfn)
+    rx_node_set_num(cx, node, "handle", if handle { 1 } else { 0 })
+    rx_node_set_num(cx, node, "state", RX_STALE)
+    if have_owner {
+        rx_node_set_num(cx, node, "oid", owner_id)
+        rx_node_set_num(cx, node, "ogen", ogen)
+        Cx.set(cx, node, "ctx", octx)
+        let owner = rx_node_at(cx, g, owner_id)
+        let own = Cx.get(cx, owner, "own")
+        Cx.push(cx, own, Cx.num(cx, id))
+        Cx.push(cx, own, Cx.num(cx, ngen))
+    }
+    if gone {
+        rx_dispose_node(cx, g, id)
+    } else {
+        rx_update_computation(cx, g, id)
+    }
+    id
+}
+
+priv fn rx_create_effect_core(
+    cx: Cx,
+    g: u32,
+    kind: u32,
+    func: u32,
+    value: u32,
+    handle: bool,
+) -> u32 needs { Native } {
+    let owner_id = rx_graph_num(cx, g, "owner")
+    let gone = owner_id == RX_DISPOSED
+    let have_owner = false
+    let ogen: u32 = 0
+    let octx: u32 = UNDEFINED
+    if owner_id < RX_DISPOSED {
+        let owner = rx_node_at(cx, g, owner_id)
+        if owner != 0 && rx_node_live(cx, owner) {
+            have_owner = true
+            ogen = rx_node_num(cx, owner, "gen")
+            octx = Cx.get(cx, owner, "ctx")
+        }
+    }
+    let id = rx_alloc_node(cx, g, kind)
+    let node = rx_node_at(cx, g, id)
+    let ngen = rx_node_num(cx, node, "gen")
+    Cx.set(cx, node, "func", func)
+    Cx.set(cx, node, "value", value)
+    rx_node_set_num(cx, node, "handle", if handle { 1 } else { 0 })
+    rx_node_set_num(cx, node, "state", RX_STALE)
+    if have_owner {
+        rx_node_set_num(cx, node, "oid", owner_id)
+        rx_node_set_num(cx, node, "ogen", ogen)
+        Cx.set(cx, node, "ctx", octx)
+        let owner = rx_node_at(cx, g, owner_id)
+        let own = Cx.get(cx, owner, "own")
+        Cx.push(cx, own, Cx.num(cx, id))
+        Cx.push(cx, own, Cx.num(cx, ngen))
+    }
+    if gone {
+        rx_dispose_node(cx, g, id)
+    } else if kind == RX_USER_EFFECT
+        && Cx.get(cx, g, "effects") != 0
+        && rx_graph_u64(cx, g, "runs") <= RX_MAX_RUNS
+    {
+        rx_queue(cx, g, "effects", id)
+    } else {
+        rx_update_computation(cx, g, id)
+    }
+    id
+}
+
+priv fn rx_render_effect_core(cx: Cx, g: u32, func: u32) -> u32 needs { Native } {
+    let id = rx_create_effect_core(cx, g, RX_EFFECT, func, UNDEFINED, false)
+    if id == RX_NONE {
+        return UNDEFINED
+    }
+    let node = rx_node_at(cx, g, id)
+    if node == 0 {
+        return UNDEFINED
+    }
+    Cx.get(cx, node, "value")
+}
+
+priv fn rx_add_cleanup(cx: Cx, g: u32, f: u32) -> bool needs { Native } {
+    let owner_id = rx_graph_num(cx, g, "owner")
+    if owner_id >= RX_DISPOSED {
+        return false
+    }
+    let owner = rx_node_at(cx, g, owner_id)
+    if owner == 0 || !rx_node_live(cx, owner) {
+        return false
+    }
+    let cl = Cx.get(cx, owner, "cl")
+    Cx.push(cx, cl, f)
+    true
+}
+
+// --- linkedSignal, Provider, and child resolution -------------------------
+
+priv fn rx_linked_state_num(cx: Cx, state: u32, key: str) -> u32 needs { Native } {
+    rx_get_num(cx, state, key)
+}
+
+priv fn rx_untracked_read(cx: Cx, g: u32, id: u32, gen: u32) -> u32 needs { Native } {
+    let (sid, sgen, slr) = rx_enter_listener(cx, g, RX_NONE)
+    let value = rx_read_handle(cx, g, id, gen)
+    rx_leave_listener(cx, g, sid, sgen, slr)
+    value
+}
+
+priv fn rx_linked_set_value(cx: Cx, g: u32, state: u32, next: u32) needs { Native } {
+    let sid = rx_linked_state_num(cx, state, "sid")
+    let sgen = rx_linked_state_num(cx, state, "sgen")
+    let lid = rx_linked_state_num(cx, state, "lid")
+    let lgen = rx_linked_state_num(cx, state, "lgen")
+    let source = rx_untracked_read(cx, g, sid, sgen)
+    if rx_get_flag(cx, g, "haserr") {
+        return
+    }
+    let run: u32 = 0
+    if source != 0 && Cx.kind(cx, source) == .Object {
+        run = rx_get_num(cx, source, "r")
+    }
+    let wrapped = Native.object(cx)
+    Cx.set(cx, wrapped, "v", next)
+    rx_set_num(cx, wrapped, "r", run)
+    if rx_live_slot(cx, g, lid, lgen) {
+        rx_write_node(cx, g, lid, wrapped)
+    }
+}
+
+priv fn rx_resolve_children(
+    cx: Cx,
+    g: u32,
+    value: u32,
+    out: u32,
+    depth: u32,
+) -> bool needs { Native } {
+    let mark = Native.mark(cx)
+    defer Native.release(cx, mark)
+    let _ = g
+    if depth > 256 {
+        let _ = Native.raise(cx, "nsh: children nested too deeply")
+        return false
+    }
+    let kind = Cx.kind(cx, value)
+    if kind == .Empty || kind == .Bool {
+        return true
+    }
+    if kind == .Function {
+        let args: [u32] = []
+        let r = Native.call(cx, value, UNDEFINED, args)
+        if Native.failed(cx) != 0 {
+            return false
+        }
+        return rx_resolve_children(cx, g, r, out, depth + 1)
+    }
+    if kind == .Array {
+        let len = Native.length(cx, value)
+        let i = 0
+        while i < len {
+            let item = Native.at(cx, value, i)
+            if !rx_resolve_children(cx, g, item, out, depth + 1) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    Cx.push(cx, out, value)
+    true
+}
+
+// --- Native operation dispatch --------------------------------------------
+
+priv fn rx_dispatch_read(cx: Cx, capture: u32, args: [u32]) -> u32 needs { Native } {
+    let _ = args
+    let g = rx_ensure_graph(cx)
+    if capture == 0 {
+        return UNDEFINED
+    }
+    let (id, gen) = rx_handle_parts(cx, capture)
+    let value = rx_read_handle(cx, g, id, gen)
+    rx_finish_result(cx, g, value)
+}
+
+priv fn rx_dispatch_signal_set(cx: Cx, capture: u32, args: [u32]) -> u32 needs { Native } {
+    let g = rx_ensure_graph(cx)
+    let (id, gen) = rx_handle_parts(cx, capture)
+    if !rx_live_slot(cx, g, id, gen) {
+        return UNDEFINED
+    }
+    let node = rx_node_at(cx, g, id)
+    if rx_node_num(cx, node, "k") != RX_SIGNAL {
+        return UNDEFINED
+    }
+    let next = arg(args, 0)
+    rx_write_node(cx, g, id, next)
+    rx_finish_result(cx, g, UNDEFINED)
+}
+
+priv fn rx_dispatch_signal_update(cx: Cx, capture: u32, args: [u32]) -> u32 needs { Native } {
+    let g = rx_ensure_graph(cx)
+    let (id, gen) = rx_handle_parts(cx, capture)
+    if !rx_live_slot(cx, g, id, gen) {
+        return UNDEFINED
+    }
+    let node = rx_node_at(cx, g, id)
+    if rx_node_num(cx, node, "k") != RX_SIGNAL {
+        return UNDEFINED
+    }
+    let f = arg(args, 0)
+    let prev = Cx.get(cx, node, "value")
+    let call_args: [u32] = [prev]
+    let next = Native.call(cx, f, UNDEFINED, call_args)
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    if rx_live_slot(cx, g, id, gen) {
+        rx_write_node(cx, g, id, next)
+    }
+    rx_finish_result(cx, g, UNDEFINED)
+}
+
+priv fn rx_dispatch_export_signal(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let g = rx_ensure_graph(cx)
+    let id = rx_create_signal_core(cx, g, arg(args, 0), arg(args, 1))
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let node = rx_node_at(cx, g, id)
+    let gen = rx_node_num(cx, node, "gen")
+    rx_make_signal_function(cx, id, gen)
+}
+
+priv fn rx_dispatch_export_computed(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let g = rx_ensure_graph(cx)
+    let id = rx_create_memo_core(
+        cx,
+        g,
+        arg(args, 0),
+        UNDEFINED,
+        arg(args, 1),
+        true,
+    )
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    if id == RX_NONE {
+        return UNDEFINED
+    }
+    let node = rx_node_at(cx, g, id)
+    let gen = rx_node_num(cx, node, "gen")
+    let read = rx_make_read_function(cx, id, gen)
+    rx_finish_result(cx, g, read)
+}
+
+priv fn rx_dispatch_export_linked(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let g = rx_ensure_graph(cx)
+    let user_fn = arg(args, 0)
+    let options = arg(args, 1)
+    let state = Native.object(cx)
+    Cx.set(cx, state, "fn", user_fn)
+    rx_set_num(cx, state, "runs", 0)
+    let source_func = Native.function(cx, RX_OP_LINKED_SOURCE, state)
+    let sid = rx_create_memo_core(cx, g, source_func, UNDEFINED, UNDEFINED, true)
+    if sid == RX_NONE {
+        return EXCEPTION
+    }
+    if rx_get_flag(cx, g, "haserr") && !rx_in_round(cx, g) {
+        return rx_finish_result(cx, g, UNDEFINED)
+    }
+    let snode = rx_node_at(cx, g, sid)
+    let sgen = rx_node_num(cx, snode, "gen")
+    rx_set_num(cx, state, "sid", sid)
+    rx_set_num(cx, state, "sgen", sgen)
+    let lid = rx_alloc_node(cx, g, RX_SIGNAL)
+    let lnode = rx_node_at(cx, g, lid)
+    Cx.set(cx, lnode, "value", UNDEFINED)
+    rx_node_set_num(cx, lnode, "eqk", RX_EQ_NEVER)
+    rx_node_set_num(cx, lnode, "handle", 1)
+    let lgen = rx_node_num(cx, lnode, "gen")
+    rx_set_num(cx, state, "lid", lid)
+    rx_set_num(cx, state, "lgen", lgen)
+    let value_func = Native.function(cx, RX_OP_LINKED_VALUE, state)
+    let vid = rx_create_memo_core(cx, g, value_func, UNDEFINED, options, true)
+    if Native.failed(cx) != 0 || vid == RX_NONE {
+        return EXCEPTION
+    }
+    if rx_get_flag(cx, g, "haserr") && !rx_in_round(cx, g) {
+        return rx_finish_result(cx, g, UNDEFINED)
+    }
+    let vnode = rx_node_at(cx, g, vid)
+    let vgen = rx_node_num(cx, vnode, "gen")
+    rx_set_num(cx, state, "vid", vid)
+    rx_set_num(cx, state, "vgen", vgen)
+    let read = rx_make_read_function(cx, vid, vgen)
+    let setf = Native.function(cx, RX_OP_LINKED_SET, state)
+    let updf = Native.function(cx, RX_OP_LINKED_UPDATE, state)
+    Cx.set(cx, read, "set", setf)
+    Cx.set(cx, read, "update", updf)
+    rx_finish_result(cx, g, read)
+}
+
+priv fn rx_dispatch_effect_run(cx: Cx, capture: u32, args: [u32]) -> u32 needs { Native } {
+    let _ = args
+    let call_args: [u32] = []
+    let r = Native.call(cx, capture, UNDEFINED, call_args)
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    if Cx.kind(cx, r) == .Function {
+        let g = rx_ensure_graph(cx)
+        let _ = rx_add_cleanup(cx, g, r)
+    }
+    UNDEFINED
+}
+
+priv fn rx_dispatch_export_effect(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let g = rx_ensure_graph(cx)
+    let user_fn = arg(args, 0)
+    let wrapper = Native.function(cx, RX_OP_EFFECT_RUN, user_fn)
+    let _ = rx_create_effect_core(cx, g, RX_USER_EFFECT, wrapper, UNDEFINED, false)
+    rx_finish_result(cx, g, UNDEFINED)
+}
+
+priv fn rx_call_captured(cx: Cx, g: u32, f: u32, args: [u32]) -> (bool, u32) needs { Native } {
+    match rx_call_graph(cx, g, f, args) {
+        .Some(r) => (true, r),
+        .None => (false, UNDEFINED),
+    }
+}
+
+priv fn rx_dispatch_export_batch(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let g = rx_ensure_graph(cx)
+    let f = arg(args, 0)
+    let code = rx_begin_updates(cx, g, false)
+    let call_args: [u32] = []
+    let (ok, result) = rx_call_captured(cx, g, f, call_args)
+    if code != 0 {
+        rx_end_updates(cx, g, code)
+    }
+    if ok {
+        rx_finish_result(cx, g, result)
+    } else {
+        rx_finish_result(cx, g, UNDEFINED)
+    }
+}
+
+priv fn rx_dispatch_export_untracked(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let g = rx_ensure_graph(cx)
+    let f = arg(args, 0)
+    let (sid, sgen, slr) = rx_enter_listener(cx, g, RX_NONE)
+    let call_args: [u32] = []
+    let r = Native.call(cx, f, UNDEFINED, call_args)
+    let failed = Native.failed(cx) != 0
+    rx_leave_listener(cx, g, sid, sgen, slr)
+    if failed {
+        return EXCEPTION
+    }
+    rx_finish_result(cx, g, r)
+}
+
+priv fn rx_dispatch_export_cleanup(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let g = rx_ensure_graph(cx)
+    let f = arg(args, 0)
+    let _ = rx_add_cleanup(cx, g, f)
+    f
+}
+
+priv fn rx_dispatch_export_context(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let default = arg(args, 0)
+    let key = Native.object(cx)
+    let capture = Native.list(cx)
+    Cx.push(cx, capture, key)
+    Cx.push(cx, capture, default)
+    let read = Native.function(cx, RX_OP_CONTEXT_CALL, capture)
+    let provider = Native.function(cx, RX_OP_EXPORT_CONTEXT_PROVIDER, capture)
+    Cx.set(cx, read, "Provider", provider)
+    read
+}
+
+priv fn rx_dispatch_context_call(cx: Cx, capture: u32) -> u32 needs { Native } {
+    let g = rx_ensure_graph(cx)
+    let key = Native.at(cx, capture, 0)
+    let default = Native.at(cx, capture, 1)
+    let owner_id = rx_graph_num(cx, g, "owner")
+    let frame = UNDEFINED
+    if owner_id < RX_DISPOSED {
+        let owner = rx_node_at(cx, g, owner_id)
+        if owner != 0 && rx_node_live(cx, owner) {
+            frame = Cx.get(cx, owner, "ctx")
+        }
+    }
+    let found = rx_find_frame(cx, frame, key)
+    if found != 0 {
+        return Cx.get(cx, found, "v")
+    }
+    default
+}
+
+priv fn rx_dispatch_provider(cx: Cx, capture: u32, args: [u32]) -> u32 needs { Native } {
+    let g = rx_ensure_graph(cx)
+    let props = arg(args, 0)
+    let run_state = Native.list(cx)
+    Cx.push(cx, run_state, Native.at(cx, capture, 0))
+    Cx.push(cx, run_state, props)
+    let run_func = Native.function(cx, RX_OP_PROVIDER_RUN, run_state)
+    let result = rx_render_effect_core(cx, g, run_func)
+    rx_finish_result(cx, g, result)
+}
+
+priv fn rx_dispatch_provider_run(cx: Cx, capture: u32) -> u32 needs { Native } {
+    let g = rx_ensure_graph(cx)
+    let key = Native.at(cx, capture, 0)
+    let props = Native.at(cx, capture, 1)
+    let (sl_id, sl_gen, sl_lr) = rx_enter_listener(cx, g, RX_NONE)
+    let value = UNDEFINED
+    if props != 0 && Cx.kind(cx, props) == .Object {
+        value = Cx.get(cx, props, "value")
+        if Native.failed(cx) != 0 {
+            rx_leave_listener(cx, g, sl_id, sl_gen, sl_lr)
+            return EXCEPTION
+        }
+    }
+    rx_provide(cx, g, key, value)
+    let children_func = Native.function(cx, RX_OP_CHILDREN_READ, props)
+    let cid = rx_create_memo_core(cx, g, children_func, UNDEFINED, UNDEFINED, true)
+    if cid == RX_NONE {
+        rx_leave_listener(cx, g, sl_id, sl_gen, sl_lr)
+        return EXCEPTION
+    }
+    let cnode = rx_node_at(cx, g, cid)
+    let cgen = rx_node_num(cx, cnode, "gen")
+    let ch = rx_make_handle(cx, cid, cgen)
+    let outer_func = Native.function(cx, RX_OP_CHILDREN_RUN, ch)
+    let oid = rx_create_memo_core(cx, g, outer_func, UNDEFINED, UNDEFINED, true)
+    let onode = rx_node_at(cx, g, oid)
+    let ogen = rx_node_num(cx, onode, "gen")
+    let result = rx_make_read_function(cx, oid, ogen)
+    rx_leave_listener(cx, g, sl_id, sl_gen, sl_lr)
+    result
+}
+
+priv fn rx_dispatch_children_read(cx: Cx, capture: u32) -> u32 needs { Native } {
+    let props = capture
+    if props == 0 || Cx.kind(cx, props) != .Object {
+        return UNDEFINED
+    }
+    let value = Cx.get(cx, props, "children")
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    value
+}
+
+priv fn rx_dispatch_children_run(cx: Cx, capture: u32) -> u32 needs { Native } {
+    let g = rx_ensure_graph(cx)
+    let (id, gen) = rx_handle_parts(cx, capture)
+    let children = rx_read_handle(cx, g, id, gen)
+    let out = Native.array(cx)
+    if !rx_resolve_children(cx, g, children, out, 0) {
+        return EXCEPTION
+    }
+    out
+}
+
+priv fn rx_dispatch_linked_source(cx: Cx, capture: u32, args: [u32]) -> u32 needs { Native } {
+    let _ = args
+    let user_fn = Cx.get(cx, capture, "fn")
+    let call_args: [u32] = []
+    let value = Native.call(cx, user_fn, UNDEFINED, call_args)
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let runs = rx_get_num(cx, capture, "runs") + 1
+    rx_set_num(cx, capture, "runs", runs)
+    let wrapper = Native.object(cx)
+    Cx.set(cx, wrapper, "v", value)
+    rx_set_num(cx, wrapper, "r", runs)
+    wrapper
+}
+
+priv fn rx_dispatch_linked_value(cx: Cx, capture: u32) -> u32 needs { Native } {
+    let g = rx_ensure_graph(cx)
+    let sid = rx_get_num(cx, capture, "sid")
+    let sgen = rx_get_num(cx, capture, "sgen")
+    let lid = rx_get_num(cx, capture, "lid")
+    let lgen = rx_get_num(cx, capture, "lgen")
+    let source = rx_read_handle(cx, g, sid, sgen)
+    let local = rx_read_handle(cx, g, lid, lgen)
+    if source != 0 && Cx.kind(cx, source) == .Object {
+        if local != 0 && Cx.kind(cx, local) == .Object {
+            let sr = rx_get_num(cx, source, "r")
+            let lr = rx_get_num(cx, local, "r")
+            if sr == lr {
+                return Cx.get(cx, local, "v")
+            }
+        }
+        return Cx.get(cx, source, "v")
+    }
+    UNDEFINED
+}
+
+priv fn rx_dispatch_linked_set(cx: Cx, capture: u32, args: [u32]) -> u32 needs { Native } {
+    let g = rx_ensure_graph(cx)
+    let next = arg(args, 0)
+    rx_linked_set_value(cx, g, capture, next)
+    rx_finish_result(cx, g, UNDEFINED)
+}
+
+priv fn rx_dispatch_linked_update(cx: Cx, capture: u32, args: [u32]) -> u32 needs { Native } {
+    let g = rx_ensure_graph(cx)
+    let vid = rx_get_num(cx, capture, "vid")
+    let vgen = rx_get_num(cx, capture, "vgen")
+    let prev = rx_untracked_read(cx, g, vid, vgen)
+    if rx_get_flag(cx, g, "haserr") {
+        return rx_finish_result(cx, g, UNDEFINED)
+    }
+    let f = arg(args, 0)
+    let call_args: [u32] = [prev]
+    let next = Native.call(cx, f, UNDEFINED, call_args)
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    rx_linked_set_value(cx, g, capture, next)
+    rx_finish_result(cx, g, UNDEFINED)
+}
+
+// --- Public JavaScript natives --------------------------------------------
+
+pub fn Cx.reactive(cx: Cx, op: u32, capture: u32, args: [u32]) -> u32 needs { Native } {
+    if op == RX_OP_READ {
+        return rx_dispatch_read(cx, capture, args)
+    }
+    if op == RX_OP_SIGNAL_SET {
+        return rx_dispatch_signal_set(cx, capture, args)
+    }
+    if op == RX_OP_SIGNAL_UPDATE {
+        return rx_dispatch_signal_update(cx, capture, args)
+    }
+    if op == RX_OP_EFFECT_RUN {
+        return rx_dispatch_effect_run(cx, capture, args)
+    }
+    if op == RX_OP_LINKED_SOURCE {
+        return rx_dispatch_linked_source(cx, capture, args)
+    }
+    if op == RX_OP_LINKED_VALUE {
+        return rx_dispatch_linked_value(cx, capture)
+    }
+    if op == RX_OP_LINKED_SET {
+        return rx_dispatch_linked_set(cx, capture, args)
+    }
+    if op == RX_OP_LINKED_UPDATE {
+        return rx_dispatch_linked_update(cx, capture, args)
+    }
+    if op == RX_OP_CONTEXT_CALL {
+        return rx_dispatch_context_call(cx, capture)
+    }
+    if op == RX_OP_PROVIDER_RUN {
+        return rx_dispatch_provider_run(cx, capture)
+    }
+    if op == RX_OP_CHILDREN_READ {
+        return rx_dispatch_children_read(cx, capture)
+    }
+    if op == RX_OP_CHILDREN_RUN {
+        return rx_dispatch_children_run(cx, capture)
+    }
+    if op == RX_OP_EXPORT_SIGNAL {
+        return rx_dispatch_export_signal(cx, args)
+    }
+    if op == RX_OP_EXPORT_COMPUTED {
+        return rx_dispatch_export_computed(cx, args)
+    }
+    if op == RX_OP_EXPORT_LINKED {
+        return rx_dispatch_export_linked(cx, args)
+    }
+    if op == RX_OP_EXPORT_EFFECT {
+        return rx_dispatch_export_effect(cx, args)
+    }
+    if op == RX_OP_EXPORT_BATCH {
+        return rx_dispatch_export_batch(cx, args)
+    }
+    if op == RX_OP_EXPORT_UNTRACKED {
+        return rx_dispatch_export_untracked(cx, args)
+    }
+    if op == RX_OP_EXPORT_CLEANUP {
+        return rx_dispatch_export_cleanup(cx, args)
+    }
+    if op == RX_OP_EXPORT_CONTEXT {
+        return rx_dispatch_export_context(cx, args)
+    }
+    if op == RX_OP_EXPORT_CONTEXT_PROVIDER {
+        return rx_dispatch_provider(cx, capture, args)
+    }
+    Native.raise(cx, "Unknown reactive operation")
+}
+
+pub fn Cx.install_reactive(cx: Cx, exports: u32) needs { Native } {
+    let _ = rx_ensure_graph(cx)
+    Cx.set(cx, exports, "signal", Native.function(cx, RX_OP_EXPORT_SIGNAL, UNDEFINED))
+    Cx.set(cx, exports, "computed", Native.function(cx, RX_OP_EXPORT_COMPUTED, UNDEFINED))
+    Cx.set(cx, exports, "linkedSignal", Native.function(cx, RX_OP_EXPORT_LINKED, UNDEFINED))
+    Cx.set(cx, exports, "effect", Native.function(cx, RX_OP_EXPORT_EFFECT, UNDEFINED))
+    Cx.set(cx, exports, "batch", Native.function(cx, RX_OP_EXPORT_BATCH, UNDEFINED))
+    Cx.set(cx, exports, "untracked", Native.function(cx, RX_OP_EXPORT_UNTRACKED, UNDEFINED))
+    Cx.set(cx, exports, "cleanup", Native.function(cx, RX_OP_EXPORT_CLEANUP, UNDEFINED))
+    Cx.set(cx, exports, "context", Native.function(cx, RX_OP_EXPORT_CONTEXT, UNDEFINED))
+}
+
+// --- Blood-facing surface for other runtime files --------------------------
+
+pub fn Cx.new_owner(cx: Cx, parent: u32) -> u32 needs { Native } {
+    let g = rx_ensure_graph(cx)
+    let id = rx_alloc_node(cx, g, RX_ROOT)
+    let node = rx_node_at(cx, g, id)
+    if parent != 0 && parent < RX_DISPOSED {
+        let pnode = rx_node_at(cx, g, parent)
+        if pnode != 0 && rx_node_live(cx, pnode) {
+            let pgen = rx_node_num(cx, pnode, "gen")
+            rx_node_set_num(cx, node, "oid", parent)
+            rx_node_set_num(cx, node, "ogen", pgen)
+            Cx.set(cx, node, "ctx", Cx.get(cx, pnode, "ctx"))
+        }
+    }
+    id
+}
+
+pub fn Cx.owner(cx: Cx) -> u32 needs { Native } {
+    let g = rx_ensure_graph(cx)
+    let id = rx_graph_num(cx, g, "owner")
+    if id == 0 || id >= RX_DISPOSED {
+        return 0
+    }
+    let node = rx_node_at(cx, g, id)
+    if node == 0 || !rx_node_live(cx, node) {
+        return 0
+    }
+    id
+}
+
+pub fn Cx.dispose(cx: Cx, owner: u32) needs { Native } {
+    let g = rx_ensure_graph(cx)
+    if owner == 0 || owner >= RX_DISPOSED {
+        return
+    }
+    let node = rx_node_at(cx, g, owner)
+    if node == 0 || !rx_node_live(cx, node) {
+        return
+    }
+    let (sl_id, sl_gen, sl_lr) = rx_enter_listener(cx, g, RX_NONE)
+    rx_dispose_node(cx, g, owner)
+    rx_leave_listener(cx, g, sl_id, sl_gen, sl_lr)
+    rx_finish_void(cx, g)
+}
+
+pub fn Cx.run_owned(cx: Cx, owner: u32, f: u32, args: [u32]) -> u32 needs { Native } {
+    let g = rx_ensure_graph(cx)
+    let owner_id = RX_NONE
+    if owner != 0 && owner < RX_DISPOSED {
+        let node = rx_node_at(cx, g, owner)
+        if node != 0 && rx_node_live(cx, node) {
+            owner_id = owner
+        }
+    }
+    let (so_id, so_gen, so_lr) = rx_enter_owner(cx, g, owner_id)
+    let (sl_id, sl_gen, sl_lr) = rx_enter_listener(cx, g, RX_NONE)
+    let code = rx_begin_updates(cx, g, true)
+    let (ok, value) = rx_call_captured(cx, g, f, args)
+    if code != 0 {
+        rx_end_updates(cx, g, code)
+    }
+    rx_leave_listener(cx, g, sl_id, sl_gen, sl_lr)
+    rx_leave_owner(cx, g, so_id, so_gen, so_lr)
+    if ok {
+        rx_finish_result(cx, g, value)
+    } else {
+        rx_finish_result(cx, g, UNDEFINED)
+    }
+}
+
+pub fn Cx.render_effect(cx: Cx, f: u32) -> u32 needs { Native } {
+    let g = rx_ensure_graph(cx)
+    let result = rx_render_effect_core(cx, g, f)
+    rx_finish_result(cx, g, result)
+}
+
+pub fn Cx.on_cleanup(cx: Cx, f: u32) needs { Native } {
+    let g = rx_ensure_graph(cx)
+    let _ = rx_add_cleanup(cx, g, f)
+}
+
+pub fn Cx.signal(cx: Cx, initial: u32, options: u32) -> u32 needs { Native } {
+    let g = rx_ensure_graph(cx)
+    let id = rx_create_signal_core(cx, g, initial, options)
+    if Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let node = rx_node_at(cx, g, id)
+    let gen = rx_node_num(cx, node, "gen")
+    rx_make_signal_function(cx, id, gen)
+}
+
+pub fn Cx.flush(cx: Cx) needs { Native } {
+    let g = rx_ensure_graph(cx)
+    if rx_graph_num(cx, g, "listener") != RX_NONE {
+        return
+    }
+    if rx_graph_num(cx, g, "running") != RX_NONE {
+        return
+    }
+    let u = Cx.get(cx, g, "updates")
+    let e = Cx.get(cx, g, "effects")
+    let pending = (u != 0 && Native.length(cx, u) > 0)
+        || (e != 0 && Native.length(cx, e) > 0)
+    if !pending {
+        return
+    }
+    rx_complete_updates(cx, g, false)
+    Cx.set(cx, g, "updates", Native.list(cx))
+    Cx.set(cx, g, "effects", Native.list(cx))
+    let exec = rx_graph_u64(cx, g, "exec") + 1
+    rx_graph_set_u64(cx, g, "exec", exec)
+    rx_finish_void(cx, g)
+}
+
+pub fn Cx.batch_call(cx: Cx, f: u32, args: [u32]) -> u32 needs { Native } {
+    let g = rx_ensure_graph(cx)
+    let code = rx_begin_updates(cx, g, false)
+    let (ok, value) = rx_call_captured(cx, g, f, args)
+    if code != 0 {
+        rx_end_updates(cx, g, code)
+    }
+    if ok {
+        rx_finish_result(cx, g, value)
+    } else {
+        rx_finish_result(cx, g, UNDEFINED)
+    }
+}

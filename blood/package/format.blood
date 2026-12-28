@@ -1,0 +1,1038 @@
+/// Format 1 `.nshpkg` content parsing and manifest validation, ported from
+/// `nsh-package/src/package.rs`.
+///
+/// This module only parses and validates the unauthenticated package structure:
+/// the container layout, the strict header JSON, the file table and path rules,
+/// the file hashes, and the source/bytecode/source-map/asset views. It does not
+/// check certificates, signatures, revocation, rollback, runtime requirements or
+/// the certificate's app/time coverage. Those are authentication and trust
+/// decisions made by the caller on [`VerificationHandoff`], which carries the
+/// exact signed bytes, signature, context and certificate envelope.
+///
+/// A [`ParsedPackage`] and an [`UnverifiedContent`] are not trusted. Never load
+/// or execute their source or bytecode until the handoff has been authenticated
+/// by the signing-key module.
+namespace bsh.package
+
+/// The first package format: the files' bytes stored as they are.
+pub const FORMAT_1: u16 = 1
+
+/// The largest header JSON a package may carry.
+pub const MAX_HEADER: u64 = 16 << 20
+
+/// Bytes before the header: magic, format, flags and header length.
+pub const PACKAGE_PREFIX: u64 = 12
+
+/// Ed25519 signature bytes at the end of every package.
+pub const SIGNATURE_SIZE: u64 = 64
+
+/// The signature context of format 1 packages.
+pub const PACKAGE_CONTEXT_V1: str = "nsh-package-v1"
+
+/// Why a package could not be parsed or failed content validation.
+@derive(Eq)
+pub enum FormatError {
+    /// Malformed data or an invalid manifest.
+    Format { message: str }
+    /// A file's bytes do not match the SHA-256 in its header entry.
+    Integrity { path: str }
+}
+
+impl std.Show for FormatError {
+    fn show(error: Self, mut s: str) {
+        match error {
+            .Format { message } => {
+                s.push("not a valid nsh package: ")
+                s.push(message)
+            }
+            .Integrity { path } => {
+                s.push("file `")
+                s.push(path)
+                s.push("` does not match its hash")
+            }
+        }
+    }
+}
+
+/// The app a package holds (from its `nsh.json`).
+pub struct App {
+    /// Reverse-DNS id.
+    pub id: str
+    /// Display name.
+    pub name: str
+    /// Version string (`1.2.0`).
+    pub version: str
+    /// Build number.
+    pub build: u64
+}
+
+/// An extension API version: `MAJOR.MINOR`.
+@derive(Copy, Eq, Show)
+pub struct ApiVersion {
+    /// Changes or removals.
+    pub major: u32
+    /// Additions.
+    pub minor: u32
+}
+
+/// An extension API version.
+pub fn ApiVersion.new(major: u32, minor: u32) -> ApiVersion {
+    ApiVersion { major, minor }
+}
+
+/// Whether a host offering `host` runs an extension built for `built_for`.
+pub fn ApiVersion.accepts(host: ApiVersion, built_for: ApiVersion) -> bool {
+    host.major == built_for.major && host.minor >= built_for.minor
+}
+
+/// What makes a package an extension.
+pub struct Extension {
+    /// The id of the app it runs in.
+    pub host: str
+    /// The host API it was built for.
+    pub api: ApiVersion
+}
+
+/// Constructs an extension descriptor.
+pub fn Extension.new(move host: str, api: ApiVersion) -> Extension {
+    Extension { host, api }
+}
+
+/// What a known file entry is.
+@derive(Copy, Eq, Show)
+pub enum FileKind {
+    /// The bundle's JS source.
+    Source
+    /// The bundle as QuickJS bytecode.
+    Bytecode
+    /// The source map.
+    SourceMap
+    /// An asset (`asset:/<path>`).
+    Asset
+}
+
+/// One entry of the header's file table.
+pub struct FileEntry {
+    /// The file's path in the package.
+    pub path: str
+    /// The known kind, or `None` for a kind this runtime does not know.
+    pub kind: Option<FileKind>
+    /// Byte offset in the payload.
+    pub offset: u64
+    /// Byte length in the payload.
+    pub size: u64
+    /// Lowercase hex SHA-256 of the file's bytes.
+    pub sha256: str
+    /// Unknown fields a newer signer added; their presence keeps the file unused.
+    pub unknown_fields: Vec<str>
+}
+
+/// The known kind of `file`: a file with unknown fields is not used because
+/// those fields may change what its bytes mean.
+pub fn FileEntry.known_kind(file: FileEntry) -> Option<FileKind> {
+    if file.unknown_fields.len() > 0u64 {
+        return .None
+    }
+    file.kind
+}
+
+/// The certificate envelope as written in the header. Its `body` is base64 of
+/// the signed certificate JSON; signature checking belongs to the signing-key
+/// module, not this parser.
+pub struct CertificateWire {
+    /// Signed certificate JSON, base64.
+    pub body: str
+    /// Id of the root key that signed it.
+    pub signer: str
+    /// Root key signature, base64.
+    pub signature: str
+}
+
+/// A package's parsed header.
+pub struct Header {
+    /// The app (or the extension when `extension` is set).
+    pub app: App
+    /// The declared capabilities, if any.
+    pub capabilities: Option<std.json.Value>
+    /// The `BYTECODE_VERSION` its bytecode was compiled for.
+    pub bytecode_version: str
+    /// The minimum runtime, and any host requirements. `min_runtime` is always
+    /// `Some` for a parsed package header.
+    pub requirements: Requirements
+    /// Unix seconds when it was signed.
+    pub created_at: u64
+    /// The release key's certificate envelope.
+    pub certificate: CertificateWire
+    /// The file table, in payload order.
+    pub files: Vec<FileEntry>
+    /// Set when this is an extension package.
+    pub extension: Option<Extension>
+    /// Fields a runtime must understand.
+    pub critical: Vec<str>
+    /// Unknown top-level header fields, sorted and deduplicated.
+    pub unknown_fields: Vec<str>
+}
+
+/// The minimum runtime from the header (always present in a parsed package).
+pub fn Header.min_runtime(header: Header) -> str {
+    let min: Option<str> = header.requirements.min_runtime.clone()
+    match min {
+        .Some(value) => value,
+        .None => "",
+    }
+}
+
+/// Exact inputs an authenticator needs to verify the package's own signature.
+///
+/// The signature covers `signed_bytes` with the context `context` (in
+/// `nsh-package/src/keys.rs`: Ed25519 over `context + "\0" + SHA-256(message)`).
+/// `certificate` is carried so the authenticator can check the root's
+/// certificate and obtain the release key that signed `signature`. With the
+/// signing-key module, verify that key's `verify(context, signed_bytes,
+/// signature)` accepts over this exact message (after the root certificate
+/// itself passes its own check); never trust `ParsedPackage` before then.
+pub struct VerificationHandoff {
+    /// Signature domain separation for this format (`nsh-package-v1`).
+    pub context: str
+    /// Package format version (`1`).
+    pub format: u16
+    /// Raw flags from the header prefix. Format 1 never interpreted them; they
+    /// are part of the signed bytes exactly as stored.
+    pub flags: u16
+    /// Exact bytes before the trailing 64-byte signature: prefix, header JSON
+    /// bytes as written, and payload bytes as written.
+    pub signed_bytes: Vec<u8>
+    /// The trailing 64-byte Ed25519 signature.
+    pub signature: [u8; 64]
+    /// The release key's certificate envelope from the header.
+    pub certificate: CertificateWire
+}
+
+/// A structurally valid format 1 package that has NOT been authenticated.
+pub struct ParsedPackage {
+    /// Parsed header and validated manifest.
+    pub header: Header
+    /// Explicit handoff for signature verification.
+    pub handoff: VerificationHandoff
+    /// Offset of the payload in `handoff.signed_bytes`.
+    priv payload_start: u64
+}
+
+/// The selected, still unauthenticated package contents.
+pub struct UnverifiedContent {
+    /// Bundle source (always present).
+    pub source: str
+    /// Bytecode only when its version equals the runtime's bytecode version.
+    pub bytecode: Option<Vec<u8>>
+    /// Source map, when present and valid UTF-8.
+    pub source_map: Option<str>
+    /// Assets in header order.
+    pub assets: Vec<(str, Vec<u8>)>
+    /// What this runtime left unused (unknown header fields and files).
+    pub ignored: Vec<str>
+}
+
+priv fn format_error(message: str) -> FormatError {
+    FormatError.Format { message: message.clone() }
+}
+
+/// Strictly validates the header JSON (including rejecting lone surrogate
+/// escapes) and parses it into the owned DOM. The represented bytes are never
+/// reserialized; the handoff keeps the header's exact original bytes.
+priv fn parse_json_header(bytes: [u8]) -> std.json.Value fails { FormatError } {
+    let p: std.json.Pull = std.json.Pull.with_surrogates(bytes, .Reject)
+    let first: Option<std.json.Kind> = try {
+        p.next_doc()?
+    } catch {
+        std.json.Bad { .. } => fail format_error("header is not valid JSON"),
+    }
+    if first is .None {
+        fail format_error("header is empty")
+    }
+    try {
+        p.skip_value()?
+    } catch {
+        std.json.Bad { .. } => fail format_error("header is not valid JSON"),
+    }
+    if !p.at_end() {
+        fail format_error("header has trailing data")
+    }
+    try {
+        std.json.decode_bytes<std.json.Value>(bytes)?
+    } catch {
+        std.json.Bad { .. } => fail format_error("header is not valid JSON"),
+    }
+}
+
+priv fn json_string(v: std.json.Value) -> str fails { FormatError } {
+    match v {
+        .Str { value } => value.clone(),
+        .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => {
+            fail format_error("expected a string")
+        }
+    }
+}
+
+priv fn json_u64(v: std.json.Value) -> u64 fails { FormatError } {
+    match std.json.Value.as_u64(v) {
+        .Some(value) => value,
+        .None => fail format_error("expected an unsigned integer"),
+    }
+}
+
+priv fn parse_app(v: std.json.Value) -> App fails { FormatError } {
+    match v {
+        .Object { keys, values } => {
+            let id: Option<str> = .None
+            let name: Option<str> = .None
+            let version: Option<str> = .None
+            let build: Option<u64> = .None
+            let seen_id: bool = false
+            let seen_name: bool = false
+            let seen_version: bool = false
+            let seen_build: bool = false
+            let count: u64 = keys.len()
+            for i in 0..count {
+                let key: str = keys[i].clone()
+                if key == "id" {
+                    if seen_id { fail format_error("duplicate field `id`") }
+                    seen_id = true
+                    id = .Some(json_string(values[i])?)
+                } else if key == "name" {
+                    if seen_name { fail format_error("duplicate field `name`") }
+                    seen_name = true
+                    name = .Some(json_string(values[i])?)
+                } else if key == "version" {
+                    if seen_version { fail format_error("duplicate field `version`") }
+                    seen_version = true
+                    version = .Some(json_string(values[i])?)
+                } else if key == "build" {
+                    if seen_build { fail format_error("duplicate field `build`") }
+                    seen_build = true
+                    build = .Some(json_u64(values[i])?)
+                }
+            }
+            let id_value = match id {
+                .Some(value) => value,
+                .None => fail format_error("missing app.id"),
+            }
+            let name_value = match name {
+                .Some(value) => value,
+                .None => fail format_error("missing app.name"),
+            }
+            let version_value = match version {
+                .Some(value) => value,
+                .None => fail format_error("missing app.version"),
+            }
+            let build_value = match build {
+                .Some(value) => value,
+                .None => fail format_error("missing app.build"),
+            }
+            App { id: id_value, name: name_value, version: version_value, build: build_value }
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {
+            fail format_error("app is not an object")
+        }
+    }
+}
+
+priv fn parse_certificate(v: std.json.Value) -> CertificateWire fails { FormatError } {
+    match v {
+        .Object { keys, values } => {
+            let body: Option<str> = .None
+            let signer: Option<str> = .None
+            let signature: Option<str> = .None
+            let seen_body: bool = false
+            let seen_signer: bool = false
+            let seen_signature: bool = false
+            let count: u64 = keys.len()
+            for i in 0..count {
+                let key: str = keys[i].clone()
+                if key == "body" {
+                    if seen_body { fail format_error("duplicate certificate field `body`") }
+                    seen_body = true
+                    body = .Some(json_string(values[i])?)
+                } else if key == "signer" {
+                    if seen_signer { fail format_error("duplicate certificate field `signer`") }
+                    seen_signer = true
+                    signer = .Some(json_string(values[i])?)
+                } else if key == "signature" {
+                    if seen_signature { fail format_error("duplicate certificate field `signature`") }
+                    seen_signature = true
+                    signature = .Some(json_string(values[i])?)
+                } else {
+                    fail format_error("unknown certificate field")
+                }
+            }
+            let body_value = match body {
+                .Some(value) => value,
+                .None => fail format_error("missing certificate.body"),
+            }
+            let signer_value = match signer {
+                .Some(value) => value,
+                .None => fail format_error("missing certificate.signer"),
+            }
+            let signature_value = match signature {
+                .Some(value) => value,
+                .None => fail format_error("missing certificate.signature"),
+            }
+            CertificateWire { body: body_value, signer: signer_value, signature: signature_value }
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {
+            fail format_error("certificate is not an object")
+        }
+    }
+}
+
+priv fn parse_u32_digits(bytes: [u8]) -> Option<u32> {
+    if bytes.len == 0u64 { return .None }
+    let value: u64 = 0
+    for i in 0..bytes.len {
+        let b: u8 = bytes[i]
+        if b < '0' || b > '9' { return .None }
+        value = value * 10u64 + (b - '0').to_u64()
+        if value > std.u32.MAX.to_u64() { return .None }
+    }
+    .Some(value.to_u32())
+}
+
+priv fn parse_api_version(s: str) -> ApiVersion fails { FormatError } {
+    let bytes: [u8] = s
+    let dot: Option<u64> = .None
+    for i in 0..bytes.len {
+        if bytes[i] == '.' {
+            dot = .Some(i)
+            break
+        }
+    }
+    let at = match dot {
+        .Some(value) => value,
+        .None => fail format_error("API version is not MAJOR.MINOR"),
+    }
+    let major = match parse_u32_digits(bytes[0..at]) {
+        .Some(value) => value,
+        .None => fail format_error("API version is not MAJOR.MINOR"),
+    }
+    let minor = match parse_u32_digits(bytes[at + 1u64..bytes.len]) {
+        .Some(value) => value,
+        .None => fail format_error("API version is not MAJOR.MINOR"),
+    }
+    ApiVersion.new(major, minor)
+}
+
+priv fn parse_extension(v: std.json.Value) -> Extension fails { FormatError } {
+    match v {
+        .Object { keys, values } => {
+            let host: Option<str> = .None
+            let api: Option<ApiVersion> = .None
+            let seen_host: bool = false
+            let seen_api: bool = false
+            let count: u64 = keys.len()
+            for i in 0..count {
+                let key: str = keys[i].clone()
+                if key == "host" {
+                    if seen_host { fail format_error("duplicate extension field `host`") }
+                    seen_host = true
+                    host = .Some(json_string(values[i])?)
+                } else if key == "api" {
+                    if seen_api { fail format_error("duplicate extension field `api`") }
+                    seen_api = true
+                    api = .Some(parse_api_version(json_string(values[i])?)?)
+                }
+            }
+            let host_value = match host {
+                .Some(value) => value,
+                .None => fail format_error("missing extension.host"),
+            }
+            let api_value = match api {
+                .Some(value) => value,
+                .None => fail format_error("missing extension.api"),
+            }
+            Extension { host: host_value, api: api_value }
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {
+            fail format_error("extension is not an object")
+        }
+    }
+}
+
+priv fn parse_requirement(v: std.json.Value) -> NshmRequirement fails { FormatError } {
+    match v {
+        .Object { keys, values } => {
+            let version: Option<str> = .None
+            let optional: bool = false
+            let seen_version: bool = false
+            let seen_optional: bool = false
+            let count: u64 = keys.len()
+            for i in 0..count {
+                let key: str = keys[i].clone()
+                if key == "version" {
+                    if seen_version { fail format_error("duplicate requirement field `version`") }
+                    seen_version = true
+                    version = .Some(json_string(values[i])?)
+                } else if key == "optional" {
+                    if seen_optional { fail format_error("duplicate requirement field `optional`") }
+                    seen_optional = true
+                    match values[i] {
+                        .Bool { value } => optional = value,
+                        .Null | .Number { .. } | .Str { .. } | .List { .. } | .Object { .. } => {
+                            fail format_error("requirement.optional is not a boolean")
+                        }
+                    }
+                }
+            }
+            let version_value = match version {
+                .Some(value) => value,
+                .None => fail format_error("missing requirement.version"),
+            }
+            NshmRequirement { version: version_value, optional: optional }
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {
+            fail format_error("nshm requirement is not an object")
+        }
+    }
+}
+
+priv fn parse_requires(v: std.json.Value) -> Map<str, NshmRequirement> fails { FormatError } {
+    match v {
+        .Object { keys, values } => {
+            let map: Map<str, NshmRequirement> = Map.new()
+            let count: u64 = keys.len()
+            for i in 0..count {
+                let key: str = keys[i].clone()
+                let requirement: NshmRequirement = parse_requirement(values[i])?
+                map.insert(key, requirement)
+            }
+            map
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {
+            fail format_error("requires is not an object")
+        }
+    }
+}
+
+priv fn parse_string_list(v: std.json.Value, what: str) -> Vec<str> fails { FormatError } {
+    match v {
+        .List { items } => {
+            let out: Vec<str> = []
+            let count: u64 = items.len()
+            for i in 0..count {
+                let item: str = json_string(items[i])?
+                out.push(item)
+            }
+            out
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {
+            fail format_error("${what} is not a list of strings")
+        }
+    }
+}
+
+priv fn parse_parts(v: std.json.Value) -> Vec<str> fails { FormatError } {
+    let parts: Vec<str> = parse_string_list(v, "parts")?
+    parts.sort()
+    parts.dedup()
+    parts
+}
+
+priv fn parse_critical(v: std.json.Value) -> Vec<str> fails { FormatError } {
+    parse_string_list(v, "critical")?
+}
+
+priv fn parse_file_kind(kind: str) -> Option<FileKind> {
+    if kind == "source" { return .Some(.Source) }
+    if kind == "bytecode" { return .Some(.Bytecode) }
+    if kind == "sourceMap" { return .Some(.SourceMap) }
+    if kind == "asset" { return .Some(.Asset) }
+    .None
+}
+
+priv fn parse_file_entry(v: std.json.Value) -> FileEntry fails { FormatError } {
+    match v {
+        .Object { keys, values } => {
+            let path: Option<str> = .None
+            let kind: Option<FileKind> = .None
+            let offset: Option<u64> = .None
+            let size: Option<u64> = .None
+            let sha256: Option<str> = .None
+            let unknown_fields: Vec<str> = []
+            let seen_path: bool = false
+            let seen_kind: bool = false
+            let seen_offset: bool = false
+            let seen_size: bool = false
+            let seen_sha256: bool = false
+            let count: u64 = keys.len()
+            for i in 0..count {
+                let key: str = keys[i].clone()
+                if key == "path" {
+                    if seen_path { fail format_error("duplicate file field `path`") }
+                    seen_path = true
+                    path = .Some(json_string(values[i])?)
+                } else if key == "kind" {
+                    if seen_kind { fail format_error("duplicate file field `kind`") }
+                    seen_kind = true
+                    let text: str = json_string(values[i])?
+                    kind = parse_file_kind(text)
+                } else if key == "offset" {
+                    if seen_offset { fail format_error("duplicate file field `offset`") }
+                    seen_offset = true
+                    offset = .Some(json_u64(values[i])?)
+                } else if key == "size" {
+                    if seen_size { fail format_error("duplicate file field `size`") }
+                    seen_size = true
+                    size = .Some(json_u64(values[i])?)
+                } else if key == "sha256" {
+                    if seen_sha256 { fail format_error("duplicate file field `sha256`") }
+                    seen_sha256 = true
+                    sha256 = .Some(json_string(values[i])?)
+                } else {
+                    unknown_fields.push(key)
+                }
+            }
+            unknown_fields.sort()
+            unknown_fields.dedup()
+            let path_value = match path {
+                .Some(value) => value,
+                .None => fail format_error("missing file.path"),
+            }
+            let offset_value = match offset {
+                .Some(value) => value,
+                .None => fail format_error("missing file.offset"),
+            }
+            let size_value = match size {
+                .Some(value) => value,
+                .None => fail format_error("missing file.size"),
+            }
+            let sha_value = match sha256 {
+                .Some(value) => value,
+                .None => fail format_error("missing file.sha256"),
+            }
+            FileEntry {
+                path: path_value,
+                kind: kind,
+                offset: offset_value,
+                size: size_value,
+                sha256: sha_value,
+                unknown_fields: unknown_fields,
+            }
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {
+            fail format_error("file entry is not an object")
+        }
+    }
+}
+
+priv fn parse_files(v: std.json.Value) -> Vec<FileEntry> fails { FormatError } {
+    match v {
+        .List { items } => {
+            let files: Vec<FileEntry> = []
+            let count: u64 = items.len()
+            for i in 0..count {
+                files.push(parse_file_entry(items[i])?)
+            }
+            files
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {
+            fail format_error("files is not a list")
+        }
+    }
+}
+
+priv fn check_app_id(id: str) fails { FormatError } {
+    if id.len() == 0u64 || id == "." || id == ".." {
+        fail format_error("invalid app id `${id}`")
+    }
+    let bytes: [u8] = id
+    for i in 0..bytes.len {
+        let c: u8 = bytes[i]
+        if c == '/' || c == '\\' || c == ':' || c == 0u8 {
+            fail format_error("invalid app id `${id}`")
+        }
+    }
+}
+
+priv fn check_path(path: str) fails { FormatError } {
+    if path.len() == 0u64 || path.starts_with("/") {
+        fail format_error("invalid file path `${path}`")
+    }
+    let bytes: [u8] = path
+    for i in 0..bytes.len {
+        let c: u8 = bytes[i]
+        if c == '\\' || c == ':' || c == 0u8 {
+            fail format_error("invalid file path `${path}`")
+        }
+    }
+    let segments: Vec<str> = path.split("/")
+    for segment in segments {
+        if segment.len() == 0u64 || segment == "." || segment == ".." {
+            fail format_error("invalid file path `${path}`")
+        }
+    }
+}
+
+priv fn sorted_contains(paths: [str], want: view str) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = paths.len
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if paths[mid] == want {
+            return true
+        }
+        if paths[mid] < want {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+priv fn check_assets(files: Vec<FileEntry>) fails { FormatError } {
+    let paths: Vec<str> = []
+    for file in files {
+        if file.known_kind() is .Some(.Asset) {
+            check_path(file.path)?
+            paths.push(file.path.clone())
+        }
+    }
+    if paths.len() == 0u64 { return }
+    paths.sort()
+    for i in 1..paths.len() {
+        if paths[i] == paths[i - 1u64] {
+            fail format_error("duplicate file path `${paths[i]}`")
+        }
+    }
+    for path in paths {
+        let bytes: [u8] = path
+        for i in 0..bytes.len {
+            if bytes[i] == '/' {
+                let prefix: view str = path[0..i]
+                if sorted_contains(paths, prefix) {
+                    fail format_error("file path `${prefix}` is a directory of `${path}`")
+                }
+            }
+        }
+    }
+}
+
+priv fn parse_header(bytes: [u8]) -> Header fails { FormatError } {
+    let root: std.json.Value = parse_json_header(bytes)?
+    match root {
+        .Object { keys, values } => {
+            let app: Option<App> = .None
+            let capabilities: Option<std.json.Value> = .None
+            let bytecode_version: Option<str> = .None
+            let min_runtime: Option<str> = .None
+            let created_at: Option<u64> = .None
+            let certificate: Option<CertificateWire> = .None
+            let files: Option<Vec<FileEntry>> = .None
+            let extension: Option<Extension> = .None
+            let requires_field: Option<Map<str, NshmRequirement>> = .None
+            let parts: Option<Vec<str>> = .None
+            let critical: Option<Vec<str>> = .None
+            let unknown_fields: Vec<str> = []
+            let seen_app: bool = false
+            let seen_capabilities: bool = false
+            let seen_bytecode_version: bool = false
+            let seen_min_runtime: bool = false
+            let seen_created_at: bool = false
+            let seen_certificate: bool = false
+            let seen_files: bool = false
+            let seen_extension: bool = false
+            let seen_requires: bool = false
+            let seen_parts: bool = false
+            let seen_critical: bool = false
+            let count: u64 = keys.len()
+            for i in 0..count {
+                let key: str = keys[i].clone()
+                if key == "app" {
+                    if seen_app { fail format_error("duplicate header field `app`") }
+                    seen_app = true
+                    app = .Some(parse_app(values[i])?)
+                } else if key == "capabilities" {
+                    if seen_capabilities { fail format_error("duplicate header field `capabilities`") }
+                    seen_capabilities = true
+                    if std.json.Value.is_null(values[i]) {
+                        capabilities = .None
+                    } else {
+                        capabilities = .Some(values[i].clone())
+                    }
+                } else if key == "bytecodeVersion" {
+                    if seen_bytecode_version { fail format_error("duplicate header field `bytecodeVersion`") }
+                    seen_bytecode_version = true
+                    bytecode_version = .Some(json_string(values[i])?)
+                } else if key == "minRuntime" {
+                    if seen_min_runtime { fail format_error("duplicate header field `minRuntime`") }
+                    seen_min_runtime = true
+                    min_runtime = .Some(json_string(values[i])?)
+                } else if key == "createdAt" {
+                    if seen_created_at { fail format_error("duplicate header field `createdAt`") }
+                    seen_created_at = true
+                    created_at = .Some(json_u64(values[i])?)
+                } else if key == "certificate" {
+                    if seen_certificate { fail format_error("duplicate header field `certificate`") }
+                    seen_certificate = true
+                    certificate = .Some(parse_certificate(values[i])?)
+                } else if key == "files" {
+                    if seen_files { fail format_error("duplicate header field `files`") }
+                    seen_files = true
+                    files = .Some(parse_files(values[i])?)
+                } else if key == "extension" {
+                    if seen_extension { fail format_error("duplicate header field `extension`") }
+                    seen_extension = true
+                    if std.json.Value.is_null(values[i]) {
+                        extension = .None
+                    } else {
+                        extension = .Some(parse_extension(values[i])?)
+                    }
+                } else if key == "requires" {
+                    if seen_requires { fail format_error("duplicate header field `requires`") }
+                    seen_requires = true
+                    requires_field = .Some(parse_requires(values[i])?)
+                } else if key == "parts" {
+                    if seen_parts { fail format_error("duplicate header field `parts`") }
+                    seen_parts = true
+                    parts = .Some(parse_parts(values[i])?)
+                } else if key == "critical" {
+                    if seen_critical { fail format_error("duplicate header field `critical`") }
+                    seen_critical = true
+                    critical = .Some(parse_critical(values[i])?)
+                } else {
+                    unknown_fields.push(key)
+                }
+            }
+            unknown_fields.sort()
+            unknown_fields.dedup()
+            let app_value = match app {
+                .Some(value) => value,
+                .None => fail format_error("missing header field `app`"),
+            }
+            let bytecode_value = match bytecode_version {
+                .Some(value) => value,
+                .None => fail format_error("missing header field `bytecodeVersion`"),
+            }
+            let min_runtime_value = match min_runtime {
+                .Some(value) => value,
+                .None => fail format_error("missing header field `minRuntime`"),
+            }
+            let created_value = match created_at {
+                .Some(value) => value,
+                .None => fail format_error("missing header field `createdAt`"),
+            }
+            let certificate_value = match certificate {
+                .Some(value) => value,
+                .None => fail format_error("missing header field `certificate`"),
+            }
+            let files_value = match files {
+                .Some(value) => value,
+                .None => fail format_error("missing header field `files`"),
+            }
+            let requires_value: Map<str, NshmRequirement> = match requires_field {
+                .Some(value) => value,
+                .None => Map.new(),
+            }
+            let parts_value: Vec<str> = match parts {
+                .Some(value) => value,
+                .None => [],
+            }
+            let critical_value: Vec<str> = match critical {
+                .Some(value) => value,
+                .None => [],
+            }
+            check_app_id(app_value.id)?
+            for field in critical_value {
+                let found: bool = false
+                for unknown in unknown_fields {
+                    if unknown == field {
+                        found = true
+                    }
+                }
+                if found {
+                    fail format_error("it needs `${field}`, which this runtime does not support (a newer runtime does)")
+                }
+            }
+            let requirements: Requirements = Requirements.new(move min_runtime_value)
+            requirements.r#requires = move requires_value
+            requirements.parts = move parts_value
+            Header {
+                app: app_value,
+                capabilities: capabilities,
+                bytecode_version: bytecode_value,
+                requirements: requirements,
+                created_at: created_value,
+                certificate: certificate_value,
+                files: files_value,
+                extension: extension,
+                critical: critical_value,
+                unknown_fields: unknown_fields,
+            }
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {
+            fail format_error("header is not an object")
+        }
+    }
+}
+
+priv fn check_tiling(files: Vec<FileEntry>, payload_len: u64) fails { FormatError } {
+    let expected: u64 = 0u64
+    for file in files {
+        if file.offset != expected {
+            fail format_error("the file table does not match the data")
+        }
+        expected = try {
+            file.offset.checked_add(file.size)?
+        } catch {
+            std.Overflow { .. } => fail format_error("the file table sizes overflow"),
+        }
+    }
+    if expected != payload_len {
+        fail format_error("the file table does not match the data")
+    }
+}
+
+priv fn file_slice(payload: [u8], file: FileEntry) -> [u8] fails { FormatError } {
+    let end: u64 = try {
+        file.offset.checked_add(file.size)?
+    } catch {
+        std.Overflow { .. } => fail format_error("file `${file.path}` out of range"),
+    }
+    if file.offset > payload.len || end > payload.len {
+        fail format_error("file `${file.path}` out of range")
+    }
+    payload[file.offset..end]
+}
+
+priv fn check_file_data(payload: [u8], file: FileEntry) -> [u8] fails { FormatError } {
+    let data: [u8] = file_slice(payload, file)?
+    let digest: str = std.enc.hex_32(std.crypto.sha256(data))
+    if digest != file.sha256 {
+        fail FormatError.Integrity { path: file.path.clone() }
+    }
+    data
+}
+
+/// Parses and structurally validates a format 1 package. This never checks a
+/// signature or certificate; callers must authenticate [`ParsedPackage.handoff`]
+/// before trusting its header or selected content.
+pub fn parse_format1(bytes: [u8]) -> ParsedPackage fails { FormatError } {
+    if bytes.len < PACKAGE_PREFIX + SIGNATURE_SIZE {
+        fail format_error("bad magic")
+    }
+    if bytes[0] != 'N' || bytes[1] != 'S' || bytes[2] != 'H' || bytes[3] != 'P' {
+        fail format_error("bad magic")
+    }
+    let format: u16 = std.bytes.load_u16_le(bytes, 4u64)
+    if format != FORMAT_1 {
+        fail format_error("format ${format}, this parser reads format ${FORMAT_1}")
+    }
+    let flags: u16 = std.bytes.load_u16_le(bytes, 6u64)
+    let header_len: u64 = std.bytes.load_u32_le(bytes, 8u64).to_u64()
+    if header_len > MAX_HEADER {
+        fail format_error("header length out of range")
+    }
+    let signed_end: u64 = bytes.len - SIGNATURE_SIZE
+    let header_end: u64 = PACKAGE_PREFIX + header_len
+    if header_end > signed_end {
+        fail format_error("header length out of range")
+    }
+    let header_bytes: [u8] = bytes[PACKAGE_PREFIX..header_end]
+    let payload: [u8] = bytes[header_end..signed_end]
+    let header: Header = parse_header(header_bytes)?
+    check_tiling(header.files, payload.len)?
+    check_assets(header.files)?
+    let seen_source: bool = false
+    for file in header.files {
+        let data: [u8] = check_file_data(payload, file)?
+        if file.known_kind() is .Some(.Source) {
+            try {
+                std.bytes.validate_utf8(data)?
+            } catch {
+                std.Malformed { .. } => fail format_error("source is not UTF-8"),
+            }
+            seen_source = true
+        }
+    }
+    if !seen_source {
+        fail format_error("no bundle source")
+    }
+    let signed: Vec<u8> = bytes[0..signed_end].to_vec()
+    let signature: [u8; 64] = [0u8; 64]
+    for i in 0..64u64 {
+        signature[i] = bytes[signed_end + i]
+    }
+    let certificate = CertificateWire {
+        body: header.certificate.body.clone(),
+        signer: header.certificate.signer.clone(),
+        signature: header.certificate.signature.clone(),
+    }
+    let handoff = VerificationHandoff {
+        context: PACKAGE_CONTEXT_V1,
+        format: format,
+        flags: flags,
+        signed_bytes: signed,
+        signature: signature,
+        certificate: certificate,
+    }
+    ParsedPackage { header: header, handoff: handoff, payload_start: header_end }
+}
+
+/// Selects the bundle's source, version-matched bytecode, source map and assets
+/// from an unauthenticated parsed package, and records ignored unknown fields.
+/// The result is still unauthenticated; authenticate the handoff first.
+pub fn select_content(parsed: ParsedPackage, bytecode_version: str) -> UnverifiedContent fails { FormatError } {
+    let payload_start: u64 = parsed.payload_start
+    let payload_end: u64 = parsed.handoff.signed_bytes.len()
+    if payload_start > payload_end {
+        fail format_error("payload offset out of range")
+    }
+    let payload: [u8] = parsed.handoff.signed_bytes[payload_start..payload_end]
+    let ignored: Vec<str> = []
+    for field in parsed.header.unknown_fields {
+        ignored.push("header field `${field}`")
+    }
+    let source: str = ""
+    let bytecode: Option<Vec<u8>> = .None
+    let source_map: Option<str> = .None
+    let assets: Vec<(str, Vec<u8>)> = []
+    for file in parsed.header.files {
+        let kind: Option<FileKind> = file.known_kind()
+        if kind is .None {
+            ignored.push("file `${file.path}`")
+            continue
+        }
+        let data: [u8] = file_slice(payload, file)?
+        match kind {
+            .Some(.Source) => {
+                source = try {
+                    std.bytes.to_str(data)?
+                } catch {
+                    std.Malformed { .. } => fail format_error("source is not UTF-8"),
+                }
+            }
+            .Some(.Bytecode) => {
+                if parsed.header.bytecode_version == bytecode_version {
+                    bytecode = .Some(data.to_vec())
+                }
+            }
+            .Some(.SourceMap) => {
+                let text: Option<str> = try {
+                    .Some(std.bytes.to_str(data)?)
+                } catch {
+                    std.Malformed { .. } => .None,
+                }
+                source_map = text
+            }
+            .Some(.Asset) => {
+                assets.push((file.path.clone(), data.to_vec()))
+            }
+            .None => ()
+        }
+    }
+    UnverifiedContent {
+        source: source,
+        bytecode: bytecode,
+        source_map: source_map,
+        assets: assets,
+        ignored: ignored,
+    }
+}

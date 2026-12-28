@@ -1,0 +1,581 @@
+/// Terminal startup replies and capability detection ported from
+/// `crates/nsh-tui-host/src/terminal.rs` (`Replies`, `parse_replies`,
+/// `parse_color`, `capabilities`, `keyboard_protocol`,
+/// `synchronized_output`).
+///
+/// Nothing here reads the process environment: callers build an
+/// `Environment` snapshot and pass it in, so every detection function is
+/// pure and testable without a platform singleton.
+namespace bsh.tui
+
+/// The terminal's color scheme, inferred from the background color.
+@derive(Copy, Eq, Show, std.Default)
+pub enum ColorScheme {
+    /// Dark background (the default when unknown).
+    @std.Default(default) Dark
+    /// Light background.
+    Light
+}
+
+/// How a terminal shows pictures.
+@derive(Copy, Eq, Show, std.Default)
+pub enum Graphics {
+    /// Upper-half block cells (two pixels per cell); the default.
+    @std.Default(default) Blocks
+    /// Kitty/Ghostty Unicode placeholders.
+    KittyPlaceholders
+}
+
+/// The environment variables relevant to terminal feature detection, held
+/// as a snapshot rather than read from the process.
+pub struct Environment {
+    priv pairs: Vec<(str, str)>
+}
+
+/// An empty environment.
+pub fn Environment.new() -> Environment {
+    Environment { pairs: [] }
+}
+
+/// A copy of `env` with `key` set to `value`.
+pub fn Environment.with(move env: Environment, key: str, value: str) -> Environment {
+    let out = move env
+    out.pairs.push((key.clone(), value.clone()))
+    out
+}
+
+/// The value of `key`, if present.
+pub fn Environment.lookup(env: Environment, key: str) -> Option<str> {
+    let i = 0u64
+    while i < env.pairs.len() {
+        if env.pairs[i].0 == key {
+            return .Some(env.pairs[i].1.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// The lowercase ASCII value of `key`, if present.
+pub fn Environment.lower(env: Environment, key: str) -> Option<str> {
+    match env.lookup(key) {
+        .Some(value) => .Some(std.text.ascii_lower_str(value))
+        .None => .None
+    }
+}
+
+/// Whether `key` is present and non-empty.
+pub fn Environment.non_empty(env: Environment, key: str) -> bool {
+    match env.lookup(key) {
+        .Some(value) => !value.is_empty()
+        .None => false
+    }
+}
+
+/// The terminal's answers to the startup queries.
+@derive(Copy, Eq, Show, std.Default)
+pub struct Replies {
+    /// OSC 10 default foreground.
+    pub foreground: Option<Rgb> = .None
+    /// OSC 11 default background.
+    pub background: Option<Rgb> = .None
+    /// The terminal answered the kitty keyboard flags query.
+    pub keyboard: bool = false
+    /// The terminal reported synchronized output (mode 2026) set.
+    pub synchronized: bool = false
+    /// The terminal answered the kitty graphics query with `OK`.
+    pub graphics: bool = false
+    /// Cell pixels `(width, height)` from `CSI 6 ; h ; w t`.
+    pub cell_pixels: Option<(u16, u16)> = .None
+    /// DA1 arrived: no further answer will come.
+    pub complete: bool = false
+}
+
+/// Terminal properties determined by the host and its startup answers.
+@derive(Copy, Eq, Show, std.Default)
+pub struct TerminalCapabilities {
+    /// System appearance inferred from the background.
+    pub background: ColorScheme = .Dark
+    /// The colors the terminal can show.
+    pub colors: ColorDepth = .TrueColor
+    /// OSC 11 default background.
+    pub background_color: Option<Rgb> = .None
+    /// OSC 10 default foreground.
+    pub foreground_color: Option<Rgb> = .None
+    /// The terminal reports Command/Super through the kitty keyboard protocol.
+    pub command_key: bool = false
+    /// The terminal takes OSC 8 hyperlinks (false on the Linux console).
+    pub hyperlinks: bool = true
+    /// How the terminal shows pictures.
+    pub graphics: Graphics = .Blocks
+    /// Cell pixels from `CSI 16 t`, when answered.
+    pub cell_pixels: Option<(u16, u16)> = .None
+    /// The kitty keyboard protocol was detected.
+    pub keyboard: bool = false
+    /// Synchronized updates (mode 2026) may be used.
+    pub synchronized: bool = false
+}
+
+/// Parses an X11 color specification (`rgb:` or `rgba:` with one to four
+/// hex digits per `/`-separated channel), scaling to eight bits.
+pub fn parse_color(value: str) -> Option<Rgb> {
+    let channels: str = if value.starts_with("rgb:") {
+        value[4u64..].clone()
+    } else if value.starts_with("rgba:") {
+        value[5u64..].clone()
+    } else {
+        return .None
+    }
+    let parts = std.text.split(channels, "/")
+    if parts.len() != 3u64 {
+        return .None
+    }
+    let r = match terminal_hex_channel(parts[0]) {
+        .Some(channel) => channel
+        .None => return .None
+    }
+    let g = match terminal_hex_channel(parts[1]) {
+        .Some(channel) => channel
+        .None => return .None
+    }
+    let b = match terminal_hex_channel(parts[2]) {
+        .Some(channel) => channel
+        .None => return .None
+    }
+    .Some(Rgb { r: r, g: g, b: b })
+}
+
+/// One 1–4 digit hex channel scaled to eight bits.
+priv fn terminal_hex_channel(part: str) -> Option<u8> {
+    let length = part.len()
+    if length == 0u64 || length > 4u64 {
+        return .None
+    }
+    let value: u32 = 0u32
+    for ch: u32 in part.chars() {
+        let digit: u32 = if ch >= '0' && ch <= '9' {
+            ch - '0'
+        } else if ch >= 'a' && ch <= 'f' {
+            ch - 'a' + 10u32
+        } else if ch >= 'A' && ch <= 'F' {
+            ch - 'A' + 10u32
+        } else {
+            return .None
+        }
+        value = value * 16u32 + digit
+    }
+    let max: u32 = (1u32 << (4u32 * length.to_u32())) - 1u32
+    .Some(((value * 255u32 + max / 2u32) / max).to_u8())
+}
+
+/// Scans for `want` in `bytes[from..end]`.
+priv fn terminal_find_byte(bytes: [u8], from: u64, end: u64, want: u8) -> Option<u64> {
+    let limit = if end < bytes.len() { end } else { bytes.len() }
+    let i = from
+    while i < limit {
+        if bytes[i] == want {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Parses the terminal's answers to OSC 10/11, kitty keyboard flags, mode
+/// 2026 DECRQM, kitty graphics, Cell pixels and DA1 from `bytes`.
+pub fn parse_replies(bytes: [u8]) -> Replies {
+    let out = Replies {}
+    let length = bytes.len()
+    let i = 0u64
+    while i + 1u64 < length {
+        if bytes[i] != 27u8 {
+            i += 1u64
+            continue
+        }
+        let kind = bytes[i + 1u64]
+        if kind == 93u8 {
+            let body_start = i + 2u64
+            let bel = terminal_find_byte(bytes, body_start, length, 7u8)
+            let esc = terminal_find_byte(bytes, body_start, length, 27u8)
+            let end_abs: u64 = match bel {
+                .Some(value) => match esc {
+                    .Some(other) => if value <= other { value } else { other }
+                    .None => value
+                }
+                .None => match esc {
+                    .Some(value) => value
+                    .None => length
+                }
+            }
+            let end = end_abs - body_start
+            let text = std.text.from_utf8_lossy(bytes[body_start..end_abs])
+            let semi = terminal_find_str_byte(text, ';')
+            if semi is .Some(at) {
+                let code = text[0u64..at].clone()
+                let value = text[at + 1u64..].clone()
+                let color = parse_color(value)
+                if code == "10" {
+                    if color is .Some(rgb) {
+                        out.foreground = .Some(rgb)
+                    }
+                } else if code == "11" {
+                    if color is .Some(rgb) {
+                        out.background = .Some(rgb)
+                    }
+                }
+            }
+            i += 2u64 + end
+            continue
+        }
+        if kind == 91u8 {
+            let body_start = i + 2u64
+            let final_abs = terminal_csi_final(bytes, body_start, length)
+            match final_abs {
+                .None => break
+                .Some(pos) => {
+                    let end = pos - body_start
+                    let final = bytes[pos]
+                    if final == 116u8 && end >= 2u64
+                        && bytes[body_start] == '6'
+                        && bytes[body_start + 1u64] == ';'
+                    {
+                        let size_text = std.text.from_utf8_lossy(bytes[body_start + 2u64..pos])
+                        let parts = std.text.split(size_text, ";")
+                        if parts.len() >= 2u64 {
+                            let height = terminal_parse_positive_u16(parts[0])
+                            let width = terminal_parse_positive_u16(parts[1])
+                            match height {
+                                .Some(h) => match width {
+                                    .Some(w) => out.cell_pixels = .Some((w, h))
+                                    .None => ()
+                                }
+                                .None => ()
+                            }
+                        }
+                    }
+                    if end >= 1u64 && bytes[body_start] == 63u8 {
+                        if final == 117u8 {
+                            out.keyboard = true
+                        } else if final == 99u8 {
+                            out.complete = true
+                        } else if final == 121u8 && end == 8u64 {
+                            // `?2026;1$y` … `?2026;4$y` means mode known/set.
+                            let known = bytes[body_start + 6u64] >= '1'
+                                && bytes[body_start + 6u64] <= '3'
+                            if known && bytes[body_start + 7u64] == '$' {
+                                out.synchronized = true
+                            }
+                        }
+                    }
+                    i += 3u64 + end
+                }
+            }
+            continue
+        }
+        if kind == 95u8 {
+            let body_start = i + 2u64
+            let st = terminal_find_st(bytes, body_start, length)
+            let end_abs: u64 = match st {
+                .Some(pos) => pos
+                .None => length
+            }
+            let end = end_abs - body_start
+            let reply = bytes[body_start..end_abs]
+            if reply.len() > 0u64 && reply[0] == 71u8 {
+                let text = std.text.from_utf8_lossy(reply[1u64..])
+                let semi = terminal_find_str_byte(text, ';')
+                if semi is .Some(at) {
+                    let keys_text = text[0u64..at].clone()
+                    let message = text[at + 1u64..].clone()
+                    let keys = std.text.split(keys_text, ",")
+                    let has_id = false
+                    for key in keys {
+                        if key == "i=31" {
+                            has_id = true
+                        }
+                    }
+                    if has_id && message == "OK" {
+                        out.graphics = true
+                    }
+                }
+            }
+            i += 2u64 + end
+            continue
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Finds the first `want` byte in a string.
+priv fn terminal_find_str_byte(value: str, want: u8) -> Option<u64> {
+    let i = 0u64
+    while i < value.len() {
+        if value.byte(i) == want {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds a CSI final byte (`0x40..=0x7e`).
+priv fn terminal_csi_final(bytes: [u8], from: u64, end: u64) -> Option<u64> {
+    let limit = if end < bytes.len() { end } else { bytes.len() }
+    let i = from
+    while i < limit {
+        let b = bytes[i]
+        if b >= 0x40u8 && b <= 0x7eu8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds the ESC of a String Terminator (`ESC \`).
+priv fn terminal_find_st(bytes: [u8], from: u64, end: u64) -> Option<u64> {
+    let limit = if end < bytes.len() { end } else { bytes.len() }
+    let i = from
+    while i + 1u64 < limit {
+        if bytes[i] == 27u8 && bytes[i + 1u64] == 92u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Parses a positive `u16`, returning `None` for zero or malformed sizes.
+priv fn terminal_parse_positive_u16(value: str) -> Option<u16> {
+    let parsed = try {
+        std.num.parse_u64(value)?
+    } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow {} => return .None
+    }
+    if parsed == 0u64 || parsed > 65535u64 {
+        return .None
+    }
+    .Some(parsed.to_u16())
+}
+
+/// Whether the environment names a terminal known to draw 24-bit color.
+priv fn terminal_truecolor_brand(env: Environment) -> bool {
+    match env.lower("TERM_PROGRAM") {
+        .Some(program) => {
+            if program == "iterm.app"
+                || program == "ghostty"
+                || program == "wezterm"
+                || program == "vscode"
+                || program == "warpterminal"
+                || program == "rio"
+                || program == "alacritty"
+            {
+                return true
+            }
+        }
+        .None => ()
+    }
+    if env.non_empty("KITTY_WINDOW_ID")
+        || env.non_empty("ALACRITTY_WINDOW_ID")
+        || env.non_empty("WEZTERM_EXECUTABLE")
+        || env.non_empty("GHOSTTY_RESOURCES_DIR")
+        || env.non_empty("WT_SESSION")
+    {
+        return true
+    }
+    let term = match env.lower("TERM") {
+        .Some(value) => value
+        .None => ""
+    }
+    let brands = ["kitty", "alacritty", "ghostty", "foot", "wezterm", "rio"]
+    for brand in brands {
+        if term.contains(brand) {
+            return true
+        }
+    }
+    false
+}
+
+/// The color depth chosen by the environment when `NSH_TUI_COLORS` is not
+/// an override.
+priv fn terminal_color_fallback(env: Environment) -> ColorDepth {
+    if env.non_empty("NO_COLOR") {
+        return .Monochrome
+    }
+    match env.lower("COLORTERM") {
+        .Some(value) => {
+            if value == "truecolor" || value == "24bit" {
+                return .TrueColor
+            }
+        }
+        .None => ()
+    }
+    if terminal_truecolor_brand(env) {
+        return .TrueColor
+    }
+    match env.lower("TERM") {
+        .Some(term) => {
+            if term.contains("256color") {
+                return .Ansi256
+            }
+        }
+        .None => ()
+    }
+    .Ansi16
+}
+
+/// Terminal capabilities from startup `replies` and the environment.
+pub fn capabilities(replies: Replies, env: Environment) -> TerminalCapabilities {
+    let caps = TerminalCapabilities {}
+    caps.foreground_color = replies.foreground
+    caps.background_color = replies.background
+    match replies.background {
+        .Some(color) => {
+            let luminance = terminal_luminance(color)
+            if luminance > 0.4 {
+                caps.background = .Light
+            } else {
+                caps.background = .Dark
+            }
+        }
+        .None => ()
+    }
+    match env.lower("TERM") {
+        .Some(term) => {
+            caps.hyperlinks = !term.starts_with("linux")
+        }
+        .None => {
+            caps.hyperlinks = true
+        }
+    }
+    caps.cell_pixels = replies.cell_pixels
+    let term_text = match env.lower("TERM") {
+        .Some(value) => value
+        .None => ""
+    }
+    let program_is_ghostty = match env.lower("TERM_PROGRAM") {
+        .Some(value) => value == "ghostty"
+        .None => false
+    }
+    let placeholders = term_text.contains("kitty")
+        || term_text.contains("ghostty")
+        || program_is_ghostty
+        || env.non_empty("KITTY_WINDOW_ID")
+    if replies.graphics && placeholders {
+        caps.graphics = .KittyPlaceholders
+    }
+    caps.colors = match env.lower("NSH_TUI_COLORS") {
+        .Some(value) => {
+            if value == "truecolor" || value == "24bit" {
+                ColorDepth.TrueColor
+            } else if value == "256" {
+                ColorDepth.Ansi256
+            } else if value == "16" {
+                ColorDepth.Ansi16
+            } else if value == "mono" || value == "none" {
+                ColorDepth.Monochrome
+            } else {
+                terminal_color_fallback(env)
+            }
+        }
+        .None => terminal_color_fallback(env)
+    }
+    let keyboard = keyboard_protocol(replies, env)
+    caps.keyboard = keyboard
+    caps.command_key = keyboard
+    caps.synchronized = synchronized_output(replies, env)
+    caps
+}
+
+/// One sRGB channel linearized for luminance.
+priv fn terminal_linear_channel(channel: u8) -> f32 {
+    let value = channel.to_f32() / 255.0
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        std.f32.pow((value + 0.055) / 1.055, 2.4)
+    }
+}
+
+/// Relative luminance of an sRGB background color, as host `capabilities`.
+priv fn terminal_luminance(color: Rgb) -> f32 {
+    let r = terminal_linear_channel(color.r)
+    let g = terminal_linear_channel(color.g)
+    let b = terminal_linear_channel(color.b)
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+/// Whether to push the kitty keyboard flags: the terminal answered their
+/// query and is not one of the known overstaters.
+pub fn keyboard_protocol(replies: Replies, env: Environment) -> bool {
+    if !replies.keyboard {
+        return false
+    }
+    if env.non_empty("VTE_VERSION") {
+        return false
+    }
+    match env.lookup("TERM_PROGRAM") {
+        .Some(program) => {
+            if program == "Apple_Terminal" || program == "vscode" {
+                return false
+            }
+            if program == "tmux" {
+                let version = match env.lookup("TERM_PROGRAM_VERSION") {
+                    .Some(value) => value
+                    .None => ""
+                }
+                let numbers = terminal_version_numbers(version)
+                let major = numbers.0
+                let minor = numbers.1
+                return major > 3u64 || (major == 3u64 && minor >= 3u64)
+            }
+            true
+        }
+        .None => true
+    }
+}
+
+/// The first two decimal numbers in `version` (missing ones are zero).
+priv fn terminal_version_numbers(version: str) -> (u64, u64) {
+    let values: Vec<u64> = Vec.with_capacity(2)
+    let i = 0u64
+    while i < version.len() && values.len() < 2u64 {
+        while i < version.len() && !terminal_is_digit(version.byte(i)) {
+            i += 1u64
+        }
+        if i >= version.len() {
+            break
+        }
+        let value = 0u64
+        while i < version.len() && terminal_is_digit(version.byte(i)) {
+            value = value * 10u64 + (version.byte(i) - '0').to_u64()
+            i += 1u64
+        }
+        values.push(value)
+    }
+    let major = if values.len() > 0u64 { values[0] } else { 0u64 }
+    let minor = if values.len() > 1u64 { values[1] } else { 0u64 }
+    (major, minor)
+}
+
+/// Whether `b` is an ASCII digit.
+priv fn terminal_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Whether frames should be wrapped in synchronized updates. Inside tmux
+/// only when tmux answered mode 2026 as known/set.
+pub fn synchronized_output(replies: Replies, env: Environment) -> bool {
+    match env.lookup("TMUX") {
+        .Some(value) => {
+            if value.is_empty() {
+                true
+            } else {
+                replies.synchronized
+            }
+        }
+        .None => true
+    }
+}

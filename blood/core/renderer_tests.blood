@@ -1,0 +1,414 @@
+namespace bsh.render
+
+priv struct TestCounts {
+    priv create: u64 = 0
+    priv insert: u64 = 0
+    priv remove: u64 = 0
+    priv delete: u64 = 0
+    priv style: u64 = 0
+    priv text: u64 = 0
+    priv press: u64 = 0
+    priv test_id: u64 = 0
+    priv label: u64 = 0
+    priv max_lines: u64 = 0
+    priv pointer: u64 = 0
+    priv frame: u64 = 0
+}
+
+priv fn test_counts(batch: Batch) -> TestCounts {
+    let counts = TestCounts {}
+    for item in batch.items {
+        match item {
+            .Create { .. } => { counts.create += 1 }
+            .Insert { .. } => { counts.insert += 1 }
+            .Remove { .. } => { counts.remove += 1 }
+            .Delete { .. } => { counts.delete += 1 }
+            .Style { .. } => { counts.style += 1 }
+            .Text { .. } => { counts.text += 1 }
+            .Press { .. } => { counts.press += 1 }
+            .TestId { .. } => { counts.test_id += 1 }
+            .Label { .. } => { counts.label += 1 }
+            .MaxLines { .. } => { counts.max_lines += 1 }
+            .Pointer { .. } => { counts.pointer += 1 }
+            .Frame { .. } => { counts.frame += 1 }
+        }
+    }
+    counts
+}
+
+test "commit mounts attached tree in NSH order and no-op emits nothing" {
+    let tree = Tree.new()
+    let viewport = bsh.geometry.size(200.0, 100.0)
+    let ops: [Op] = [
+        .Create(2u32, .View),
+        .Style(2u32, Style {
+            paint: Paint { background: .Some(bsh.color.white()) },
+        }),
+        .Create(4u32, .Text),
+        .Text(4u32, "hello"),
+        .Press(2u32, true),
+        .TestId(2u32, "root"),
+        .Label(2u32, "Root"),
+        .MaxLines(4u32, 1u32),
+        .Pointer(2u32, .BoxNone),
+        .Insert(2u32, 4u32, 0u32),
+        .Insert(1u32, 2u32, 0u32),
+    ]
+    let batch = tree.commit(ops, viewport)?
+    let counts = test_counts(batch)
+    assert counts.create == 2
+    assert counts.insert == 2
+    assert counts.style == 1
+    assert counts.text == 1
+    assert counts.press == 1
+    assert counts.test_id == 1
+    assert counts.label == 1
+    assert counts.max_lines == 1
+    assert counts.pointer == 1
+    assert counts.frame == 2
+    match batch.items[0u64] {
+        .Create { id, kind } => {
+            assert id == 2u32
+            assert kind == .View
+        }
+        _ => assert false
+    }
+    match batch.items[1u64] {
+        .Create { id, kind } => {
+            assert id == 4u32
+            assert kind == .Text
+        }
+        _ => assert false
+    }
+    match batch.items[2u64] {
+        .Insert { parent, child, before } => {
+            assert parent == 2u32
+            assert child == 4u32
+            assert before.is_none()
+        }
+        _ => assert false
+    }
+    match batch.items[3u64] {
+        .Insert { parent, child, before } => {
+            assert parent == 1u32
+            assert child == 2u32
+            assert before.is_none()
+        }
+        _ => assert false
+    }
+    assert tree.nodes[2u64].children == [4u32]
+    assert tree.nodes[4u64].content == "hello"
+    assert tree.nodes[4u64].spans.len() == 1
+    assert tree.nodes[2u64].test_id == "root"
+    assert tree.nodes[2u64].label == "Root"
+    assert tree.nodes[4u64].max_lines == 1
+    assert tree.nodes[2u64].pointer_events == .BoxNone
+    let empty: [Op] = []
+    let again = tree.commit(empty, viewport)?
+    assert again.items.len() == 0
+}
+
+test "detached subtrees mount on attach and delete cleans the whole subtree" {
+    let tree = Tree.new()
+    let viewport = bsh.geometry.size(200.0, 100.0)
+    let build: [Op] = [
+        .Create(2u32, .View),
+        .Create(4u32, .Text),
+        .Text(6u32, "hi"),
+        .Insert(4u32, 6u32, 0u32),
+        .Insert(2u32, 4u32, 0u32),
+    ]
+    let detached = tree.commit(build, viewport)?
+    assert detached.items.len() == 0
+    assert tree.nodes[2u64].live && tree.nodes[4u64].live
+    assert tree.nodes[6u64].kind == .Literal
+    assert tree.nodes[6u64].live
+    let attach: [Op] = [.Insert(1u32, 2u32, 0u32)]
+    let mounted = tree.commit(attach, viewport)?
+    let mc = test_counts(mounted)
+    assert mc.create == 2
+    assert mc.insert == 2
+    assert mc.text == 1
+    assert mc.frame == 2
+    assert tree.nodes[4u64].content == "hi"
+    assert tree.nodes[4u64].spans.len() == 1
+    let remove: [Op] = [.Delete(2u32)]
+    let deleted = tree.commit(remove, viewport)?
+    let dc = test_counts(deleted)
+    assert dc.delete == 1
+    assert deleted.items.len() == 1
+    match deleted.items[0u64] {
+        .Delete { id } => assert id == 2u32
+        _ => assert false
+    }
+    assert !tree.nodes[2u64].live
+    assert !tree.nodes[4u64].live
+    assert !tree.nodes[6u64].live
+    let stale: [Op] = [.Style(4u32, Style {})]
+    let outcome = try tree.commit(stale, viewport)
+    assert outcome.is_err()
+}
+
+test "nested text folds inherited fonts into spans and updates only the block" {
+    let tree = Tree.new()
+    let viewport = bsh.geometry.size(200.0, 100.0)
+    let red = bsh.color.red()
+    let blue = bsh.color.blue()
+    let green = bsh.color.green()
+    let ops: [Op] = [
+        .Create(2u32, .Text),
+        .Style(2u32, Style {
+            font: Font { size: .Some(16.0), color: .Some(red) },
+        }),
+        .Create(4u32, .Text),
+        .Style(4u32, Style {
+            font: Font { weight: .Some(700u32), color: .Some(blue) },
+        }),
+        .Text(4u32, "a"),
+        .Text(6u32, "b"),
+        .Insert(2u32, 4u32, 0u32),
+        .Insert(2u32, 6u32, 0u32),
+        .Insert(1u32, 2u32, 0u32),
+    ]
+    let first = tree.commit(ops, viewport)?
+    let fc = test_counts(first)
+    assert fc.create == 1
+    assert fc.text == 1
+    assert tree.nodes[2u64].content == "ab"
+    assert tree.nodes[2u64].spans.len() == 2
+    assert tree.nodes[2u64].spans[0u64].text == "a"
+    assert tree.nodes[2u64].spans[0u64].font.size == .Some(16.0)
+    assert tree.nodes[2u64].spans[0u64].font.weight == .Some(700u32)
+    assert tree.nodes[2u64].spans[0u64].font.color == .Some(blue)
+    assert tree.nodes[2u64].spans[1u64].text == "b"
+    assert tree.nodes[2u64].spans[1u64].font.size == .Some(16.0)
+    assert tree.nodes[2u64].spans[1u64].font.color == .Some(red)
+    assert tree.nodes[2u64].spans[1u64].font.weight is .None
+    let restyle: [Op] = [
+        .Style(4u32, Style {
+            font: Font { weight: .Some(700u32), color: .Some(green) },
+        }),
+    ]
+    let second = tree.commit(restyle, viewport)?
+    let sc = test_counts(second)
+    assert sc.text == 1
+    assert sc.create == 0
+    assert sc.insert == 0
+    assert tree.nodes[2u64].spans[0u64].font.color == .Some(green)
+    assert tree.nodes[2u64].spans[0u64].font.size == .Some(16.0)
+    let rewrite: [Op] = [.Text(4u32, "xy")]
+    let third = tree.commit(rewrite, viewport)?
+    let tc = test_counts(third)
+    assert tc.text == 1
+    assert tc.create == 0
+    assert tree.nodes[2u64].content == "xyb"
+    assert tree.nodes[2u64].spans[0u64].text == "xy"
+    assert tree.nodes[2u64].spans.len() == 2
+}
+
+test "validation rejects invalid operations before mutating the tree" {
+    let tree = Tree.new()
+    let viewport = bsh.geometry.size(200.0, 100.0)
+    let init: [Op] = [
+        .Create(2u32, .View),
+        .Create(4u32, .Text),
+        .Text(4u32, "ok"),
+        .Insert(2u32, 4u32, 0u32),
+        .Insert(1u32, 2u32, 0u32),
+    ]
+    let _ = tree.commit(init, viewport)?
+    let node_len = tree.nodes.len()
+    let before_children = tree.nodes[2u64].children.clone()
+    let transactional: [Op] = [
+        .Create(8u32, .View),
+        .Style(8u32, Style {}),
+        .Insert(1u32, 8u32, 0u32),
+        .Delete(1u32),
+    ]
+    let outcome = try tree.commit(transactional, viewport)
+    assert outcome.is_err()
+    assert tree.nodes.len() == node_len
+    assert tree.nodes[2u64].children == before_children
+    let duplicate: [Op] = [.Create(2u32, .View)]
+    let r1 = try tree.commit(duplicate, viewport)
+    assert r1.is_err()
+    let unknown: [Op] = [.Style(99u32, Style {})]
+    let r2 = try tree.commit(unknown, viewport)
+    assert r2.is_err()
+    let wrong_kind: [Op] = [.Text(2u32, "x")]
+    let r3 = try tree.commit(wrong_kind, viewport)
+    assert r3.is_err()
+    let stale_text: [Op] = [.Delete(4u32), .Text(4u32, "x")]
+    let r4 = try tree.commit(stale_text, viewport)
+    assert r4.is_err()
+    let cycle: [Op] = [.Insert(4u32, 2u32, 0u32)]
+    let r5 = try tree.commit(cycle, viewport)
+    assert r5.is_err()
+    let bad_anchor: [Op] = [.Insert(2u32, 4u32, 999u32)]
+    let r6 = try tree.commit(bad_anchor, viewport)
+    assert r6.is_err()
+    let not_child: [Op] = [.Remove(4u32, 2u32)]
+    let r7 = try tree.commit(not_child, viewport)
+    assert r7.is_err()
+    let root_delete: [Op] = [.Delete(1u32)]
+    let r8 = try tree.commit(root_delete, viewport)
+    assert r8.is_err()
+    let huge_id: [Op] = [.Create(70000u32, .View)]
+    let r9 = try tree.commit(huge_id, viewport)
+    assert r9.is_err()
+    let negative_viewport = bsh.geometry.size(-1.0, 10.0)
+    let empty: [Op] = []
+    let r10 = try tree.commit(empty, negative_viewport)
+    assert r10.is_err()
+    assert tree.nodes.len() == node_len
+    assert tree.nodes[2u64].children == before_children
+    assert tree.nodes[2u64].live && tree.nodes[4u64].live
+}
+
+test "updates emit only changed properties styles and text and reset defaults" {
+    let tree = Tree.new()
+    let viewport = bsh.geometry.size(200.0, 100.0)
+    let red = bsh.color.red()
+    let init: [Op] = [
+        .Create(2u32, .View),
+        .Style(2u32, Style {
+            paint: Paint { background: .Some(red) },
+        }),
+        .Press(2u32, true),
+        .TestId(2u32, "a"),
+        .Label(2u32, "A"),
+        .MaxLines(2u32, 2u32),
+        .Pointer(2u32, .BoxNone),
+        .Create(4u32, .Text),
+        .Text(4u32, "x"),
+        .Insert(2u32, 4u32, 0u32),
+        .Insert(1u32, 2u32, 0u32),
+    ]
+    let _ = tree.commit(init, viewport)?
+    let same: [Op] = [
+        .Style(2u32, Style {
+            paint: Paint { background: .Some(red) },
+        }),
+        .Press(2u32, true),
+        .TestId(2u32, "a"),
+        .Label(2u32, "A"),
+        .MaxLines(2u32, 2u32),
+        .Pointer(2u32, .BoxNone),
+        .Text(4u32, "x"),
+    ]
+    let noop = tree.commit(same, viewport)?
+    assert noop.items.len() == 0
+    let reset: [Op] = [
+        .Style(2u32, Style {}),
+        .Press(2u32, false),
+        .TestId(2u32, ""),
+        .Label(2u32, ""),
+        .MaxLines(2u32, 0u32),
+        .Pointer(2u32, .Auto),
+        .Text(4u32, "y"),
+    ]
+    let changed = tree.commit(reset, viewport)?
+    let cc = test_counts(changed)
+    assert cc.create == 0
+    assert cc.insert == 0
+    assert cc.remove == 0
+    assert cc.delete == 0
+    assert cc.style == 1
+    assert cc.press == 1
+    assert cc.test_id == 1
+    assert cc.label == 1
+    assert cc.max_lines == 1
+    assert cc.pointer == 1
+    assert cc.text == 1
+    let default_style: Style = Style {}
+    assert tree.nodes[2u64].style == default_style
+    assert !tree.nodes[2u64].on_press
+    assert tree.nodes[2u64].test_id == ""
+    assert tree.nodes[2u64].label == ""
+    assert tree.nodes[2u64].max_lines == 0
+    assert tree.nodes[2u64].pointer_events == .Auto
+    assert tree.nodes[4u64].content == "y"
+}
+
+test "reorder keeps stable ids and emits only the native move" {
+    let tree = Tree.new()
+    let viewport = bsh.geometry.size(200.0, 100.0)
+    let init: [Op] = [
+        .Create(2u32, .View),
+        .Create(4u32, .Text),
+        .Text(4u32, "a"),
+        .Create(6u32, .Text),
+        .Text(6u32, "b"),
+        .Create(8u32, .Text),
+        .Text(8u32, "c"),
+        .Insert(2u32, 4u32, 0u32),
+        .Insert(2u32, 6u32, 0u32),
+        .Insert(2u32, 8u32, 0u32),
+        .Insert(1u32, 2u32, 0u32),
+    ]
+    let _ = tree.commit(init, viewport)?
+    assert tree.nodes[2u64].children == [4u32, 6u32, 8u32]
+    let reorder: [Op] = [.Insert(2u32, 8u32, 4u32)]
+    let moved = tree.commit(reorder, viewport)?
+    let mc = test_counts(moved)
+    assert mc.insert == 1
+    assert mc.create == 0
+    assert mc.delete == 0
+    assert mc.remove == 0
+    assert mc.style == 0
+    assert mc.text == 0
+    assert tree.nodes[2u64].children == [8u32, 4u32, 6u32]
+    let saw = false
+    for item in moved.items {
+        match item {
+            .Insert { parent, child, before } => {
+                if parent == 2u32 && child == 8u32 {
+                    assert before == .Some(4u32)
+                    saw = true
+                }
+            }
+            _ => ()
+        }
+    }
+    assert saw
+    let rewrite: [Op] = [.Text(6u32, "bb")]
+    let updated = tree.commit(rewrite, viewport)?
+    let uc = test_counts(updated)
+    assert uc.text == 1
+    assert uc.create == 0
+    assert uc.insert == 0
+    assert tree.nodes[2u64].children == [8u32, 4u32, 6u32]
+    assert tree.nodes[6u64].content == "bb"
+}
+
+test "remove keeps the view alive and reinsert reuses its stable id" {
+    let tree = Tree.new()
+    let viewport = bsh.geometry.size(200.0, 100.0)
+    let init: [Op] = [
+        .Create(2u32, .View),
+        .Create(4u32, .Text),
+        .Text(4u32, "x"),
+        .Insert(2u32, 4u32, 0u32),
+        .Insert(1u32, 2u32, 0u32),
+    ]
+    let _ = tree.commit(init, viewport)?
+    let detach: [Op] = [.Remove(1u32, 2u32)]
+    let removed = tree.commit(detach, viewport)?
+    let rc = test_counts(removed)
+    assert rc.remove == 1
+    assert removed.items.len() == 1
+    assert tree.nodes[2u64].live
+    assert tree.nodes[2u64].parent == 0u32
+    assert tree.nodes[4u64].live
+    let attach: [Op] = [.Insert(1u32, 2u32, 0u32)]
+    let reattached = tree.commit(attach, viewport)?
+    let ac = test_counts(reattached)
+    assert ac.insert == 1
+    assert ac.create == 0
+    assert ac.delete == 0
+    assert ac.style == 0
+    assert ac.text == 0
+    assert tree.nodes[2u64].live
+    assert tree.nodes[2u64].parent == 1u32
+    assert tree.nodes[4u64].content == "x"
+}

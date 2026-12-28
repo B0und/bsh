@@ -1,0 +1,469 @@
+/// Headless JavaScript surface: one QuickJS VM, its reactive graph and the
+/// shadow tree built from the operations the app queued during a turn.
+namespace bsh.js
+
+priv const HEAP_BYTES: u64 = 16 * 1024 * 1024
+priv const STACK_BYTES: u64 = 1024 * 1024
+priv const TURN_MILLIS: u64 = 2000
+
+priv const KIND_EMPTY: u32 = 0
+priv const KIND_BOOL: u32 = 1
+priv const KIND_NUMBER: u32 = 2
+priv const KIND_STRING: u32 = 3
+priv const KIND_FUNCTION: u32 = 4
+priv const KIND_ARRAY: u32 = 5
+priv const KIND_OBJECT: u32 = 6
+priv const NO_RESULT: u32 = 0
+
+/// One headless Native Shell surface. The VM is closed explicitly by
+/// `Engine.close`; the tree belongs to this surface alone.
+pub struct Engine {
+    pub tree: bsh.render.Tree
+    priv cx: Cx
+    priv viewport: bsh.geometry.Size
+}
+
+/// A decoded style declaration plus the two properties that live on the
+/// node rather than in its layout/paint style.
+priv struct StyleBuild {
+    style: bsh.render.Style
+    pointer: Option<bsh.render.PointerEvents> = .None
+    max_lines: Option<u32> = .None
+}
+
+priv fn kind_of(cx: Cx, value: u32) -> u32 needs { Native } {
+    Native.kind(cx, value)
+}
+
+priv fn text_of(cx: Cx, value: u32) -> str needs { Native } {
+    let string = if kind_of(cx, value) == KIND_STRING {
+        value
+    } else {
+        Native.to_string(cx, value)
+    }
+    let buf: [u8; 128] = [0; 128]
+    let n = Native.utf8(cx, string, mut buf)
+    if n <= 128 {
+        return std.text.from_utf8_slice(buf[0..n]) ?? ""
+    }
+    let bytes = Vec.filled<u8>(n, 0)
+    let written = Native.utf8(cx, string, mut bytes)
+    if written != n {
+        return ""
+    }
+    bytes.to_str() ?? ""
+}
+
+priv fn check_pending(cx: Cx) -> () needs { Native } fails { JsError } {
+    if Native.failed(cx) != 0 {
+        let err = Native.error(cx)
+        let message = text_of(cx, err)
+        if Native.failed(cx) != 0 {
+            let _ = Native.error(cx)
+            fail JsError { message: "JavaScript exception" }
+        }
+        fail JsError { message: move message }
+    }
+}
+
+priv fn initialize(cx: Cx) -> () needs { Native } fails { JsError } {
+    let nsh = Native.object(cx)
+    let rt = Native.object(cx)
+    let desktop = Native.object(cx)
+    cx.install_reactive(nsh)
+    cx.install_dom(nsh, rt, desktop)
+    cx.install_collection(nsh, rt)
+    cx.install_services()
+    Native.module(cx, c"nsh", nsh)
+    Native.module(cx, c"nsh:rt", rt)
+    Native.module(cx, c"nsh/desktop", desktop)
+    check_pending(cx)?
+}
+
+pub fn Engine.open(viewport: bsh.geometry.Size) -> Engine needs { Native } fails { JsError } {
+    let .Some(cx) = Native.open(HEAP_BYTES, STACK_BYTES) else {
+        fail JsError { message: "Unable to create JavaScript runtime" }
+    }
+    Native.begin(cx, TURN_MILLIS)
+    let result = try initialize(cx)
+    Native.end(cx)
+    match move result {
+        .Ok(_) => Engine {
+            tree: bsh.render.Tree.new(),
+            cx: cx,
+            viewport: viewport,
+        },
+        .Err(err) => {
+            Native.close(cx)
+            fail err
+        }
+    }
+}
+
+pub fn Engine.close(move engine: Engine) needs { Native } {
+    Native.close(engine.cx)
+}
+
+pub fn Engine.eval(mut engine: Engine, src: str) -> bsh.render.Batch needs { Native } fails { JsError } {
+    let cx = engine.cx
+    Native.begin(cx, TURN_MILLIS)
+    defer Native.end(cx)
+    defer clear_ops(cx)
+    run_eval(cx, src)?
+    let ops = take_ops(cx)?
+    engine.apply_ops(ops)?
+}
+
+pub fn Engine.press(mut engine: Engine, id: u32) -> bsh.render.Batch needs { Native } fails { JsError } {
+    let cx = engine.cx
+    Native.begin(cx, TURN_MILLIS)
+    defer Native.end(cx)
+    defer clear_ops(cx)
+    press_node(cx, id)?
+    check_pending(cx)?
+    flush_runtime(cx)?
+    let ops = take_ops(cx)?
+    engine.apply_ops(ops)?
+}
+
+pub fn Engine.advance(mut engine: Engine, millis: u64) -> bsh.render.Batch needs { Native } fails { JsError } {
+    let cx = engine.cx
+    Native.begin(cx, TURN_MILLIS)
+    defer Native.end(cx)
+    defer clear_ops(cx)
+    let _ = cx.advance(millis)
+    check_pending(cx)?
+    flush_runtime(cx)?
+    let ops = take_ops(cx)?
+    engine.apply_ops(ops)?
+}
+
+pub fn Engine.resize(mut engine: Engine, viewport: bsh.geometry.Size) -> bsh.render.Batch needs { Native } fails { JsError } {
+    engine.viewport = viewport
+    let ops: Vec<bsh.render.Op> = []
+    engine.apply_ops(ops)?
+}
+
+priv fn clear_ops(cx: Cx) needs { Native } {
+    let ops = Native.get(cx, STATE, "ops")
+    if kind_of(cx, ops) == KIND_ARRAY {
+        Native.truncate(cx, ops, 0)
+    }
+}
+
+priv fn run_eval(cx: Cx, src: str) needs { Native } fails { JsError } {
+    let result = Native.eval(cx, src)
+    let _ = Native.jobs(cx, result)
+    check_pending(cx)?
+    flush_runtime(cx)?
+}
+
+priv fn flush_runtime(cx: Cx) needs { Native } fails { JsError } {
+    let _ = cx.flush()
+    let _ = Native.jobs(cx, NO_RESULT)
+    check_pending(cx)?
+}
+
+priv fn press_node(cx: Cx, id: u32) needs { Native } fails { JsError } {
+    let nodes = Native.get(cx, STATE, "nodes")
+    if kind_of(cx, nodes) != KIND_ARRAY {
+        fail JsError { message: "Internal node table is unavailable" }
+    }
+    let count = Native.length(cx, nodes)
+    if id >= count {
+        fail JsError { message: "Unknown node id $id" }
+    }
+    let node = Native.at(cx, nodes, id)
+    if kind_of(cx, node) != KIND_OBJECT {
+        fail JsError { message: "Unknown node id $id" }
+    }
+    let props = Native.get(cx, node, "props")
+    if kind_of(cx, props) == KIND_OBJECT {
+        let handler = Native.get(cx, props, "onPress")
+        if kind_of(cx, handler) == KIND_FUNCTION {
+            let owner = Native.get(cx, node, "owner")
+            if kind_of(cx, owner) == KIND_EMPTY {
+                let _ = cx.batch_call(handler, [])
+            } else {
+                let _ = cx.run_owned(owner, handler, [])
+            }
+        }
+    }
+}
+
+priv fn read_u32(cx: Cx, value: u32, what: str) -> u32 needs { Native } fails { JsError } {
+    if kind_of(cx, value) != KIND_NUMBER {
+        fail JsError { message: "Invalid $what number" }
+    }
+    let n = Native.numeric(cx, value)
+    if !std.f64.is_finite(n) || n < 0.0 || n > 4294967295.0 || n != std.f64.trunc(n) {
+        fail JsError { message: "Invalid $what number" }
+    }
+    n.to_u32()
+}
+
+priv fn read_text(cx: Cx, value: u32, what: str) -> str needs { Native } fails { JsError } {
+    if kind_of(cx, value) == KIND_STRING {
+        return text_of(cx, value)
+    }
+    if kind_of(cx, value) == KIND_EMPTY {
+        return ""
+    }
+    if kind_of(cx, value) == KIND_BOOL && Native.truthy(cx, value) == 0 {
+        return ""
+    }
+    fail JsError { message: "Invalid $what value" }
+}
+
+priv fn read_press(cx: Cx, value: u32) -> bool needs { Native } fails { JsError } {
+    if kind_of(cx, value) == KIND_FUNCTION {
+        return true
+    }
+    if kind_of(cx, value) == KIND_EMPTY {
+        return false
+    }
+    if kind_of(cx, value) == KIND_BOOL {
+        return Native.truthy(cx, value) != 0
+    }
+    fail JsError { message: "Invalid onPress value" }
+}
+
+priv fn read_pointer(cx: Cx, value: u32) -> bsh.render.PointerEvents needs { Native } fails { JsError } {
+    if kind_of(cx, value) == KIND_EMPTY {
+        return .Auto
+    }
+    if kind_of(cx, value) == KIND_BOOL {
+        if Native.truthy(cx, value) == 0 {
+            return .Auto
+        }
+        fail JsError { message: "Invalid pointerEvents value" }
+    }
+    if kind_of(cx, value) != KIND_STRING {
+        fail JsError { message: "Invalid pointerEvents value" }
+    }
+    let name = text_of(cx, value)
+    if name == "auto" {
+        return .Auto
+    }
+    if name == "none" {
+        return .None
+    }
+    if name == "box-only" || name == "boxOnly" || name == "box_only" {
+        return .BoxOnly
+    }
+    if name == "box-none" || name == "boxNone" || name == "box_none" {
+        return .BoxNone
+    }
+    fail JsError { message: "Unknown pointerEvents value: $name" }
+}
+
+priv fn read_kind(name: str) -> bsh.render.Kind fails { JsError } {
+    if name == "root" {
+        return .Root
+    }
+    if name == "view" {
+        return .View
+    }
+    if name == "text" {
+        return .Text
+    }
+    if name == "literal" {
+        return .Literal
+    }
+    if name == "scroll" {
+        return .Scroll
+    }
+    if name == "input" {
+        return .Input
+    }
+    if name == "image" {
+        return .Image
+    }
+    if name == "overlay" {
+        return .Overlay
+    }
+    if name == "canvas" {
+        return .Canvas
+    }
+    if name == "list" {
+        return .List
+    }
+    fail JsError { message: "Unknown node kind: $name" }
+}
+
+priv fn decode_style(cx: Cx, value: u32) -> StyleBuild needs { Native } fails { JsError } {
+    let built = StyleBuild { style: bsh.render.Style {} }
+    apply_style(cx, mut built, value)?
+    built
+}
+
+priv fn apply_style(cx: Cx, mut built: StyleBuild, value: u32) -> () needs { Native } fails { JsError } {
+    let value_kind = kind_of(cx, value)
+    if value_kind == KIND_EMPTY || value_kind == KIND_BOOL {
+        return
+    }
+    if value_kind == KIND_ARRAY {
+        let count = Native.length(cx, value)
+        for index in 0..count {
+            let item = Native.at(cx, value, index)
+            apply_style(cx, mut built, item)?
+        }
+        return
+    }
+    if value_kind != KIND_OBJECT {
+        fail JsError { message: "Invalid style value" }
+    }
+    let keys = Native.keys(cx, value)
+    let count = Native.length(cx, keys)
+    for index in 0..count {
+        let key_value = Native.at(cx, keys, index)
+        if kind_of(cx, key_value) != KIND_STRING {
+            fail JsError { message: "Invalid style property name" }
+        }
+        let key = text_of(cx, key_value)
+        let field = Native.get(cx, value, key)
+        if key == "pointerEvents" {
+            built.pointer = .Some(read_pointer(cx, field)?)
+            continue
+        }
+        if key == "numberOfLines" || key == "maxLines" {
+            if kind_of(cx, field) == KIND_EMPTY || kind_of(cx, field) == KIND_BOOL {
+                built.max_lines = .Some(0)
+            } else {
+                built.max_lines = .Some(read_u32(cx, field, "number of lines")?)
+            }
+            continue
+        }
+        let field_kind = kind_of(cx, field)
+        if field_kind == KIND_NUMBER {
+            let number = Native.numeric(cx, field)
+            if !std.f64.is_finite(number) {
+                fail JsError { message: "Invalid style number for $key" }
+            }
+            let result = try built.style.set(key, .Number(number))
+            if result is .Err(_) {
+                fail JsError { message: "Invalid style property: $key" }
+            }
+        } else if field_kind == KIND_STRING {
+            let text = text_of(cx, field)
+            let result = try built.style.set(key, .Text(move text))
+            if result is .Err(_) {
+                fail JsError { message: "Invalid style property: $key" }
+            }
+        } else if field_kind == KIND_BOOL {
+            let flag = Native.truthy(cx, field) != 0
+            let result = try built.style.set(key, .Bool(flag))
+            if result is .Err(_) {
+                fail JsError { message: "Invalid style property: $key" }
+            }
+        } else if field_kind == KIND_EMPTY {
+            // null/undefined leaves the property at its default value.
+        } else {
+            fail JsError { message: "Invalid style value for $key" }
+        }
+    }
+}
+
+priv fn take_ops(cx: Cx) -> Vec<bsh.render.Op> needs { Native } fails { JsError } {
+    let queue = Native.get(cx, STATE, "ops")
+    if kind_of(cx, queue) != KIND_ARRAY {
+        fail JsError { message: "Internal operation queue is unavailable" }
+    }
+    let count = Native.length(cx, queue)
+    let ops: Vec<bsh.render.Op> = []
+    for index in 0..count {
+        let entry = Native.at(cx, queue, index)
+        if kind_of(cx, entry) != KIND_ARRAY {
+            fail JsError { message: "Operation $index is not a list" }
+        }
+        let fields = Native.length(cx, entry)
+        if fields != 4 {
+            fail JsError { message: "Operation $index has $fields fields" }
+        }
+        let tag_value = Native.at(cx, entry, 0)
+        if kind_of(cx, tag_value) != KIND_STRING {
+            fail JsError { message: "Operation $index has no tag" }
+        }
+        let tag = text_of(cx, tag_value)
+        let id = read_u32(cx, Native.at(cx, entry, 1), "node id")?
+        let a = Native.at(cx, entry, 2)
+        let b = Native.at(cx, entry, 3)
+        if tag == "create" {
+            if kind_of(cx, a) != KIND_STRING {
+                fail JsError { message: "Operation $index has no node kind" }
+            }
+            let kind = read_kind(text_of(cx, a))?
+            ops.push(.Create(id, kind))
+        } else if tag == "text" {
+            if kind_of(cx, a) != KIND_STRING {
+                fail JsError { message: "Operation $index has no text" }
+            }
+            let text = text_of(cx, a)
+            ops.push(.Text(id, move text))
+        } else if tag == "prop" {
+            if kind_of(cx, a) != KIND_STRING {
+                fail JsError { message: "Operation $index has no property name" }
+            }
+            let key = text_of(cx, a)
+            if key == "style" {
+                let built = decode_style(cx, b)?
+                let pointer = built.pointer
+                let lines = built.max_lines
+                let style = move built.style
+                ops.push(.Style(id, move style))
+                if pointer is .Some(events) {
+                    ops.push(.Pointer(id, events))
+                }
+                if lines is .Some(value) {
+                    ops.push(.MaxLines(id, value))
+                }
+            } else if key == "onPress" {
+                ops.push(.Press(id, read_press(cx, b)?))
+            } else if key == "testID" || key == "testId" {
+                let text = read_text(cx, b, "testID")?
+                ops.push(.TestId(id, move text))
+            } else if key == "accessibilityLabel" || key == "label" {
+                let text = read_text(cx, b, "accessibilityLabel")?
+                ops.push(.Label(id, move text))
+            } else if key == "numberOfLines" || key == "maxLines" {
+                let lines = if kind_of(cx, b) == KIND_EMPTY || kind_of(cx, b) == KIND_BOOL {
+                    0
+                } else {
+                    read_u32(cx, b, "number of lines")?
+                }
+                ops.push(.MaxLines(id, lines))
+            } else if key == "pointerEvents" {
+                let events = read_pointer(cx, b)?
+                ops.push(.Pointer(id, events))
+            } else {
+                fail JsError { message: "Unknown property: $key" }
+            }
+        } else if tag == "insert" {
+            let child = read_u32(cx, a, "child node id")?
+            let before = read_u32(cx, b, "insertion position")?
+            ops.push(.Insert(id, child, before))
+        } else if tag == "remove" {
+            let child = read_u32(cx, a, "child node id")?
+            ops.push(.Remove(id, child))
+        } else if tag == "delete" {
+            ops.push(.Delete(id))
+        } else {
+            fail JsError { message: "Unknown operation: $tag" }
+        }
+    }
+    check_pending(cx)?
+    Native.truncate(cx, queue, 0)
+    ops
+}
+
+priv fn Engine.apply_ops(mut engine: Engine, ops: Vec<bsh.render.Op>) -> bsh.render.Batch fails { JsError } {
+    let viewport = engine.viewport
+    let result = try engine.tree.commit(ops, viewport)
+    match move result {
+        .Ok(batch) => batch,
+        .Err(err) => {
+            let message = move err.message
+            fail JsError { message: move message }
+        }
+    }
+}

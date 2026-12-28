@@ -1,0 +1,506 @@
+/// Reactive collection and control-flow helpers for `nsh:rt`: keyed list
+/// rows (`each`) and conditional rendering (`cond`/`<If>`).
+namespace bsh.js
+
+priv const COL_NONE_ROW: u32 = 0xffff_ffffu32
+
+priv const COL_OP_EACH: u32 = 200
+priv const COL_OP_EACH_EFFECT: u32 = 201
+priv const COL_OP_EACH_RUN: u32 = 202
+priv const COL_OP_EACH_DISPOSE: u32 = 203
+priv const COL_OP_COND: u32 = 204
+priv const COL_OP_COND_EFFECT: u32 = 205
+priv const COL_OP_COND_DISPOSE: u32 = 206
+
+fn Cx.install_collection(cx: Cx, nsh: u32, rt: u32) needs { Native } {
+    let each = Native.function(cx, COL_OP_EACH, UNDEFINED)
+    let cond = Native.function(cx, COL_OP_COND, UNDEFINED)
+    cx.set(rt, "each", each)
+    cx.set(rt, "cond", cond)
+    cx.set(rt, "For", each)
+    cx.set(rt, "Show", cond)
+    cx.set(nsh, "each", each)
+    cx.set(nsh, "cond", cond)
+    cx.set(nsh, "For", each)
+    cx.set(nsh, "Show", cond)
+}
+
+fn Cx.collection(cx: Cx, op: u32, capture: u32, args: [u32]) -> u32 needs { Native } {
+    if op == COL_OP_EACH { return col_each(cx, args) }
+    if op == COL_OP_EACH_EFFECT { return col_each_effect(cx, capture) }
+    if op == COL_OP_EACH_RUN { return col_each_run(cx, capture, arg(args, 0)) }
+    if op == COL_OP_EACH_DISPOSE { return col_each_dispose(cx, capture) }
+    if op == COL_OP_COND { return col_cond(cx, args) }
+    if op == COL_OP_COND_EFFECT { return col_cond_effect(cx, capture) }
+    if op == COL_OP_COND_DISPOSE { return col_cond_dispose(cx, capture) }
+    Native.raise(cx, "Unknown collection operation")
+}
+
+priv fn col_is_function(cx: Cx, value: u32) -> bool needs { Native } {
+    Native.kind(cx, value) == 4
+}
+
+priv fn col_is_string(cx: Cx, value: u32) -> bool needs { Native } {
+    Native.kind(cx, value) == 3
+}
+
+priv fn col_is_array(cx: Cx, value: u32) -> bool needs { Native } {
+    Native.kind(cx, value) == 5
+}
+
+/// SameValueZero, the key equality JS lists use: primitive values by value,
+/// objects by identity, `NaN` with `NaN` and `-0` with `0`.
+priv fn col_same_key(cx: Cx, a: u32, b: u32) -> bool needs { Native } {
+    if Native.equal(cx, a, b) != 0 {
+        return true
+    }
+    if Native.kind(cx, a) == 2 && Native.kind(cx, b) == 2 {
+        let x = Native.numeric(cx, a)
+        let y = Native.numeric(cx, b)
+        return x.is_nan() && y.is_nan()
+    }
+    false
+}
+
+priv fn col_signal_set(cx: Cx, signal: u32, value: u32) -> u32 needs { Native } {
+    let setter = cx.get(signal, "set")
+    if setter == EXCEPTION {
+        return EXCEPTION
+    }
+    let call_args = [value]
+    Native.call(cx, setter, signal, call_args)
+}
+
+priv fn col_read_items(cx: Cx, items: u32) -> Vec<u32> needs { Native } {
+    let out: Vec<u32> = []
+    if !col_is_array(cx, items) {
+        return out
+    }
+    let n = Native.length(cx, items)
+    let i: u32 = 0
+    while i < n {
+        out.push(Native.at(cx, items, i))
+        i += 1
+    }
+    out
+}
+
+priv fn col_read_rows(cx: Cx, state: u32) -> Vec<u32> needs { Native } {
+    let out: Vec<u32> = []
+    let list = cx.get(state, "rows")
+    let n = Native.length(cx, list)
+    let i: u32 = 0
+    while i < n {
+        out.push(Native.at(cx, list, i))
+        i += 1
+    }
+    out
+}
+
+priv fn col_compute_key(
+    cx: Cx, state: u32, item: u32, index: u64, keyed: bool, by_index: bool,
+) -> u32 needs { Native } {
+    if keyed {
+        let key_fn = cx.get(state, "key")
+        let idx = cx.num(index.to_u32())
+        let call_args = [item, idx]
+        return Native.call(cx, key_fn, UNDEFINED, call_args)
+    }
+    if by_index {
+        return cx.num(index.to_u32())
+    }
+    item
+}
+
+priv fn col_dispose_row(cx: Cx, row: u32) needs { Native } {
+    let owner = Native.index(cx, cx.get(row, "owner"))
+    cx.dispose(owner)
+}
+
+priv fn col_update_row(cx: Cx, row: u32, item: u32, index: u64) -> u32 needs { Native } {
+    let old_item = cx.get(row, "raw_item")
+    if Native.equal(cx, old_item, item) == 0 {
+        let item_signal = cx.get(row, "item")
+        let result = col_signal_set(cx, item_signal, item)
+        if result == EXCEPTION {
+            return EXCEPTION
+        }
+        cx.set(row, "raw_item", item)
+    }
+    let index_value = cx.num(index.to_u32())
+    let old_index = cx.get(row, "raw_index")
+    if Native.equal(cx, old_index, index_value) == 0 {
+        let index_signal = cx.get(row, "index")
+        let result = col_signal_set(cx, index_signal, index_value)
+        if result == EXCEPTION {
+            return EXCEPTION
+        }
+        cx.set(row, "raw_index", index_value)
+    }
+    UNDEFINED
+}
+
+priv fn col_create_row(
+    cx: Cx, state: u32, item: u32, index: u64, key_value: u32,
+) -> u32 needs { Native } {
+    let parent = Native.index(cx, cx.get(state, "creator"))
+    let render = cx.get(state, "render")
+    let index_value = cx.num(index.to_u32())
+    let item_signal = cx.signal(item, UNDEFINED)
+    if item_signal == EXCEPTION {
+        return EXCEPTION
+    }
+    let index_signal = cx.signal(index_value, UNDEFINED)
+    if index_signal == EXCEPTION {
+        return EXCEPTION
+    }
+    let owner = cx.new_owner(parent)
+    let call_args = [item_signal, index_signal]
+    let output = cx.run_owned(owner, render, call_args)
+    if output == EXCEPTION {
+        let error = Native.error(cx)
+        cx.dispose(owner)
+        return Native.rethrow(cx, error)
+    }
+    let row = Native.object(cx)
+    if row == EXCEPTION {
+        let error = Native.error(cx)
+        cx.dispose(owner)
+        return Native.rethrow(cx, error)
+    }
+    cx.set(row, "key", key_value)
+    cx.set(row, "item", item_signal)
+    cx.set(row, "index", index_signal)
+    cx.set(row, "raw_item", item)
+    cx.set(row, "raw_index", index_value)
+    cx.set(row, "output", output)
+    cx.set(row, "owner", cx.num(owner))
+    row
+}
+
+priv fn col_rollback_build(cx: Cx, state: u32, old_rows: Vec<u32>, created: Vec<u32>) needs { Native } {
+    for row in created {
+        col_dispose_row(cx, row)
+    }
+    for row in old_rows {
+        col_dispose_row(cx, row)
+    }
+    let rows = Native.list(cx)
+    let outputs = Native.list(cx)
+    cx.set(state, "rows", rows)
+    cx.set(state, "outputs", outputs)
+    let out = cx.get(state, "out")
+    if out != EXCEPTION {
+        let _ = col_signal_set(cx, out, outputs)
+    }
+}
+
+priv fn col_each(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let state = Native.object(cx)
+    if state == EXCEPTION {
+        return EXCEPTION
+    }
+    let rows = Native.list(cx)
+    let initial = Native.list(cx)
+    let out = cx.signal(initial, UNDEFINED)
+    if out == EXCEPTION {
+        return EXCEPTION
+    }
+    cx.set(state, "source", arg(args, 0))
+    cx.set(state, "render", arg(args, 1))
+    cx.set(state, "key", arg(args, 2))
+    cx.set(state, "rows", rows)
+    cx.set(state, "outputs", initial)
+    cx.set(state, "out", out)
+    cx.set(state, "creator", cx.num(cx.owner()))
+    cx.set(state, "done", cx.flag(false))
+    let cleanup = Native.function(cx, COL_OP_EACH_DISPOSE, state)
+    cx.on_cleanup(cleanup)
+    let effect = Native.function(cx, COL_OP_EACH_EFFECT, state)
+    let result = cx.render_effect(effect)
+    if result == EXCEPTION {
+        return EXCEPTION
+    }
+    out
+}
+
+priv fn col_each_effect(cx: Cx, state: u32) -> u32 needs { Native } {
+    if Native.truthy(cx, cx.get(state, "done")) != 0 {
+        return UNDEFINED
+    }
+    let source = cx.get(state, "source")
+    let items = Native.call(cx, source, UNDEFINED, [])
+    if items == EXCEPTION {
+        return EXCEPTION
+    }
+    let run = Native.function(cx, COL_OP_EACH_RUN, state)
+    if run == EXCEPTION {
+        return EXCEPTION
+    }
+    let owner = Native.index(cx, cx.get(state, "creator"))
+    let run_args = [items]
+    cx.run_owned(owner, run, run_args)
+}
+
+priv fn col_each_run(cx: Cx, state: u32, items: u32) -> u32 needs { Native } {
+    let key_opt = cx.get(state, "key")
+    let keyed = col_is_function(cx, key_opt)
+    let by_index = !keyed && col_is_string(cx, key_opt) && cx.text(key_opt) == "index"
+    let new_items = col_read_items(cx, items)
+    let old_rows = col_read_rows(cx, state)
+    let new_len = new_items.len()
+    let old_len = old_rows.len()
+    let sources = Vec.filled(new_len, COL_NONE_ROW)
+    let keys = Vec.filled(new_len, UNDEFINED)
+    let used = Vec.filled(old_len, false)
+    let start: u64 = 0
+    let failed = false
+    let limit = std.num.min(old_len, new_len)
+    while start < limit {
+        let item = new_items[start]
+        let key_value = col_compute_key(cx, state, item, start, keyed, by_index)
+        if key_value == EXCEPTION {
+            failed = true
+            break
+        }
+        keys[start] = key_value
+        let old_row = old_rows[start]
+        if col_same_key(cx, cx.get(old_row, "key"), key_value) {
+            let update = col_update_row(cx, old_row, item, start)
+            if update == EXCEPTION {
+                failed = true
+                break
+            }
+            sources[start] = start.to_u32()
+            used[start] = true
+            start += 1
+        } else {
+            break
+        }
+    }
+    if !failed {
+        let i = start
+        while i < new_len {
+            let key_value = col_compute_key(cx, state, new_items[i], i, keyed, by_index)
+            if key_value == EXCEPTION {
+                failed = true
+                break
+            }
+            keys[i] = key_value
+            i += 1
+        }
+    }
+    if failed {
+        let error = Native.error(cx)
+        let keep_rows = Native.list(cx)
+        let keep_outputs = Native.list(cx)
+        let p: u64 = 0
+        while p < start && p < old_len {
+            let row = old_rows[p]
+            cx.push(keep_rows, row)
+            cx.push(keep_outputs, cx.get(row, "output"))
+            p += 1
+        }
+        let j = start
+        while j < old_len {
+            col_dispose_row(cx, old_rows[j])
+            j += 1
+        }
+        cx.set(state, "rows", keep_rows)
+        cx.set(state, "outputs", keep_outputs)
+        let out = cx.get(state, "out")
+        if out != EXCEPTION {
+            let _ = col_signal_set(cx, out, keep_outputs)
+        }
+        return Native.rethrow(cx, error)
+    }
+    let i = start
+    while i < new_len {
+        let j: u64 = 0
+        let found = COL_NONE_ROW
+        while j < old_len {
+            if !used[j] && col_same_key(cx, cx.get(old_rows[j], "key"), keys[i]) {
+                found = j.to_u32()
+                used[j] = true
+                break
+            }
+            j += 1
+        }
+        sources[i] = found
+        i += 1
+    }
+    let same = new_len == old_len
+    if same {
+        let k: u64 = 0
+        while k < new_len {
+            if sources[k] != k.to_u32() {
+                same = false
+                break
+            }
+            k += 1
+        }
+    }
+    if same {
+        return UNDEFINED
+    }
+    let next_rows = Native.list(cx)
+    let next_outputs = Native.list(cx)
+    let created: Vec<u32> = []
+    let k: u64 = 0
+    while k < new_len {
+        let item = new_items[k]
+        let source_index = sources[k]
+        if source_index == COL_NONE_ROW {
+            let row = col_create_row(cx, state, item, k, keys[k])
+            if row == EXCEPTION {
+                let error = Native.error(cx)
+                col_rollback_build(cx, state, old_rows, created)
+                return Native.rethrow(cx, error)
+            }
+            created.push(row)
+            cx.push(next_rows, row)
+            cx.push(next_outputs, cx.get(row, "output"))
+        } else {
+            let old_row = old_rows[source_index.to_u64()]
+            if k >= start {
+                let update = col_update_row(cx, old_row, item, k)
+                if update == EXCEPTION {
+                    let error = Native.error(cx)
+                    col_rollback_build(cx, state, old_rows, created)
+                    return Native.rethrow(cx, error)
+                }
+            }
+            cx.push(next_rows, old_row)
+            cx.push(next_outputs, cx.get(old_row, "output"))
+        }
+        k += 1
+    }
+    let j: u64 = 0
+    while j < old_len {
+        if !used[j] {
+            col_dispose_row(cx, old_rows[j])
+        }
+        j += 1
+    }
+    cx.set(state, "rows", next_rows)
+    cx.set(state, "outputs", next_outputs)
+    let out = cx.get(state, "out")
+    let set_result = col_signal_set(cx, out, next_outputs)
+    if set_result == EXCEPTION {
+        return EXCEPTION
+    }
+    UNDEFINED
+}
+
+priv fn col_each_dispose(cx: Cx, state: u32) -> u32 needs { Native } {
+    if Native.truthy(cx, cx.get(state, "done")) != 0 {
+        return UNDEFINED
+    }
+    cx.set(state, "done", cx.flag(true))
+    let rows = cx.get(state, "rows")
+    let n = Native.length(cx, rows)
+    let i: u32 = 0
+    while i < n {
+        let row = Native.at(cx, rows, i)
+        col_dispose_row(cx, row)
+        i += 1
+    }
+    let empty = Native.list(cx)
+    cx.set(state, "rows", empty)
+    cx.set(state, "outputs", empty)
+    let out = cx.get(state, "out")
+    if out != EXCEPTION {
+        let _ = col_signal_set(cx, out, empty)
+    }
+    UNDEFINED
+}
+
+priv fn col_cond(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let state = Native.object(cx)
+    if state == EXCEPTION {
+        return EXCEPTION
+    }
+    let out = cx.signal(UNDEFINED, UNDEFINED)
+    if out == EXCEPTION {
+        return EXCEPTION
+    }
+    cx.set(state, "when", arg(args, 0))
+    cx.set(state, "then", arg(args, 1))
+    cx.set(state, "otherwise", arg(args, 2))
+    cx.set(state, "out", out)
+    cx.set(state, "creator", cx.num(cx.owner()))
+    cx.set(state, "done", cx.flag(false))
+    cx.set(state, "has", cx.flag(false))
+    cx.set(state, "truth", cx.flag(false))
+    cx.set(state, "has_branch", cx.flag(false))
+    cx.set(state, "branch_owner", cx.num(0))
+    let cleanup = Native.function(cx, COL_OP_COND_DISPOSE, state)
+    cx.on_cleanup(cleanup)
+    let effect = Native.function(cx, COL_OP_COND_EFFECT, state)
+    let result = cx.render_effect(effect)
+    if result == EXCEPTION {
+        return EXCEPTION
+    }
+    out
+}
+
+priv fn col_cond_effect(cx: Cx, state: u32) -> u32 needs { Native } {
+    if Native.truthy(cx, cx.get(state, "done")) != 0 {
+        return UNDEFINED
+    }
+    let when = cx.get(state, "when")
+    let value = Native.call(cx, when, UNDEFINED, [])
+    if value == EXCEPTION {
+        return EXCEPTION
+    }
+    let truth = Native.truthy(cx, value) != 0
+    let has = Native.truthy(cx, cx.get(state, "has")) != 0
+    if has {
+        let old_truth = Native.truthy(cx, cx.get(state, "truth")) != 0
+        if old_truth == truth {
+            return UNDEFINED
+        }
+    }
+    if Native.truthy(cx, cx.get(state, "has_branch")) != 0 {
+        let old_owner = Native.index(cx, cx.get(state, "branch_owner"))
+        cx.dispose(old_owner)
+        cx.set(state, "has_branch", cx.flag(false))
+    }
+    let branch = if truth { cx.get(state, "then") } else { cx.get(state, "otherwise") }
+    cx.set(state, "has", cx.flag(false))
+    let output = UNDEFINED
+    if col_is_function(cx, branch) {
+        let creator = Native.index(cx, cx.get(state, "creator"))
+        let owner = cx.new_owner(creator)
+        let result = cx.run_owned(owner, branch, [])
+        if result == EXCEPTION {
+            let error = Native.error(cx)
+            cx.dispose(owner)
+            return Native.rethrow(cx, error)
+        }
+        output = result
+        cx.set(state, "branch_owner", cx.num(owner))
+        cx.set(state, "has_branch", cx.flag(true))
+    }
+    cx.set(state, "has", cx.flag(true))
+    cx.set(state, "truth", cx.flag(truth))
+    let out = cx.get(state, "out")
+    let set_result = col_signal_set(cx, out, output)
+    if set_result == EXCEPTION {
+        return EXCEPTION
+    }
+    UNDEFINED
+}
+
+priv fn col_cond_dispose(cx: Cx, state: u32) -> u32 needs { Native } {
+    if Native.truthy(cx, cx.get(state, "done")) != 0 {
+        return UNDEFINED
+    }
+    cx.set(state, "done", cx.flag(true))
+    if Native.truthy(cx, cx.get(state, "has_branch")) != 0 {
+        let owner = Native.index(cx, cx.get(state, "branch_owner"))
+        cx.dispose(owner)
+        cx.set(state, "has_branch", cx.flag(false))
+    }
+    UNDEFINED
+}

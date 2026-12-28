@@ -1,0 +1,465 @@
+/// Terminal cells, cell buffers, clipping rectangles, grapheme widths and
+/// frame geometry, ported from the cell handling in `nsh-platform-tui` and
+/// `ratatui_core::buffer` semantics.
+namespace bsh.tui
+
+/// The point size of one terminal cell (8 × 16 by default).
+@derive(Copy, Eq, Show)
+pub struct CellSize {
+    /// Width in points.
+    pub width: f32 = 8.0
+    /// Height in points.
+    pub height: f32 = 16.0
+}
+
+/// Creates finite, positive cell dimensions.
+pub fn CellSize.new(width: f32, height: f32) -> Option<CellSize> {
+    if std.f32.is_finite(width)
+        && std.f32.is_finite(height)
+        && width > 0.0
+        && height > 0.0
+    {
+        .Some(CellSize { width: width, height: height })
+    } else {
+        .None
+    }
+}
+
+/// The cell dimensions parsed from `WIDTHxHEIGHT` in points.
+pub fn CellSize.parse(value: str) -> Option<CellSize> {
+    let parts = std.text.split(value, "x")
+    if parts.len() != 2u64 {
+        return .None
+    }
+    let width = try { std.num.parse_f32(parts[0])? } catch { std.Malformed { .. } => return .None }
+    let height = try { std.num.parse_f32(parts[1])? } catch { std.Malformed { .. } => return .None }
+    CellSize.new(width, height)
+}
+
+/// A rectangle of cells. Coordinates are absolute terminal cells; the
+/// surface area's origin is included when painting.
+@derive(Copy, Eq, Show, std.Default)
+pub struct Rect {
+    /// Left column.
+    pub x: i64 = 0
+    /// Top row.
+    pub y: i64 = 0
+    /// Width in cells; zero or negative is empty.
+    pub width: i64 = 0
+    /// Height in cells; zero or negative is empty.
+    pub height: i64 = 0
+}
+
+/// A rectangle at `x`, `y` of `width` × `height` cells.
+pub fn Rect.new(x: i64, y: i64, width: i64, height: i64) -> Rect {
+    Rect { x: x, y: y, width: width, height: height }
+}
+
+/// The right edge (exclusive).
+pub fn Rect.right(rect: Rect) -> i64 {
+    rect.x + rect.width
+}
+
+/// The bottom edge (exclusive).
+pub fn Rect.bottom(rect: Rect) -> i64 {
+    rect.y + rect.height
+}
+
+/// Whether the rectangle covers no cells.
+pub fn Rect.is_empty(rect: Rect) -> bool {
+    rect.width <= 0 || rect.height <= 0
+}
+
+/// The overlap of two rectangles, empty at `x, y` when they do not overlap.
+pub fn Rect.intersect(a: Rect, b: Rect) -> Rect {
+    let left = if a.x >= b.x { a.x } else { b.x }
+    let top = if a.y >= b.y { a.y } else { b.y }
+    let ar = Rect.right(a)
+    let br = Rect.right(b)
+    let right = if ar <= br { ar } else { br }
+    let ab = Rect.bottom(a)
+    let bb = Rect.bottom(b)
+    let bottom = if ab <= bb { ab } else { bb }
+    let width = right - left
+    let height = bottom - top
+    Rect {
+        x: left,
+        y: top,
+        width: if width > 0 { width } else { 0 },
+        height: if height > 0 { height } else { 0 },
+    }
+}
+
+/// How a cell's glyph, colors and attributes are drawn.
+@derive(Copy, Eq, Show, std.Default)
+pub struct CellStyle {
+    /// Foreground color.
+    pub fg: Color = .Reset
+    /// Background color.
+    pub bg: Color = .Reset
+    /// Bold (font weight 600 or more).
+    pub bold: bool = false
+    /// Dim / faint.
+    pub dim: bool = false
+    /// Italic.
+    pub italic: bool = false
+    /// Underline.
+    pub underline: bool = false
+    /// Reverse video.
+    pub reverse: bool = false
+    /// Hidden / invisible.
+    pub hidden: bool = false
+    /// Strike-through.
+    pub strike: bool = false
+}
+
+/// One terminal cell. A wide glyph's leading cell has `width == 2` and the
+/// cell after it is a continuation with `width == 0` and an empty symbol;
+/// the continuation must never be emitted on its own.
+@derive(Eq, Show)
+pub struct Cell {
+    /// The complete grapheme string of the leading cell.
+    pub symbol: str = " "
+    /// `1` for ordinary cells, `2` for the head of a wide glyph, `0` for its
+    /// continuation cell.
+    pub width: u8 = 1
+    /// Resolved style.
+    pub style: CellStyle = CellStyle {}
+}
+
+/// A blank cell with the default style.
+pub fn Cell.blank() -> Cell {
+    Cell { symbol: " ", width: 1, style: CellStyle {} }
+}
+
+/// A blank cell with `style`.
+pub fn Cell.styled(style: CellStyle) -> Cell {
+    Cell { symbol: " ", width: 1, style: style }
+}
+
+/// A grid of terminal cells.
+pub struct Buffer {
+    /// Width in cells.
+    pub width: u64
+    /// Height in cells.
+    pub height: u64
+    /// Row-major cells.
+    pub cells: Vec<Cell>
+}
+
+/// A buffer of `width` × `height` blank cells with reset style.
+pub fn Buffer.new(width: u64, height: u64) -> Buffer {
+    let count = width * height
+    let cells: Vec<Cell> = Vec.with_capacity(count)
+    let i = 0u64
+    while i < count {
+        cells.push(Cell.blank())
+        i += 1u64
+    }
+    Buffer { width: width, height: height, cells: cells }
+}
+
+/// The index of `(x, y)`, or `None` when it is outside the buffer.
+pub fn Buffer.index(buffer: Buffer, x: u64, y: u64) -> Option<u64> {
+    if x >= buffer.width || y >= buffer.height {
+        .None
+    } else {
+        .Some(y * buffer.width + x)
+    }
+}
+
+/// A copy of the cell at `(x, y)`, or `None` when outside.
+pub fn Buffer.cell(buffer: Buffer, x: u64, y: u64) -> Option<Cell> {
+    match Buffer.index(buffer, x, y) {
+        .Some(i) => .Some(buffer.cells[i].clone())
+        .None => .None
+    }
+}
+
+/// The symbol row `y` with continuation cells omitted (wide glyphs appear
+/// once).
+pub fn Buffer.row_text(buffer: Buffer, y: u64) -> str {
+    let out = ""
+    if y >= buffer.height {
+        return out
+    }
+    let base = y * buffer.width
+    let x = 0u64
+    while x < buffer.width {
+        if buffer.cells[base + x].width != 0 {
+            out.push(buffer.cells[base + x].symbol)
+        }
+        x += 1u64
+    }
+    out
+}
+
+/// The full row including blank padding, for tests and screenshots.
+pub fn Buffer.row_symbols(buffer: Buffer, y: u64, width: u64) -> str {
+    let out = ""
+    if y >= buffer.height {
+        return out
+    }
+    let x = 0u64
+    while x < width {
+        let i = y * buffer.width + x
+        if i < buffer.cells.len() {
+            if buffer.cells[i].width != 0 {
+                out.push(buffer.cells[i].symbol)
+            }
+        } else {
+            out.push(" ")
+        }
+        x += 1u64
+    }
+    out
+}
+
+/// Resets every cell to a blank cell with the default style.
+pub fn Buffer.clear(mut buffer: Buffer) {
+    let i = 0u64
+    while i < buffer.cells.len() {
+        buffer.cells[i] = Cell.blank()
+        i += 1u64
+    }
+}
+
+/// Clears a glyph's cells when `(x, y)` is part of one, so overwriting one
+/// half of a wide glyph never leaves the other half behind.
+priv fn buffer_clear_glyph_at(mut buffer: Buffer, x: u64, y: u64) {
+    if x >= buffer.width || y >= buffer.height {
+        return
+    }
+    let idx = y * buffer.width + x
+    if buffer.cells[idx].width == 0 && x > 0u64 {
+        let head = idx - 1u64
+        if buffer.cells[head].width == 2 {
+            buffer.cells[head] = Cell.blank()
+            buffer.cells[idx] = Cell.blank()
+            return
+        }
+        buffer.cells[idx] = Cell.blank()
+        return
+    }
+    if buffer.cells[idx].width == 2 {
+        buffer.cells[idx] = Cell.blank()
+        if x + 1u64 < buffer.width {
+            buffer.cells[idx + 1u64] = Cell.blank()
+        }
+        return
+    }
+    buffer.cells[idx] = Cell.blank()
+}
+
+/// Paints blank cells with `style` over `rect`, clipped to the buffer.
+pub fn Buffer.fill(mut buffer: Buffer, rect: Rect, style: CellStyle) {
+    let left = if rect.x > 0 { rect.x } else { 0 }
+    let top = if rect.y > 0 { rect.y } else { 0 }
+    let right_raw = Rect.right(rect)
+    let bottom_raw = Rect.bottom(rect)
+    let width_i = buffer.width.to_i64()
+    let height_i = buffer.height.to_i64()
+    let right = if right_raw < width_i { right_raw } else { width_i }
+    let bottom = if bottom_raw < height_i { bottom_raw } else { height_i }
+    if left >= right || top >= bottom {
+        return
+    }
+    let y = top
+    while y < bottom {
+        let x = left
+        while x < right {
+            buffer_clear_glyph_at(mut buffer, x.to_u64(), y.to_u64())
+            let idx = y.to_u64() * buffer.width + x.to_u64()
+            buffer.cells[idx] = Cell.styled(style)
+            x += 1i64
+        }
+        y += 1i64
+    }
+}
+
+/// Places one grapheme in the buffer. Wide glyphs take two cells; the
+/// continuation cell has width 0 and an empty symbol. Returns false when
+/// the glyph does not fit whole or lies outside the buffer.
+pub fn Buffer.write_glyph(
+    mut buffer: Buffer,
+    x: u64,
+    y: u64,
+    glyph: str,
+    width: u8,
+    style: CellStyle,
+) -> bool {
+    if width == 0u8 || x >= buffer.width || y >= buffer.height {
+        return false
+    }
+    let cells_wide: u8 = if width >= 2u8 { 2u8 } else { 1u8 }
+    if cells_wide == 2u8 && x + 1u64 >= buffer.width {
+        return false
+    }
+    buffer_clear_glyph_at(mut buffer, x, y)
+    if cells_wide == 2u8 {
+        buffer_clear_glyph_at(mut buffer, x + 1u64, y)
+    }
+    let idx = y * buffer.width + x
+    buffer.cells[idx] = Cell {
+        symbol: glyph.clone(),
+        width: cells_wide,
+        style: style,
+    }
+    if cells_wide == 2u8 {
+        let continuation = idx + 1u64
+        buffer.cells[continuation] = Cell {
+            symbol: "",
+            width: 0,
+            style: style,
+        }
+    }
+    true
+}
+
+/// Draws `text` from `(x, y)` inside `clip`, handling newlines and wide
+/// graphemes, without wrapping at a frame width. Returns the glyph count.
+pub fn Buffer.write_text(
+    mut buffer: Buffer,
+    x: u64,
+    y: u64,
+    text: str,
+    style: CellStyle,
+    clip: Rect,
+) -> u64 {
+    let drawn = 0u64
+    let left = if clip.x > 0 { clip.x } else { 0 }
+    let top = if clip.y > 0 { clip.y } else { 0 }
+    let right_raw = Rect.right(clip)
+    let bottom_raw = Rect.bottom(clip)
+    let right = if right_raw < buffer.width.to_i64() { right_raw } else { buffer.width.to_i64() }
+    let bottom = if bottom_raw < buffer.height.to_i64() { bottom_raw } else { buffer.height.to_i64() }
+    let flow_x = x.to_i64()
+    let flow_y = y.to_i64()
+    let at = 0u64
+    while at < text.len() {
+        let next = std.text.next_grapheme(text, at)
+        if next <= at {
+            break
+        }
+        let cluster = text[at..next].clone()
+        let code = std.text.decode_char(cluster, 0u64).c
+        if code == 10u32 {
+            flow_x = x.to_i64()
+            flow_y += 1i64
+            at = next
+            continue
+        }
+        if code == 13u32 {
+            at = next
+            continue
+        }
+        let width = grapheme_width(cluster)
+        if width == 0u8 {
+            at = next
+            continue
+        }
+        let w = width.to_i64()
+        if flow_x >= left && flow_y >= top && flow_y < bottom
+            && flow_x >= 0i64 && flow_y >= 0i64
+            && flow_x + w <= right
+            && flow_x + w <= buffer.width.to_i64()
+        {
+            if buffer.write_glyph(flow_x.to_u64(), flow_y.to_u64(), cluster, width, style) {
+                drawn += 1u64
+            }
+        }
+        flow_x += w
+        at = next
+    }
+    drawn
+}
+
+/// Whether `c` is a combining mark or formatting scalar with zero display
+/// width. Grapheme clustering itself comes from `std.text.next_grapheme`.
+priv fn tui_scalar_zero_width(c: u32) -> bool {
+    if c < 32u32 || (c >= 0x7fu32 && c < 0xa0u32) {
+        return true
+    }
+    if c == 0x200bu32 || c == 0x200cu32 || c == 0x200du32 || c == 0xfeffu32 {
+        return true
+    }
+    if (c >= 0x0300u32 && c <= 0x036fu32)
+        || (c >= 0x0483u32 && c <= 0x0489u32)
+        || (c >= 0x0591u32 && c <= 0x05bdu32)
+        || (c >= 0x064bu32 && c <= 0x065fu32)
+        || (c >= 0x1ab0u32 && c <= 0x1affu32)
+        || (c >= 0x1dc0u32 && c <= 0x1dffu32)
+        || (c >= 0x20d0u32 && c <= 0x20ffu32)
+        || (c >= 0xfe00u32 && c <= 0xfe0fu32)
+        || (c >= 0xfe20u32 && c <= 0xfe2fu32)
+        || (c >= 0x1f3fbu32 && c <= 0x1f3ffu32)
+        || (c >= 0xe0100u32 && c <= 0xe01efu32)
+    {
+        return true
+    }
+    false
+}
+
+/// Whether `c` occupies two terminal cells (East Asian wide/fullwidth,
+/// emoji and common pictographs).
+priv fn tui_scalar_wide(c: u32) -> bool {
+    if (c >= 0x1100u32 && c <= 0x115fu32)
+        || c == 0x2329u32 || c == 0x232au32
+        || (c >= 0x231au32 && c <= 0x231bu32)
+        || (c >= 0x23e9u32 && c <= 0x23ecu32)
+        || (c >= 0x2e80u32 && c <= 0xa4cfu32)
+        || (c >= 0xac00u32 && c <= 0xd7a3u32)
+        || (c >= 0xf900u32 && c <= 0xfaffu32)
+        || (c >= 0xfe30u32 && c <= 0xfe6fu32)
+        || (c >= 0xff00u32 && c <= 0xff60u32)
+        || (c >= 0xffe0u32 && c <= 0xffe6u32)
+        || (c >= 0x1f300u32 && c <= 0x1faffu32)
+        || (c >= 0x20000u32 && c <= 0x3ffddu32)
+    {
+        return true
+    }
+    false
+}
+
+/// One scalar's cell width: 0 for controls/combining marks, 2 for wide
+/// characters, otherwise 1.
+pub fn scalar_width(c: u32) -> u8 {
+    if tui_scalar_zero_width(c) {
+        0u8
+    } else if tui_scalar_wide(c) {
+        2u8
+    } else {
+        1u8
+    }
+}
+
+/// A grapheme cluster's display width: 2 if any scalar is wide, 1 if any is
+/// narrow, 0 when all scalars are zero-width.
+pub fn grapheme_width(grapheme: str) -> u8 {
+    if grapheme.is_empty() {
+        return 0u8
+    }
+    let max = 0u8
+    for c: u32 in grapheme.chars() {
+        let w = scalar_width(c)
+        if w > max {
+            max = w
+        }
+    }
+    max
+}
+
+/// Display width of `text` in terminal cells, grouping grapheme clusters.
+pub fn text_width(text: str) -> u64 {
+    let total = 0u64
+    let at = 0u64
+    while at < text.len() {
+        let next = std.text.next_grapheme(text, at)
+        if next <= at {
+            break
+        }
+        total += grapheme_width(text[at..next]).to_u64()
+        at = next
+    }
+    total
+}

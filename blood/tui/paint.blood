@@ -1,0 +1,658 @@
+/// Clipped painting of `bsh.render.Tree` onto a terminal cell buffer.
+///
+/// Frames are in points relative to the parent; the painter accumulates the
+/// relative origins and converts each frame to cells with the round-half-up
+/// rule of `nsh-platform-tui`'s `CellBounds`: `floor(points / cell + 0.5)`,
+/// adding the surface area origin. Text is painted inside its node's frame
+/// (and content box when a border is present), clipped by the surface area
+/// and any ancestor that clips. Colors are converted at the terminal's depth,
+/// span fonts override the node font, and wide graphemes are placed whole or
+/// left out. Borders, radii, z-index ordering, alignment and opacity above
+/// the invisible threshold are reported as unsupported rather than imitated.
+namespace bsh.tui
+
+/// How a tree is painted.
+@derive(Copy, Eq, Show)
+pub struct PaintOptions {
+    /// The point size of one cell, shared with layout and input.
+    pub cells: CellSize = CellSize {}
+    /// Terminal color depth.
+    pub depth: ColorDepth = .TrueColor
+}
+
+/// What a paint pass drew and which unsupported inputs it saw.
+@derive(Eq, Show, std.Default)
+pub struct PaintReport {
+    /// Live nodes visited.
+    pub nodes_painted: u64 = 0
+    /// Background cells filled.
+    pub cells_filled: u64 = 0
+    /// Glyphs written (including wide glyphs once).
+    pub glyphs_painted: u64 = 0
+    /// Glyphs left out because of clipping or a narrow frame.
+    pub clipped_glyphs: u64 = 0
+    /// Nodes skipped because their effective opacity was below 0.03.
+    pub skipped_invisible: u64 = 0
+    /// Borders ignored by this adapter.
+    pub ignored_borders: u64 = 0
+    /// Rounded corners ignored by this adapter.
+    pub ignored_radii: u64 = 0
+    /// Translucent nodes whose opacity above 0.03 was ignored.
+    pub ignored_opacity: u64 = 0
+    /// Non-left text alignment ignored by this adapter.
+    pub ignored_alignment: u64 = 0
+    /// Non-zero z-index values ignored by this adapter.
+    pub ignored_z_index: u64 = 0
+}
+
+/// The terminal features this port implements and the ones it leaves to
+/// other layers or future work.
+@derive(Copy, Eq, Show)
+pub enum Feature {
+    /// Cell grid and frame diffing.
+    CellBuffer
+    /// Relative tree coordinates converted to cells and clipped.
+    ClippedTreePainting
+    /// Span font overrides and styled cells.
+    StyledSpans
+    /// 24-bit color output.
+    ColorTrueColor
+    /// xterm 256-color quantization.
+    ColorAnsi256
+    /// Standard 16-color quantization.
+    ColorAnsi16
+    /// Monochrome color reset.
+    ColorMonochrome
+    /// Grapheme width and wide-cell placement.
+    WideCharacters
+    /// Diffed ANSI frame output.
+    DiffedAnsi
+    /// Synchronized update framing.
+    SynchronizedOutput
+    /// Key event decoding.
+    InputKeys
+    /// Mouse event decoding.
+    InputMouse
+    /// Bracketed paste decoding.
+    InputPaste
+    /// Focus event decoding.
+    InputFocus
+    /// Startup reply parsing and capability detection.
+    TerminalReplies
+    /// Kitty keyboard protocol detection.
+    KeyboardProtocolDetection
+    /// Full-screen alternate-screen session and restoration.
+    FullScreenSession
+    /// Borders and box-drawing lines.
+    Borders
+    /// Rounded corners.
+    RoundedCorners
+    /// Terminal-look color meanings and surface ramp.
+    TerminalLookPalette
+    /// Terminal surfaces and state bands.
+    Surfaces
+    /// Images and canvas drawing.
+    Images
+    /// Kitty graphics placeholders.
+    KittyGraphics
+    /// Canvas drawing.
+    Canvas
+    /// OSC 8 hyperlinks.
+    Hyperlinks
+    /// Overlays, menus and dialogs.
+    Overlays
+    /// Scroll bars.
+    Scrollbars
+    /// Animations and motion.
+    Animation
+    /// Unicode wrapping, ellipsis and alignment.
+    TextWrapping
+    /// Text alignment.
+    TextAlignment
+    /// Selection and clipboard integration.
+    Selection
+    /// Accessibility and native component integration.
+    Accessibility
+    /// Engine runtime and mount batches.
+    EngineRuntime
+}
+
+/// Features implemented by this package.
+pub fn supported_features() -> Vec<Feature> {
+    [
+        .CellBuffer,
+        .ClippedTreePainting,
+        .StyledSpans,
+        .ColorTrueColor,
+        .ColorAnsi256,
+        .ColorAnsi16,
+        .ColorMonochrome,
+        .WideCharacters,
+        .DiffedAnsi,
+        .SynchronizedOutput,
+        .InputKeys,
+        .InputMouse,
+        .InputPaste,
+        .InputFocus,
+        .TerminalReplies,
+        .KeyboardProtocolDetection,
+    ]
+}
+
+/// Features this package deliberately leaves out (see the docs above).
+pub fn missing_features() -> Vec<Feature> {
+    [
+        .FullScreenSession,
+        .Borders,
+        .RoundedCorners,
+        .TerminalLookPalette,
+        .Surfaces,
+        .Images,
+        .KittyGraphics,
+        .Canvas,
+        .Hyperlinks,
+        .Overlays,
+        .Scrollbars,
+        .Animation,
+        .TextWrapping,
+        .TextAlignment,
+        .Selection,
+        .Accessibility,
+        .EngineRuntime,
+    ]
+}
+
+/// A half-open cell rectangle used internally by the painter.
+@derive(Copy, Eq)
+priv struct PaintCells {
+    left: i64
+    top: i64
+    right: i64
+    bottom: i64
+}
+
+/// The cell conversion state shared through the recursion.
+@derive(Copy)
+priv struct PaintContext {
+    cells: CellSize
+    depth: ColorDepth
+    area_x: i64
+    area_y: i64
+}
+
+/// The cursor of one flow of text spans.
+@derive(Copy)
+priv struct TextFlow {
+    left: i64
+    top: i64
+    right: i64
+    bottom: i64
+    x: i64
+    y: i64
+}
+
+/// `floor(value / unit + 0.5)`, with a half cell going toward positive.
+priv fn paint_cell_edge(value: f32, unit: f32) -> i64 {
+    std.f32.floor(value / unit + 0.5).to_i64()
+}
+
+/// A positive extent occupies at least one cell; zero or negative stays empty.
+priv fn paint_cell_extent(origin: f32, extent: f32, unit: f32) -> i64 {
+    if extent > 0.0 {
+        let diff = paint_cell_edge(origin + extent, unit) - paint_cell_edge(origin, unit)
+        if diff < 1i64 { 1i64 } else { diff }
+    } else {
+        0i64
+    }
+}
+
+/// Converts a frame in points to absolute cells, adding the surface area
+/// origin.
+priv fn paint_frame_cells(
+    frame: bsh.geometry.Bounds,
+    context: PaintContext,
+) -> PaintCells {
+    let left = context.area_x
+        + paint_cell_edge(frame.origin.x, context.cells.width)
+    let top = context.area_y
+        + paint_cell_edge(frame.origin.y, context.cells.height)
+    PaintCells {
+        left: left,
+        top: top,
+        right: left
+            + paint_cell_extent(frame.origin.x, frame.size.width, context.cells.width),
+        bottom: top
+            + paint_cell_extent(frame.origin.y, frame.size.height, context.cells.height),
+    }
+}
+
+/// Intersects two half-open cell rectangles.
+priv fn paint_intersect_cells(a: PaintCells, b: PaintCells) -> PaintCells {
+    let left = if a.left >= b.left { a.left } else { b.left }
+    let top = if a.top >= b.top { a.top } else { b.top }
+    let right = if a.right <= b.right { a.right } else { b.right }
+    let bottom = if a.bottom <= b.bottom { a.bottom } else { b.bottom }
+    PaintCells {
+        left: left,
+        top: top,
+        right: if right > left { right } else { left },
+        bottom: if bottom > top { bottom } else { top },
+    }
+}
+
+/// Whether a cell rectangle covers no cells.
+priv fn paint_cells_empty(cell_rect: PaintCells) -> bool {
+    cell_rect.left >= cell_rect.right || cell_rect.top >= cell_rect.bottom
+}
+
+/// The surface area clipped to the buffer's cell grid.
+priv fn paint_clip_area(area: Rect, width: u64, height: u64) -> PaintCells {
+    let buffer_right = width.to_i64()
+    let buffer_bottom = height.to_i64()
+    let left = if area.x > 0 { area.x } else { 0 }
+    let top = if area.y > 0 { area.y } else { 0 }
+    let area_right = area.x + area.width
+    let area_bottom = area.y + area.height
+    let right = if area_right < buffer_right { area_right } else { buffer_right }
+    let bottom = if area_bottom < buffer_bottom { area_bottom } else { buffer_bottom }
+    PaintCells {
+        left: left,
+        top: top,
+        right: if right > left { right } else { left },
+        bottom: if bottom > top { bottom } else { top },
+    }
+}
+
+/// The cell rectangle as a public `Rect`.
+priv fn paint_cells_rect(cell_rect: PaintCells) -> Rect {
+    Rect.new(
+        cell_rect.left,
+        cell_rect.top,
+        cell_rect.right - cell_rect.left,
+        cell_rect.bottom - cell_rect.top,
+    )
+}
+
+/// Inset a content box by `amount` cells on every side.
+priv fn paint_inset_cells(cell_rect: PaintCells, amount: i64) -> PaintCells {
+    if amount <= 0 {
+        return cell_rect
+    }
+    let left = cell_rect.left + amount
+    let top = cell_rect.top + amount
+    let right = cell_rect.right - amount
+    let bottom = cell_rect.bottom - amount
+    PaintCells {
+        left: left,
+        top: top,
+        right: if right > left { right } else { left },
+        bottom: if bottom > top { bottom } else { top },
+    }
+}
+
+/// Resolves the cell style of a text run.
+priv fn paint_text_style(
+    color: Option<bsh.color.Hsla>,
+    weight: Option<u32>,
+    italic: bool,
+    background: Color,
+    depth: ColorDepth,
+) -> CellStyle {
+    let style = CellStyle { bg: background }
+    match color {
+        .Some(value) => {
+            if value.a <= 0.0 {
+                style.hidden = true
+            } else {
+                style.fg = Color.from_hsla(value, depth)
+            }
+        }
+        .None => ()
+    }
+    match weight {
+        .Some(value) => {
+            style.bold = value >= 600u32
+        }
+        .None => {
+            style.bold = false
+        }
+    }
+    style.italic = italic
+    style
+}
+
+/// Paints one styled run into the current flow, wrapping at the frame's
+/// right edge and clipping to `clip`.
+priv fn paint_text_run(
+    text: str,
+    style: CellStyle,
+    clip: PaintCells,
+    mut flow: TextFlow,
+    mut buffer: Buffer,
+    mut report: PaintReport,
+) {
+    let at = 0u64
+    while at < text.len() {
+        let next = std.text.next_grapheme(text, at)
+        if next <= at {
+            break
+        }
+        let cluster = text[at..next].clone()
+        let code = std.text.decode_char(cluster, 0u64).c
+        if code == 10u32 {
+            flow.x = flow.left
+            flow.y += 1i64
+            at = next
+            continue
+        }
+        if code == 13u32 {
+            at = next
+            continue
+        }
+        if code == 9u32 {
+            let column = flow.x - flow.left
+            let remainder = column % 4i64
+            let tab = 4i64 - remainder
+            flow.x += tab
+            at = next
+            continue
+        }
+        let w = grapheme_width(cluster).to_i64()
+        if w <= 0i64 {
+            at = next
+            continue
+        }
+        if flow.x + w > flow.right && flow.x > flow.left {
+            flow.x = flow.left
+            flow.y += 1i64
+        }
+        let inside_frame = flow.y >= flow.top
+            && flow.y < flow.bottom
+            && flow.x >= flow.left
+            && flow.x + w <= flow.right
+        if !inside_frame || flow.y < flow.top {
+            report.clipped_glyphs += 1
+            flow.x += w
+            at = next
+            continue
+        }
+        let inside_clip = flow.x >= clip.left
+            && flow.x + w <= clip.right
+            && flow.y >= clip.top
+            && flow.y < clip.bottom
+        if !inside_clip {
+            report.clipped_glyphs += 1
+            flow.x += w
+            at = next
+            continue
+        }
+        if flow.x < 0i64 || flow.y < 0i64 {
+            report.clipped_glyphs += 1
+            flow.x += w
+            at = next
+            continue
+        }
+        let written = buffer.write_glyph(
+            flow.x.to_u64(),
+            flow.y.to_u64(),
+            cluster,
+            w.to_u8(),
+            style,
+        )
+        if written {
+            report.glyphs_painted += 1
+        } else {
+            report.clipped_glyphs += 1
+        }
+        flow.x += w
+        at = next
+    }
+}
+
+/// Paints the text of node `idx` inside `inner` and `clip`.
+priv fn paint_text_node(
+    tree: bsh.render.Tree,
+    idx: u64,
+    inner: PaintCells,
+    clip: PaintCells,
+    background: Color,
+    context: PaintContext,
+    mut buffer: Buffer,
+    mut report: PaintReport,
+) {
+    let text_clip = paint_intersect_cells(inner, clip)
+    if paint_cells_empty(text_clip) || paint_cells_empty(inner) {
+        return
+    }
+    let base_color = tree.nodes[idx].style.font.color
+    let base_weight = tree.nodes[idx].style.font.weight
+    let base_italic = match tree.nodes[idx].style.font.italic {
+        .Some(value) => value
+        .None => false
+    }
+    match tree.nodes[idx].style.font.align {
+        .Some(bsh.render.TextAlign.Left) => ()
+        .Some(_) => report.ignored_alignment += 1
+        .None => ()
+    }
+    let flow = TextFlow {
+        left: inner.left
+        top: inner.top
+        right: inner.right
+        bottom: inner.bottom
+        x: inner.left
+        y: inner.top
+    }
+    let span_count = tree.nodes[idx].spans.len()
+    if span_count > 0u64 {
+        let span_index = 0u64
+        while span_index < tree.nodes[idx].spans.len() {
+            let span_color = match tree.nodes[idx].spans[span_index].font.color {
+                .Some(value) => Option.Some(value)
+                .None => base_color
+            }
+            let span_weight = match tree.nodes[idx].spans[span_index].font.weight {
+                .Some(value) => Option.Some(value)
+                .None => base_weight
+            }
+            let span_italic = match tree.nodes[idx].spans[span_index].font.italic {
+                .Some(value) => value
+                .None => base_italic
+            }
+            let style = paint_text_style(
+                span_color,
+                span_weight,
+                span_italic,
+                background,
+                context.depth,
+            )
+            paint_text_run(
+                tree.nodes[idx].spans[span_index].text,
+                style,
+                text_clip,
+                mut flow,
+                mut buffer,
+                mut report,
+            )
+            span_index += 1u64
+        }
+    } else if tree.nodes[idx].content.len() > 0u64 {
+        let style = paint_text_style(base_color, base_weight, base_italic, background, context.depth)
+        paint_text_run(
+            tree.nodes[idx].content,
+            style,
+            text_clip,
+            mut flow,
+            mut buffer,
+            mut report,
+        )
+    }
+}
+
+/// Paints node `id` and its live descendants.
+priv fn paint_node(
+    tree: bsh.render.Tree,
+    id: u32,
+    parent_origin: bsh.geometry.Point,
+    clip: PaintCells,
+    opacity: f32,
+    parent_bg: Color,
+    mut buffer: Buffer,
+    mut report: PaintReport,
+    context: PaintContext,
+    depth: u64,
+) {
+    if depth > 512u64 {
+        return
+    }
+    let idx = id.to_u64()
+    if idx >= tree.nodes.len() {
+        return
+    }
+    if !tree.nodes[idx].live {
+        return
+    }
+    let own_opacity = tree.nodes[idx].style.paint.opacity
+    let clamped = std.f32.clamp(own_opacity, 0.0, 1.0)
+    let combined = opacity * clamped
+    if combined < 0.03 {
+        report.skipped_invisible += 1
+        return
+    }
+    if combined < 1.0 {
+        report.ignored_opacity += 1
+    }
+    report.nodes_painted += 1
+
+    let frame_origin = bsh.geometry.point(
+        parent_origin.x + tree.nodes[idx].frame.origin.x,
+        parent_origin.y + tree.nodes[idx].frame.origin.y,
+    )
+    let frame = bsh.geometry.bounds(frame_origin, tree.nodes[idx].frame.size)
+    let bounds = paint_frame_cells(frame, context)
+    let visible = paint_intersect_cells(bounds, clip)
+
+    let border_width = tree.nodes[idx].style.paint.border_width.value
+    let radius = tree.nodes[idx].style.paint.radius.value
+    let has_border = border_width > 0.0
+    if has_border {
+        report.ignored_borders += 1
+    }
+    if radius > 0.0 {
+        report.ignored_radii += 1
+    }
+    if tree.nodes[idx].style.paint.z_index != 0 {
+        report.ignored_z_index += 1
+    }
+
+    let background = parent_bg
+    match tree.nodes[idx].style.paint.background {
+        .Some(value) => {
+            if value.a > 0.0 {
+                if value.a < 1.0 {
+                    report.ignored_opacity += 1
+                }
+                background = Color.from_hsla(value, context.depth)
+                if !paint_cells_empty(visible) {
+                    buffer.fill(paint_cells_rect(visible), CellStyle { bg: background })
+                    report.cells_filled += ((visible.right - visible.left)
+                        * (visible.bottom - visible.top)).to_u64()
+                }
+            }
+        }
+        .None => ()
+    }
+
+    let border_cells: i64 = if has_border { 1i64 } else { 0i64 }
+    let inner = paint_inset_cells(bounds, border_cells)
+    let inner_visible = paint_intersect_cells(inner, clip)
+
+    let node_kind = tree.nodes[idx].kind
+    match node_kind {
+        .Text | .Literal | .Input => {
+            paint_text_node(
+                tree,
+                idx,
+                inner,
+                inner_visible,
+                background,
+                context,
+                mut buffer,
+                mut report,
+            )
+        }
+        _ => ()
+    }
+
+    let scroll_like = match node_kind {
+        .Scroll | .Overlay | .List => true
+        .Root | .View | .Text | .Literal | .Input | .Image | .Canvas => false
+    }
+    let filled_opaque = match tree.nodes[idx].style.paint.background {
+        .Some(value) => value.a >= 1.0
+        .None => false
+    }
+    let holds = tree.nodes[idx].style.paint.clip
+        || has_border
+        || scroll_like
+        || (filled_opaque && context.depth != .Ansi16 && context.depth != .Monochrome)
+    let children_clip = if holds { inner_visible } else { clip }
+    if paint_cells_empty(children_clip) {
+        return
+    }
+    let child_index = 0u64
+    while child_index < tree.nodes[idx].children.len() {
+        let child: u32 = tree.nodes[idx].children[child_index]
+        paint_node(
+            tree,
+            child,
+            frame_origin,
+            children_clip,
+            combined,
+            background,
+            mut buffer,
+            mut report,
+            context,
+            depth + 1u64,
+        )
+        child_index += 1u64
+    }
+}
+
+/// Paints `tree` into `buffer` inside `area`, in the terminal shape of the
+/// tree. `area` is in absolute buffer cells; root-relative frames add its
+/// origin. Returns what was drawn and which unsupported inputs were seen.
+pub fn Buffer.paint_tree(
+    mut buffer: Buffer,
+    tree: bsh.render.Tree,
+    area: Rect,
+    options: PaintOptions,
+) -> PaintReport {
+    let report = PaintReport {}
+    if tree.nodes.len() <= 1u64 {
+        return report
+    }
+    let clip = paint_clip_area(area, buffer.width, buffer.height)
+    if paint_cells_empty(clip) {
+        return report
+    }
+    let context = PaintContext {
+        cells: options.cells,
+        depth: options.depth,
+        area_x: area.x,
+        area_y: area.y,
+    }
+    paint_node(
+        tree,
+        1u32,
+        bsh.geometry.point(0.0, 0.0),
+        clip,
+        1.0,
+        .Reset,
+        mut buffer,
+        mut report,
+        context,
+        0u64,
+    )
+    report
+}

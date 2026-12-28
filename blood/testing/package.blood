@@ -1,0 +1,6 @@
+Package {
+    name: "bsh.testing"
+    caps: [.Fs]
+    test_caps: [.Fs]
+    deps: [Dep { name: "bsh" }]
+}

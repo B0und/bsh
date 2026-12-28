@@ -1,0 +1,2421 @@
+/// Typed NSH style property decoder for the renderer's `Style`.
+///
+/// Property names are NSH's (`flexDirection`, `paddingHorizontal`,
+/// `backgroundColor`, ...); values are typed (`StyleValue`) and lowered to
+/// `Style`'s units and enums. Unsupported keys and invalid values fail with
+/// a `StyleError` whose message names the property.
+namespace bsh.render
+
+/// A style value as JS hands it to the renderer.
+@derive(Eq, Show)
+pub enum StyleValue {
+    Number(f64)
+    Text(str)
+    Bool(bool)
+}
+
+/// A rejected style property or value.
+@derive(Eq, Show)
+pub struct StyleError {
+    pub message: str
+}
+
+// ---------------------------------------------------------------------------
+// Small parsing helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum StyleLen {
+    Px(f32)
+    Pct(f32)
+    Auto
+}
+
+@derive(Copy)
+priv enum StyleLineHeight {
+    Normal
+    Points(f32)
+    Multiple(f32)
+}
+
+@derive(Copy)
+priv enum StyleAlignSelf {
+    Auto
+    Align(Align)
+}
+
+@derive(Copy)
+priv enum StyleTextAlign {
+    Auto
+    Align(TextAlign)
+}
+
+@derive(Copy)
+priv enum StyleAspect {
+    Auto
+    Ratio(f32)
+}
+
+@derive(Copy, Eq)
+priv enum StyleMixSpace {
+    Srgb
+    SrgbLinear
+    Oklab
+    Oklch
+    Hsl
+}
+
+@derive(Copy, Eq)
+priv enum StyleHueMethod {
+    Shorter
+    Longer
+    Increasing
+    Decreasing
+}
+
+@derive(Copy)
+priv struct StyleMixMethod {
+    priv space: StyleMixSpace
+    priv hue: Option<StyleHueMethod>
+}
+
+priv struct StyleChannels {
+    priv c0: str
+    priv c1: str
+    priv c2: str
+    priv alpha: f32
+    priv legacy: bool
+}
+
+priv const STYLE_REM: f32 = 16.0
+priv const STYLE_MAX_EXPR_DEPTH: u64 = 64
+priv const STYLE_ACHROMATIC: f32 = 0.0001
+
+priv fn style_value_text(v: StyleValue) -> str {
+    match v {
+        .Number(n) => {
+            let out = "number "
+            std.text.push_f64_shortest(mut out, n)
+            out
+        }
+        .Text(s) => "text '$s'"
+        .Bool(b) => if b { "bool true" } else { "bool false" },
+    }
+}
+
+priv fn style_unknown(key: str) -> StyleError {
+    StyleError { message: "unknown or unsupported style property '$key'" }
+}
+
+priv fn style_invalid(key: str, value: StyleValue, expected: str) -> StyleError {
+    let got = style_value_text(value)
+    StyleError { message: "invalid value for '$key': expected $expected, got $got" }
+}
+
+priv fn style_number_f64(raw: str) -> Option<f64> {
+    let s = raw.trim()
+    let v: f64 = std.num.parse_f64(s) ?? return .None
+    if !std.f64.is_finite(v) { return .None }
+    .Some(v)
+}
+
+priv fn style_f32(v: f64) -> Option<f32> {
+    if !std.f64.is_finite(v) { return .None }
+    let out = v.to_f32()
+    if std.f32.is_finite(out) { .Some(out) } else { .None }
+}
+
+priv fn style_number_f32(raw: str) -> Option<f32> {
+    let v = match style_number_f64(raw) {
+        .Some(x) => x
+        .None => return .None
+    }
+    style_f32(v)
+}
+
+priv fn style_has_unit(s: str, unit: str) -> bool {
+    let ul = unit.len()
+    if s.len() < ul { return false }
+    let at = s.len() - ul
+    if !s.is_char_boundary(at) { return false }
+    s[at..].eq_ignore_ascii_case(unit)
+}
+
+priv fn style_is_em(s: str) -> bool {
+    style_has_unit(s, "em") && !style_has_unit(s, "rem")
+}
+
+/// The number before `unit` when `s` ends in that unit (ASCII case
+/// insensitive), or `None`.
+priv fn style_unit_number(s: str, unit: str) -> Option<f32> {
+    if !style_has_unit(s, unit) { return .None }
+    let at = s.len() - unit.len()
+    style_number_f32(s[0..at])
+}
+
+/// A CSS length in points for style strings that take CSS units: `px`,
+/// `pt` (4/3 point), `rem` (16 points) or a bare number.
+priv fn style_css_length(raw: str) -> Option<f32> {
+    let s = raw.trim()
+    if style_has_unit(s, "px") {
+        return style_unit_number(s, "px")
+    }
+    if style_has_unit(s, "pt") {
+        let n = match style_unit_number(s, "pt") {
+            .Some(value) => value
+            .None => return .None
+        }
+        let v = n * 4.0 / 3.0
+        return if std.f32.is_finite(v) { .Some(v) } else { .None }
+    }
+    if style_has_unit(s, "rem") {
+        let n = match style_unit_number(s, "rem") {
+            .Some(value) => value
+            .None => return .None
+        }
+        let v = n * STYLE_REM
+        return if std.f32.is_finite(v) { .Some(v) } else { .None }
+    }
+    style_number_f32(s)
+}
+
+/// An angle in degrees: `45deg`, `0.5turn`, `1rad`, `100grad`, or a bare
+/// zero (CSS's `angle()`).
+priv fn style_angle_deg(raw: str) -> Option<f32> {
+    let s = raw.trim()
+    if style_has_unit(s, "deg") {
+        return style_unit_number(s, "deg")
+    }
+    if style_has_unit(s, "grad") {
+        let n = match style_unit_number(s, "grad") {
+            .Some(value) => value
+            .None => return .None
+        }
+        let v = n * 0.9
+        return if std.f32.is_finite(v) { .Some(v) } else { .None }
+    }
+    if style_has_unit(s, "rad") {
+        let n = match style_unit_number(s, "rad") {
+            .Some(value) => value
+            .None => return .None
+        }
+        let v = n * (180.0 / std.f32.PI)
+        return if std.f32.is_finite(v) { .Some(v) } else { .None }
+    }
+    if style_has_unit(s, "turn") {
+        let n = match style_unit_number(s, "turn") {
+            .Some(value) => value
+            .None => return .None
+        }
+        let v = n * 360.0
+        return if std.f32.is_finite(v) { .Some(v) } else { .None }
+    }
+    let n = match style_number_f32(s) {
+        .Some(value) => value
+        .None => return .None
+    }
+    if n == 0.0 { .Some(n) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Style-shaped values
+// ---------------------------------------------------------------------------
+
+priv fn style_parse_display(v: StyleValue) -> Option<Display> {
+    match v {
+        .Text(s) => match s.trim() {
+            "flex" => .Some(Display.Flex)
+            "grid" => .Some(Display.Grid)
+            "none" => .Some(Display.None)
+            _ => .None
+        }
+        .Number(_) => .None
+        .Bool(_) => .None
+    }
+}
+
+priv fn style_parse_direction(v: StyleValue) -> Option<Direction> {
+    match v {
+        .Text(s) => match s.trim() {
+            "column" => .Some(Direction.Column)
+            "row" => .Some(Direction.Row)
+            "column-reverse" => .Some(Direction.ColumnReverse)
+            "row-reverse" => .Some(Direction.RowReverse)
+            _ => .None
+        }
+        .Number(_) => .None
+        .Bool(_) => .None
+    }
+}
+
+priv fn style_parse_position(v: StyleValue) -> Option<Position> {
+    match v {
+        .Text(s) => match s.trim() {
+            "relative" => .Some(Position.Relative)
+            "absolute" => .Some(Position.Absolute)
+            "sticky" => .Some(Position.Sticky)
+            _ => .None
+        }
+        .Number(_) => .None
+        .Bool(_) => .None
+    }
+}
+
+priv fn style_parse_wrap(v: StyleValue) -> Option<Wrap> {
+    match v {
+        .Text(s) => match s.trim() {
+            "nowrap" => .Some(Wrap.NoWrap)
+            "wrap" => .Some(Wrap.Wrap)
+            "wrap-reverse" => .Some(Wrap.WrapReverse)
+            _ => .None
+        }
+        .Number(_) => .None
+        .Bool(_) => .None
+    }
+}
+
+priv fn style_align_from_keyword(name: str) -> Option<Align> {
+    match name {
+        "flex-start" | "start" => .Some(Align.Start)
+        "flex-end" | "end" => .Some(Align.End)
+        "center" => .Some(Align.Center)
+        "stretch" | "normal" => .Some(Align.Stretch)
+        "baseline" => .Some(Align.Baseline)
+        _ => .None
+    }
+}
+
+priv fn style_parse_align_items(v: StyleValue) -> Option<Align> {
+    match v {
+        .Text(s) => style_align_from_keyword(s.trim())
+        .Number(_) => .None
+        .Bool(_) => .None
+    }
+}
+
+priv fn style_parse_align_self(v: StyleValue) -> Option<StyleAlignSelf> {
+    match v {
+        .Text(s) => {
+            let k = s.trim()
+            if k == "auto" {
+                return .Some(StyleAlignSelf.Auto)
+            }
+            match style_align_from_keyword(k) {
+                .Some(a) => .Some(StyleAlignSelf.Align(a))
+                .None => .None
+            }
+        }
+        .Number(_) => .None
+        .Bool(_) => .None
+    }
+}
+
+priv fn style_parse_justify(v: StyleValue) -> Option<Justify> {
+    match v {
+        .Text(s) => match s.trim() {
+            "flex-start" | "start" | "normal" => .Some(Justify.Start)
+            "flex-end" | "end" => .Some(Justify.End)
+            "center" => .Some(Justify.Center)
+            "space-between" => .Some(Justify.SpaceBetween)
+            "space-around" => .Some(Justify.SpaceAround)
+            "space-evenly" => .Some(Justify.SpaceEvenly)
+            _ => .None
+        }
+        .Number(_) => .None
+        .Bool(_) => .None
+    }
+}
+
+priv fn style_parse_len(v: StyleValue) -> Option<StyleLen> {
+    match v {
+        .Number(n) => {
+            let x = match style_f32(n) {
+                .Some(value) => value
+                .None => return .None
+            }
+            .Some(StyleLen.Px(x))
+        }
+        .Text(s) => {
+            let t = s.trim()
+            if t == "auto" {
+                return .Some(StyleLen.Auto)
+            }
+            if t.ends_with("%") {
+                let n = match style_number_f32(t[0..t.len() - 1u64]) {
+                    .Some(value) => value
+                    .None => return .None
+                }
+                return .Some(StyleLen.Pct(n / 100.0))
+            }
+            .None
+        }
+        .Bool(_) => .None
+    }
+}
+
+priv fn style_len_to_value(len: StyleLen) -> bsh.geometry.Length {
+    match len {
+        .Px(v) => bsh.geometry.Length.from_points(bsh.geometry.px(v))
+        .Pct(v) => bsh.geometry.Length.from_percentage(bsh.geometry.percentage(v))
+        .Auto => bsh.geometry.Length.Auto
+    }
+}
+
+priv fn style_len_nonnegative(len: StyleLen) -> bool {
+    match len {
+        .Px(v) => v >= 0.0
+        .Pct(v) => v >= 0.0
+        .Auto => true
+    }
+}
+
+/// A width, height, flex basis or min/max size: number of points, a
+/// percentage, or `auto`; never negative.
+priv fn style_parse_size(v: StyleValue) -> Option<bsh.geometry.Length> {
+    let len = match style_parse_len(v) {
+        .Some(l) => l
+        .None => return .None
+    }
+    if !style_len_nonnegative(len) { return .None }
+    .Some(style_len_to_value(len))
+}
+
+/// Padding or a gap: number of points or percentage, no `auto`, never
+/// negative.
+priv fn style_parse_padding_len(v: StyleValue) -> Option<bsh.geometry.Length> {
+    let len = match style_parse_len(v) {
+        .Some(l) => l
+        .None => return .None
+    }
+    match len {
+        .Px(x) => if x >= 0.0 { .Some(bsh.geometry.Length.from_points(bsh.geometry.px(x))) } else { .None }
+        .Pct(pct) => if pct >= 0.0 { .Some(bsh.geometry.Length.from_percentage(bsh.geometry.percentage(pct))) } else { .None }
+        .Auto => .None
+    }
+}
+
+/// A margin or inset edge: points, percentage, `auto`, or negative.
+priv fn style_parse_lpa(v: StyleValue) -> Option<bsh.geometry.Length> {
+    let len = match style_parse_len(v) {
+        .Some(l) => l
+        .None => return .None
+    }
+    .Some(style_len_to_value(len))
+}
+
+priv fn style_parse_factor(v: StyleValue) -> Option<f32> {
+    match v {
+        .Number(n) => {
+            let x = match style_f32(n) {
+                .Some(value) => value
+                .None => return .None
+            }
+            if x >= 0.0 { .Some(x) } else { .None }
+        }
+        .Text(_) => .None
+        .Bool(_) => .None
+    }
+}
+
+priv fn style_flex_factor(word: str) -> Option<f32> {
+    let n = match style_number_f32(word) {
+        .Some(value) => value
+        .None => return .None
+    }
+    if n >= 0.0 { .Some(n) } else { .None }
+}
+
+/// A `flex` basis token: `auto`, a percentage, or a CSS length string.
+/// A bare number is a factor, never a basis.
+priv fn style_flex_basis_value(token: str) -> Option<bsh.geometry.Length> {
+    let t = token.trim()
+    if t.is_empty() { return .None }
+    if style_number_f32(t) is .Some(_) { return .None }
+    if t.starts_with("-") { return .None }
+    if t == "auto" {
+        return .Some(bsh.geometry.Length.Auto)
+    }
+    if t.ends_with("%") {
+        let n = match style_number_f32(t[0..t.len() - 1u64]) {
+            .Some(value) => value
+            .None => return .None
+        }
+        if n < 0.0 { return .None }
+        return .Some(bsh.geometry.Length.from_percentage(bsh.geometry.percentage(n / 100.0)))
+    }
+    let pts = match style_css_length(t) {
+        .Some(value) => value
+        .None => return .None
+    }
+    if pts < 0.0 { return .None }
+    .Some(bsh.geometry.Length.from_points(bsh.geometry.px(pts)))
+}
+
+/// CSS's `flex` shorthand: `none`, `auto`, `initial`, a grow factor, or
+/// grow, shrink and basis written out. NSH's defaults remain a column with
+/// `flexShrink: 0` until this sets the three fields.
+priv fn style_parse_flex(v: StyleValue) -> Option<(f32, f32, bsh.geometry.Length)> {
+    let zero = bsh.geometry.Length.from_points(bsh.geometry.px(0.0))
+    match v {
+        .Number(n) => {
+            let grow = match style_f32(n) {
+                .Some(x) => x
+                .None => return .None
+            }
+            if grow < 0.0 { return .None }
+            .Some((grow, 1.0, zero))
+        }
+        .Text(s) => {
+            let w = style_words(s)
+            let count = w.len()
+            if count == 1u64 {
+                let a = w[0]
+                if a == "none" {
+                    return .Some((0.0, 0.0, bsh.geometry.Length.Auto))
+                }
+                if a == "auto" {
+                    return .Some((1.0, 1.0, bsh.geometry.Length.Auto))
+                }
+                if a == "initial" {
+                    return .Some((0.0, 1.0, bsh.geometry.Length.Auto))
+                }
+                match style_flex_factor(a) {
+                    .Some(g) => return .Some((g, 1.0, zero))
+                    .None => {}
+                }
+                let basis = match style_flex_basis_value(a) {
+                    .Some(b) => b
+                    .None => return .None
+                }
+                return .Some((1.0, 1.0, basis))
+            }
+            if count == 2u64 {
+                let fa = style_flex_factor(w[0])
+                let fb = style_flex_factor(w[1])
+                if fa is .Some(_) && fb is .Some(_) {
+                    return .Some((fa ?? 0.0, fb ?? 0.0, zero))
+                }
+                if fa is .Some(_) {
+                    let basis = match style_flex_basis_value(w[1]) {
+                        .Some(b) => b
+                        .None => return .None
+                    }
+                    return .Some((fa ?? 0.0, 1.0, basis))
+                }
+                if fb is .Some(_) {
+                    let basis = match style_flex_basis_value(w[0]) {
+                        .Some(b) => b
+                        .None => return .None
+                    }
+                    return .Some((fb ?? 0.0, 1.0, basis))
+                }
+                return .None
+            }
+            if count == 3u64 {
+                let fa = style_flex_factor(w[0])
+                let fb = style_flex_factor(w[1])
+                let fc = style_flex_factor(w[2])
+                if fa is .Some(_) && fb is .Some(_) {
+                    if fc is .Some(_) {
+                        if (fc ?? 1.0) == 0.0 {
+                            return .Some((fa ?? 0.0, fb ?? 0.0, zero))
+                        }
+                        return .None
+                    }
+                    let basis = match style_flex_basis_value(w[2]) {
+                        .Some(b) => b
+                        .None => return .None
+                    }
+                    return .Some((fa ?? 0.0, fb ?? 0.0, basis))
+                }
+                if fa is .None && fb is .Some(_) && fc is .Some(_) {
+                    let basis = match style_flex_basis_value(w[0]) {
+                        .Some(b) => b
+                        .None => return .None
+                    }
+                    return .Some((fb ?? 0.0, fc ?? 0.0, basis))
+                }
+                return .None
+            }
+            .None
+        }
+        .Bool(_) => .None
+    }
+}
+
+priv fn style_parse_aspect_ratio(v: StyleValue) -> Option<StyleAspect> {
+    match v {
+        .Number(n) => {
+            let r = match style_f32(n) {
+                .Some(x) => x
+                .None => return .None
+            }
+            if r > 0.0 { .Some(StyleAspect.Ratio(r)) } else { .None }
+        }
+        .Text(s) => {
+            let t = s.trim()
+            if t == "auto" {
+                return .Some(StyleAspect.Auto)
+            }
+            match style_find_byte(t, '/') {
+                .Some(at) => {
+                    let w = match style_number_f32(t[0..at]) {
+                        .Some(x) => x
+                        .None => return .None
+                    }
+                    let h = match style_number_f32(t[at + 1u64..]) {
+                        .Some(x) => x
+                        .None => return .None
+                    }
+                    if w <= 0.0 || h <= 0.0 { return .None }
+                    let r = w / h
+                    if !std.f32.is_finite(r) || r <= 0.0 { return .None }
+                    .Some(StyleAspect.Ratio(r))
+                }
+                .None => {
+                    let r = match style_number_f32(t) {
+                        .Some(x) => x
+                        .None => return .None
+                    }
+                    if r > 0.0 { .Some(StyleAspect.Ratio(r)) } else { .None }
+                }
+            }
+        }
+        .Bool(_) => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Font and paint values
+// ---------------------------------------------------------------------------
+
+priv fn style_parse_font_size(v: StyleValue) -> Option<f32> {
+    match v {
+        .Number(n) => {
+            let x = match style_f32(n) {
+                .Some(value) => value
+                .None => return .None
+            }
+            if x >= 0.0 { .Some(x) } else { .None }
+        }
+        .Text(s) => {
+            let t = s.trim()
+            if t.ends_with("%") || style_is_em(t) { return .None }
+            let x = match style_css_length(t) {
+                .Some(value) => value
+                .None => return .None
+            }
+            if x < 0.0 || !std.f32.is_finite(x) { return .None }
+            .Some(x)
+        }
+        .Bool(_) => .None
+    }
+}
+
+priv fn style_parse_font_weight(v: StyleValue) -> Option<u32> {
+    match v {
+        .Number(n) => {
+            if !std.f64.is_finite(n) { return .None }
+            let raw = n.to_i64()
+            let w = if raw < 100 { 100i64 } else if raw > 900 { 900i64 } else { raw }
+            .Some(w.to_u32())
+        }
+        .Text(s) => {
+            let t = s.trim()
+            if t == "normal" { return .Some(400u32) }
+            if t == "bold" { return .Some(700u32) }
+            let raw: u64 = std.num.parse_u64(t) ?? return .None
+            let w = if raw < 100u64 { 100u64 } else if raw > 900u64 { 900u64 } else { raw }
+            .Some(w.to_u32())
+        }
+        .Bool(_) => .None
+    }
+}
+
+priv fn style_parse_line_height(v: StyleValue) -> Option<StyleLineHeight> {
+    match v {
+        .Number(n) => {
+            let x = match style_f32(n) {
+                .Some(value) => value
+                .None => return .None
+            }
+            if x >= 0.0 { .Some(StyleLineHeight.Points(x)) } else { .None }
+        }
+        .Text(s) => {
+            let t = s.trim()
+            if t == "normal" {
+                return .Some(StyleLineHeight.Normal)
+            }
+            if style_has_unit(t, "px") || style_has_unit(t, "pt") || style_has_unit(t, "rem") {
+                let x = match style_css_length(t) {
+                    .Some(value) => value
+                    .None => return .None
+                }
+                if x < 0.0 || !std.f32.is_finite(x) { return .None }
+                return .Some(StyleLineHeight.Points(x))
+            }
+            if t.ends_with("%") || style_is_em(t) { return .None }
+            let m = match style_number_f32(t) {
+                .Some(value) => value
+                .None => return .None
+            }
+            if m < 0.0 { return .None }
+            .Some(StyleLineHeight.Multiple(m))
+        }
+        .Bool(_) => .None
+    }
+}
+
+priv fn style_parse_letter_spacing(v: StyleValue) -> Option<f32> {
+    match v {
+        .Number(n) => style_f32(n),
+        .Text(s) => {
+            let t = s.trim()
+            if t.ends_with("%") || style_is_em(t) { return .None }
+            style_css_length(t)
+        }
+        .Bool(_) => .None
+    }
+}
+
+priv fn style_parse_font_style(v: StyleValue) -> Option<bool> {
+    match v {
+        .Text(s) => match s.trim() {
+            "normal" => .Some(false)
+            "italic" => .Some(true)
+            _ => .None
+        }
+        .Number(_) => .None
+        .Bool(_) => .None
+    }
+}
+
+priv fn style_parse_text_align(v: StyleValue) -> Option<StyleTextAlign> {
+    match v {
+        .Text(s) => match s.trim() {
+            "auto" => .Some(StyleTextAlign.Auto)
+            "left" | "start" => .Some(StyleTextAlign.Align(TextAlign.Left))
+            "center" => .Some(StyleTextAlign.Align(TextAlign.Center))
+            "right" | "end" => .Some(StyleTextAlign.Align(TextAlign.Right))
+            "justify" => .Some(StyleTextAlign.Align(TextAlign.Justify))
+            _ => .None
+        }
+        .Number(_) => .None
+        .Bool(_) => .None
+    }
+}
+
+priv fn style_parse_opacity(v: StyleValue) -> Option<f32> {
+    match v {
+        .Number(n) => {
+            let x = match style_f32(n) {
+                .Some(value) => value
+                .None => return .None
+            }
+            .Some(std.f32.clamp(x, 0.0, 1.0))
+        }
+        .Text(_) => .None
+        .Bool(_) => .None
+    }
+}
+
+priv fn style_parse_border_width(v: StyleValue) -> Option<f32> {
+    match v {
+        .Number(n) => {
+            let x = match style_f32(n) {
+                .Some(value) => value
+                .None => return .None
+            }
+            .Some(std.f32.max(x, 0.0))
+        }
+        .Text(_) => .None
+        .Bool(_) => .None
+    }
+}
+
+priv fn style_parse_border_radius(v: StyleValue) -> Option<f32> {
+    match v {
+        .Number(n) => {
+            let x = match style_f32(n) {
+                .Some(value) => value
+                .None => return .None
+            }
+            if x >= 0.0 { .Some(x) } else { .None }
+        }
+        .Text(_) => .None
+        .Bool(_) => .None
+    }
+}
+
+priv fn style_parse_overflow(v: StyleValue) -> Option<bool> {
+    match v {
+        .Text(s) => match s.trim() {
+            "visible" => .Some(false)
+            "hidden" => .Some(true)
+            _ => .None
+        }
+        .Number(_) => .None
+        .Bool(_) => .None
+    }
+}
+
+priv fn style_parse_z_index(v: StyleValue) -> Option<i32> {
+    match v {
+        .Number(n) => {
+            if !std.f64.is_finite(n) { return .None }
+            .Some(n.to_i32())
+        }
+        .Text(_) => .None
+        .Bool(_) => .None
+    }
+}
+
+priv fn style_parse_color_value(v: StyleValue) -> Option<bsh.color.Hsla> {
+    match v {
+        .Text(s) => style_parse_color(s),
+        .Number(_) => .None
+        .Bool(_) => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CSS colors (hex, rgb/hsl/oklab/oklch, names, color-mix)
+// ---------------------------------------------------------------------------
+
+priv fn style_find_byte(s: str, needle: u8) -> Option<u64> {
+    let bytes: [u8] = s
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == needle { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn style_split_top(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = s
+    let start: u64 = 0
+    let depth: i32 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '(' || b == '[' {
+            depth += 1
+        } else if b == ')' || b == ']' {
+            depth -= 1
+        } else if b == sep && depth == 0 {
+            out.push(s[start..i].trim())
+            start = i + 1u64
+        }
+        i += 1
+    }
+    out.push(s[start..s.len()].trim())
+    out
+}
+
+/// Whitespace-separated words keeping functions (`rgb(0 0 0)`) whole.
+priv fn style_words(raw: str) -> Vec<str> {
+    let s = raw.trim()
+    let out: Vec<str> = []
+    let bytes: [u8] = s
+    let depth: i32 = 0
+    let start: Option<u64> = .None
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '(' || b == '[' {
+            depth += 1
+            if start is .None { start = .Some(i) }
+        } else if b == ')' || b == ']' {
+            depth -= 1
+        } else if std.text.is_ascii_space(b) && depth == 0 {
+            match start {
+                .Some(st) => {
+                    out.push(s[st..i].trim())
+                    start = .None
+                }
+                .None => ()
+            }
+        } else {
+            if start is .None { start = .Some(i) }
+        }
+        i += 1
+    }
+    match start {
+        .Some(st) => out.push(s[st..s.len()].trim())
+        .None => ()
+    }
+    out
+}
+
+priv fn style_hex_digit(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u32())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a' + 10u8).to_u32())
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A' + 10u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn style_color_byte(v: f32) -> u8 {
+    let c = std.f32.clamp(v, 0.0, 1.0)
+    std.f32.round(c * 255.0).to_u8()
+}
+
+priv fn style_color_from_packed(packed: u32) -> bsh.color.Hsla {
+    bsh.color.Rgba.from_packed(packed).to_hsla()
+}
+
+priv fn style_color_from_unit(r: f32, g: f32, b: f32, a: f32) -> bsh.color.Hsla {
+    let rr = style_color_byte(r).to_u32()
+    let gg = style_color_byte(g).to_u32()
+    let bb = style_color_byte(b).to_u32()
+    let aa = style_color_byte(a).to_u32()
+    let packed = (rr << 24u32) | (gg << 16u32) | (bb << 8u32) | aa
+    style_color_from_packed(packed)
+}
+
+priv fn style_parse_hex_color(s: str) -> Option<bsh.color.Hsla> {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    if n < 2u64 || bytes[0] != '#' { return .None }
+    let digits = n - 1u64
+    if digits != 3u64 && digits != 4u64 && digits != 6u64 && digits != 8u64 {
+        return .None
+    }
+    let v: u32 = 0
+    let i: u64 = 1
+    while i < n {
+        let d = match style_hex_digit(bytes[i]) {
+            .Some(x) => x
+            .None => return .None
+        }
+        v = (v << 4u32) | d
+        i += 1
+    }
+    if digits == 3u64 || digits == 4u64 {
+        let rgb = if digits == 3u64 { v } else { v >> 4u32 }
+        let a = if digits == 3u64 { 0xfu32 } else { v & 0xfu32 }
+        let r = ((rgb >> 8u32) & 0xfu32) * 17u32
+        let g = ((rgb >> 4u32) & 0xfu32) * 17u32
+        let b = (rgb & 0xfu32) * 17u32
+        let au = a * 17u32
+        let packed = (r << 24u32) | (g << 16u32) | (b << 8u32) | au
+        return .Some(style_color_from_packed(packed))
+    }
+    let packed = if digits == 6u64 { (v << 8u32) | 0xffu32 } else { v }
+    .Some(style_color_from_packed(packed))
+}
+
+priv fn style_parse_named_color(s: str) -> Option<bsh.color.Hsla> {
+    let i: u64 = 0
+    while i < STYLE_NAMED_COLORS.len() {
+        if STYLE_NAMED_COLORS[i].0.eq_ignore_ascii_case(s) {
+            return .Some(style_color_from_packed(STYLE_NAMED_COLORS[i].1))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn style_is_missing(raw: str, legacy: bool) -> bool {
+    !legacy && raw.trim().eq_ignore_ascii_case("none")
+}
+
+priv fn style_parse_alpha(raw: str, legacy: bool) -> Option<f32> {
+    if style_is_missing(raw, legacy) {
+        return .Some(0.0)
+    }
+    let t = raw.trim()
+    let n = if t.ends_with("%") {
+        let p = match style_number_f32(t[0..t.len() - 1u64]) {
+            .Some(value) => value
+            .None => return .None
+        }
+        p / 100.0
+    } else {
+        match style_number_f32(t) {
+            .Some(value) => value
+            .None => return .None
+        }
+    }
+    .Some(std.f32.clamp(n, 0.0, 1.0))
+}
+
+/// Split modern (`1 2 3 / 50%`) or legacy (`1, 2, 3, 0.5`) channels.
+priv fn style_channels(args: str) -> Option<StyleChannels> {
+    let parts = style_split_top(args, '/')
+    if parts.len() > 2u64 { return .None }
+    let main = parts[0]
+    let legacy = main.contains(",")
+    let tokens: Vec<str> = []
+    if legacy {
+        for part in std.text.split(main, ",") {
+            tokens.push(part.trim())
+        }
+    } else {
+        for part in std.text.split_whitespace(main) {
+            tokens.push(part.trim())
+        }
+    }
+    if tokens.len() != 3u64 && tokens.len() != 4u64 {
+        return .None
+    }
+    if tokens.len() == 4u64 && parts.len() == 2u64 {
+        return .None
+    }
+    let alpha_token: Option<str> = if parts.len() == 2u64 {
+        .Some(parts[1].clone())
+    } else if tokens.len() == 4u64 {
+        .Some(tokens[3].clone())
+    } else {
+        .None
+    }
+    let alpha = match alpha_token {
+        .Some(a) => match style_parse_alpha(a, legacy) {
+            .Some(value) => value
+            .None => return .None
+        }
+        .None => 1.0
+    }
+    let c0 = tokens[0].clone()
+    let c1 = tokens[1].clone()
+    let c2 = tokens[2].clone()
+    .Some(StyleChannels { c0: c0, c1: c1, c2: c2, alpha: alpha, legacy: legacy })
+}
+
+priv fn style_rgb_channel(raw: str, legacy: bool) -> Option<f32> {
+    if style_is_missing(raw, legacy) {
+        return .Some(0.0)
+    }
+    let t = raw.trim()
+    if t.ends_with("%") {
+        let n = match style_number_f32(t[0..t.len() - 1u64]) {
+            .Some(value) => value
+            .None => return .None
+        }
+        return .Some(n / 100.0)
+    }
+    let n = match style_number_f32(t) {
+        .Some(value) => value
+        .None => return .None
+    }
+    .Some(n / 255.0)
+}
+
+priv fn style_parse_rgb(args: str) -> Option<bsh.color.Hsla> {
+    let ch = match style_channels(args) {
+        .Some(value) => value
+        .None => return .None
+    }
+    let r = match style_rgb_channel(ch.c0, ch.legacy) {
+        .Some(value) => value
+        .None => return .None
+    }
+    let g = match style_rgb_channel(ch.c1, ch.legacy) {
+        .Some(value) => value
+        .None => return .None
+    }
+    let b = match style_rgb_channel(ch.c2, ch.legacy) {
+        .Some(value) => value
+        .None => return .None
+    }
+    .Some(style_color_from_unit(r, g, b, ch.alpha))
+}
+
+priv fn style_hsl_hue(raw: str, legacy: bool) -> Option<f32> {
+    if style_is_missing(raw, legacy) {
+        return .Some(0.0)
+    }
+    let t = raw.trim()
+    let deg = match style_angle_deg(t) {
+        .Some(value) => value
+        .None => match style_number_f32(t) {
+            .Some(value) => value
+            .None => return .None
+        }
+    }
+    .Some(std.f32.rem_euclid(deg, 360.0))
+}
+
+priv fn style_hsl_pct(raw: str, legacy: bool) -> Option<f32> {
+    if style_is_missing(raw, legacy) {
+        return .Some(0.0)
+    }
+    let t = raw.trim()
+    let n = if t.ends_with("%") {
+        let p = match style_number_f32(t[0..t.len() - 1u64]) {
+            .Some(value) => value
+            .None => return .None
+        }
+        p / 100.0
+    } else {
+        let p = match style_number_f32(t) {
+            .Some(value) => value
+            .None => return .None
+        }
+        p / 100.0
+    }
+    .Some(std.f32.clamp(n, 0.0, 1.0))
+}
+
+priv fn style_hsl_channel(n: f32, h: f32, q: f32, l: f32) -> f32 {
+    let k = (n + h / 30.0) % 12.0
+    l - q * std.f32.clamp(std.f32.min(k - 3.0, 9.0 - k), -1.0, 1.0)
+}
+
+priv fn style_hsl_to_rgb(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
+    let q = s * std.f32.min(l, 1.0 - l)
+    (
+        style_hsl_channel(0.0, h, q, l),
+        style_hsl_channel(8.0, h, q, l),
+        style_hsl_channel(4.0, h, q, l),
+    )
+}
+
+priv fn style_parse_hsl(args: str) -> Option<bsh.color.Hsla> {
+    let ch = match style_channels(args) {
+        .Some(value) => value
+        .None => return .None
+    }
+    let h = match style_hsl_hue(ch.c0, ch.legacy) {
+        .Some(value) => value
+        .None => return .None
+    }
+    let s = match style_hsl_pct(ch.c1, ch.legacy) {
+        .Some(value) => value
+        .None => return .None
+    }
+    let l = match style_hsl_pct(ch.c2, ch.legacy) {
+        .Some(value) => value
+        .None => return .None
+    }
+    let (r, g, b) = style_hsl_to_rgb(h, s, l)
+    .Some(style_color_from_unit(r, g, b, ch.alpha))
+}
+
+priv fn style_srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.040_45 {
+        c / 12.92
+    } else {
+        std.f32.pow((c + 0.055) / 1.055, 2.4)
+    }
+}
+
+priv fn style_linear_to_srgb(x: f32) -> f32 {
+    let c = std.f32.clamp(x, 0.0, 1.0)
+    if c <= 0.003_130_8 {
+        12.92 * c
+    } else {
+        1.055 * std.f32.pow(c, 1.0 / 2.4) - 0.055
+    }
+}
+
+priv fn style_rgb_to_oklab(c: bsh.color.Rgba) -> (f32, f32, f32) {
+    let r = style_srgb_to_linear(c.r)
+    let g = style_srgb_to_linear(c.g)
+    let b = style_srgb_to_linear(c.b)
+    let l = std.f32.cbrt(0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b)
+    let m = std.f32.cbrt(0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b)
+    let s = std.f32.cbrt(0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b)
+    (
+        0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
+        1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
+        0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s,
+    )
+}
+
+priv fn style_oklab_to_rgb(l: f32, a: f32, b: f32) -> (f32, f32, f32) {
+    let l_ = l + 0.396_337_78 * a + 0.215_803_76 * b
+    let m_ = l - 0.105_561_346 * a - 0.063_854_17 * b
+    let s_ = l - 0.089_484_18 * a - 1.291_485_5 * b
+    let l3 = l_ * l_ * l_
+    let m3 = m_ * m_ * m_
+    let s3 = s_ * s_ * s_
+    let r = 4.076_741_7 * l3 - 3.307_711_6 * m3 + 0.230_969_94 * s3
+    let g = -1.268_438 * l3 + 2.609_757_4 * m3 - 0.341_319_38 * s3
+    let bl = -0.004_196_086_3 * l3 - 0.703_418_6 * m3 + 1.707_614_7 * s3
+    (
+        style_linear_to_srgb(r),
+        style_linear_to_srgb(g),
+        style_linear_to_srgb(bl),
+    )
+}
+
+priv fn style_color_from_oklab(l: f32, a: f32, b: f32, alpha: f32) -> bsh.color.Hsla {
+    let (r, g, bl) = style_oklab_to_rgb(l, a, b)
+    style_color_from_unit(r, g, bl, alpha)
+}
+
+priv fn style_oklab_lightness(raw: str, legacy: bool) -> Option<f32> {
+    if style_is_missing(raw, legacy) {
+        return .Some(0.0)
+    }
+    let t = raw.trim()
+    let l = if t.ends_with("%") {
+        let p = match style_number_f32(t[0..t.len() - 1u64]) {
+            .Some(value) => value
+            .None => return .None
+        }
+        p / 100.0
+    } else {
+        match style_number_f32(t) {
+            .Some(value) => value
+            .None => return .None
+        }
+    }
+    .Some(std.f32.clamp(l, 0.0, 1.0))
+}
+
+priv fn style_oklab_chroma(raw: str, legacy: bool) -> Option<f32> {
+    if style_is_missing(raw, legacy) {
+        return .Some(0.0)
+    }
+    let t = raw.trim()
+    let c = if t.ends_with("%") {
+        let p = match style_number_f32(t[0..t.len() - 1u64]) {
+            .Some(value) => value
+            .None => return .None
+        }
+        p / 100.0 * 0.4
+    } else {
+        match style_number_f32(t) {
+            .Some(value) => value
+            .None => return .None
+        }
+    }
+    .Some(std.f32.max(c, 0.0))
+}
+
+priv fn style_oklab_axis(raw: str, legacy: bool) -> Option<f32> {
+    if style_is_missing(raw, legacy) {
+        return .Some(0.0)
+    }
+    let t = raw.trim()
+    if t.ends_with("%") {
+        let p = match style_number_f32(t[0..t.len() - 1u64]) {
+            .Some(value) => value
+            .None => return .None
+        }
+        return .Some(p / 100.0 * 0.4)
+    }
+    style_number_f32(t)
+}
+
+priv fn style_oklab_hue_rad(raw: str, legacy: bool) -> Option<f32> {
+    if style_is_missing(raw, legacy) {
+        return .Some(0.0)
+    }
+    let t = raw.trim()
+    let deg = match style_angle_deg(t) {
+        .Some(value) => value
+        .None => match style_number_f32(t) {
+            .Some(value) => value
+            .None => return .None
+        }
+    }
+    let rad = deg * (std.f32.PI / 180.0)
+    if std.f32.is_finite(rad) { .Some(rad) } else { .None }
+}
+
+priv fn style_parse_oklab(args: str, polar: bool) -> Option<bsh.color.Hsla> {
+    let ch = match style_channels(args) {
+        .Some(value) => value
+        .None => return .None
+    }
+    let l = match style_oklab_lightness(ch.c0, ch.legacy) {
+        .Some(value) => value
+        .None => return .None
+    }
+    let a: f32 = 0.0
+    let b: f32 = 0.0
+    if polar {
+        let chroma = match style_oklab_chroma(ch.c1, ch.legacy) {
+            .Some(value) => value
+            .None => return .None
+        }
+        let h = match style_oklab_hue_rad(ch.c2, ch.legacy) {
+            .Some(value) => value
+            .None => return .None
+        }
+        let (sin, cos) = std.f32.sin_cos(h)
+        a = chroma * cos
+        b = chroma * sin
+    } else {
+        a = match style_oklab_axis(ch.c1, ch.legacy) {
+            .Some(value) => value
+            .None => return .None
+        }
+        b = match style_oklab_axis(ch.c2, ch.legacy) {
+            .Some(value) => value
+            .None => return .None
+        }
+    }
+    .Some(style_color_from_oklab(l, a, b, ch.alpha))
+}
+
+priv fn style_parse_color_depth(raw: str, outer: u64) -> Option<bsh.color.Hsla> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    if s.starts_with("#") {
+        return style_parse_hex_color(s)
+    }
+    match style_find_byte(s, '(') {
+        .Some(open) => {
+            if !s.ends_with(")") { return .None }
+            let close = s.len() - 1u64
+            if open >= close { return .None }
+            if outer >= STYLE_MAX_EXPR_DEPTH { return .None }
+            let name = s[0..open].trim()
+            let args = s[open + 1u64..close]
+            if name.eq_ignore_ascii_case("rgb") || name.eq_ignore_ascii_case("rgba") {
+                return style_parse_rgb(args)
+            }
+            if name.eq_ignore_ascii_case("hsl") || name.eq_ignore_ascii_case("hsla") {
+                return style_parse_hsl(args)
+            }
+            if name.eq_ignore_ascii_case("oklch") {
+                return style_parse_oklab(args, true)
+            }
+            if name.eq_ignore_ascii_case("oklab") {
+                return style_parse_oklab(args, false)
+            }
+            if name.eq_ignore_ascii_case("color-mix") {
+                return style_parse_color_mix(args, outer + 1u64)
+            }
+            .None
+        }
+        .None => {
+            if s.eq_ignore_ascii_case("transparent") {
+                return .Some(style_color_from_packed(0u32))
+            }
+            style_parse_named_color(s)
+        }
+    }
+}
+
+priv fn style_parse_color(raw: str) -> Option<bsh.color.Hsla> {
+    style_parse_color_depth(raw, 0u64)
+}
+
+priv fn style_parse_mix_percent(raw: str) -> Option<f32> {
+    let t = raw.trim()
+    if !t.ends_with("%") { return .None }
+    let p = match style_number_f32(t[0..t.len() - 1u64]) {
+        .Some(value) => value
+        .None => return .None
+    }
+    if p < 0.0 || p > 100.0 { return .None }
+    .Some(p / 100.0)
+}
+
+priv fn style_parse_mix_color(raw: str, depth: u64) -> Option<(bsh.color.Hsla, Option<f32>)> {
+    let w = style_words(raw)
+    if w.len() == 1u64 {
+        let c = match style_parse_color_depth(w[0], depth) {
+            .Some(value) => value
+            .None => return .None
+        }
+        return .Some((c, .None))
+    }
+    if w.len() == 2u64 {
+        if w[0].ends_with("%") {
+            let p = match style_parse_mix_percent(w[0]) {
+                .Some(value) => value
+                .None => return .None
+            }
+            let c = match style_parse_color_depth(w[1], depth) {
+                .Some(value) => value
+                .None => return .None
+            }
+            return .Some((c, .Some(p)))
+        }
+        let c = match style_parse_color_depth(w[0], depth) {
+            .Some(value) => value
+            .None => return .None
+        }
+        let p = match style_parse_mix_percent(w[1]) {
+            .Some(value) => value
+            .None => return .None
+        }
+        return .Some((c, .Some(p)))
+    }
+    .None
+}
+
+priv fn style_parse_mix_method(raw: str) -> Option<StyleMixMethod> {
+    let w = style_words(raw)
+    if w.len() < 2u64 { return .None }
+    if !w[0].eq_ignore_ascii_case("in") { return .None }
+    let sw = w[1]
+    let space: StyleMixSpace = if sw.eq_ignore_ascii_case("srgb") {
+        StyleMixSpace.Srgb
+    } else if sw.eq_ignore_ascii_case("srgb-linear")
+        || sw.eq_ignore_ascii_case("xyz")
+        || sw.eq_ignore_ascii_case("xyz-d65")
+        || sw.eq_ignore_ascii_case("xyz-d50") {
+        StyleMixSpace.SrgbLinear
+    } else if sw.eq_ignore_ascii_case("oklab") {
+        StyleMixSpace.Oklab
+    } else if sw.eq_ignore_ascii_case("oklch") {
+        StyleMixSpace.Oklch
+    } else if sw.eq_ignore_ascii_case("hsl") {
+        StyleMixSpace.Hsl
+    } else {
+        return .None
+    }
+    let hue: Option<StyleHueMethod> = if w.len() == 2u64 {
+        .None
+    } else if w.len() == 4u64
+        && w[3].eq_ignore_ascii_case("hue")
+        && (space is .Oklch || space is .Hsl) {
+        let m: StyleHueMethod = if w[2].eq_ignore_ascii_case("shorter") {
+            StyleHueMethod.Shorter
+        } else if w[2].eq_ignore_ascii_case("longer") {
+            StyleHueMethod.Longer
+        } else if w[2].eq_ignore_ascii_case("increasing") {
+            StyleHueMethod.Increasing
+        } else if w[2].eq_ignore_ascii_case("decreasing") {
+            StyleHueMethod.Decreasing
+        } else {
+            return .None
+        }
+        .Some(m)
+    } else {
+        return .None
+    }
+    .Some(StyleMixMethod { space: space, hue: hue })
+}
+
+priv fn style_hsla_to_rgba(c: bsh.color.Hsla) -> bsh.color.Rgba {
+    let packed = c.to_rgb().to_packed()
+    bsh.color.Rgba.from_packed(packed)
+}
+
+priv fn style_to_mix_space(
+    c: bsh.color.Hsla,
+    space: StyleMixSpace,
+) -> ([f32; 3], f32, bool) {
+    let rgba = style_hsla_to_rgba(c)
+    match space {
+        StyleMixSpace.Srgb => ([rgba.r, rgba.g, rgba.b], rgba.a, false),
+        StyleMixSpace.SrgbLinear => (
+            [
+                style_srgb_to_linear(rgba.r),
+                style_srgb_to_linear(rgba.g),
+                style_srgb_to_linear(rgba.b),
+            ],
+            rgba.a,
+            false,
+        ),
+        StyleMixSpace.Oklab => {
+            let (l, a, b) = style_rgb_to_oklab(rgba)
+            ([l, a, b], rgba.a, false)
+        }
+        StyleMixSpace.Oklch => {
+            let (l, a, b) = style_rgb_to_oklab(rgba)
+            let chroma = std.f32.hypot(a, b)
+            let hue = std.f32.rem_euclid(
+                std.f32.atan2(b, a) * (180.0 / std.f32.PI),
+                360.0,
+            )
+            return ([l, chroma, hue], rgba.a, chroma < STYLE_ACHROMATIC)
+        }
+        StyleMixSpace.Hsl => {
+            let hsla = rgba.to_hsla()
+            return (
+                [hsla.h * 360.0, hsla.s, hsla.l],
+                rgba.a,
+                hsla.s < STYLE_ACHROMATIC,
+            )
+        }
+    }
+}
+
+priv fn style_fix_hues(h1_in: f32, h2_in: f32, method: StyleHueMethod) -> (f32, f32) {
+    let h1 = h1_in
+    let h2 = h2_in
+    let d = h2 - h1
+    match method {
+        StyleHueMethod.Shorter => {
+            if d > 180.0 {
+                h1 += 360.0
+            } else if d < -180.0 {
+                h2 += 360.0
+            }
+        }
+        StyleHueMethod.Longer => {
+            if d > 0.0 && d < 180.0 {
+                h1 += 360.0
+            } else if d > -180.0 && d <= 0.0 {
+                h2 += 360.0
+            }
+        }
+        StyleHueMethod.Increasing => {
+            if h2 < h1 { h2 += 360.0 }
+        }
+        StyleHueMethod.Decreasing => {
+            if h1 < h2 { h1 += 360.0 }
+        }
+    }
+    (h1, h2)
+}
+
+priv fn style_mix_coords(
+    c1: bsh.color.Hsla,
+    c2: bsh.color.Hsla,
+    w1: f32,
+    space: StyleMixSpace,
+    hue: Option<StyleHueMethod>,
+) -> ([f32; 3], f32) {
+    let (v1, a1, missing1) = style_to_mix_space(c1, space)
+    let (v2, a2, missing2) = style_to_mix_space(c2, space)
+    let alpha = a1 * w1 + a2 * (1.0 - w1)
+    let out: [f32; 3] = [0.0; 3]
+    let method = match hue {
+        .Some(m) => m
+        .None => StyleHueMethod.Shorter
+    }
+    let i: u64 = 0
+    while i < 3u64 {
+        let is_hue = (space is .Oklch && i == 2u64) || (space is .Hsl && i == 0u64)
+        if is_hue {
+            let f1 = if missing1 && !missing2 { v2[i] } else { v1[i] }
+            let f2 = if !missing1 && missing2 { v1[i] } else { v2[i] }
+            let fixed = style_fix_hues(f1, f2, method)
+            out[i] = std.f32.rem_euclid(fixed.0 * w1 + fixed.1 * (1.0 - w1), 360.0)
+        } else if alpha > 0.0 {
+            out[i] = (v1[i] * a1 * w1 + v2[i] * a2 * (1.0 - w1)) / alpha
+        } else {
+            out[i] = v1[i] * w1 + v2[i] * (1.0 - w1)
+        }
+        i += 1
+    }
+    (out, alpha)
+}
+
+priv fn style_from_mix_space(v: [f32; 3], alpha: f32, space: StyleMixSpace) -> bsh.color.Hsla {
+    match space {
+        StyleMixSpace.Srgb => style_color_from_unit(v[0], v[1], v[2], alpha),
+        StyleMixSpace.SrgbLinear => style_color_from_unit(
+            style_linear_to_srgb(v[0]),
+            style_linear_to_srgb(v[1]),
+            style_linear_to_srgb(v[2]),
+            alpha,
+        ),
+        StyleMixSpace.Oklab => style_color_from_oklab(v[0], v[1], v[2], alpha),
+        StyleMixSpace.Oklch => {
+            let h = v[2] * (std.f32.PI / 180.0)
+            let (sin, cos) = std.f32.sin_cos(h)
+            style_color_from_oklab(v[0], v[1] * cos, v[1] * sin, alpha)
+        }
+        StyleMixSpace.Hsl => {
+            let (r, g, b) = style_hsl_to_rgb(v[0], v[1], v[2])
+            style_color_from_unit(r, g, b, alpha)
+        }
+    }
+}
+
+priv fn style_parse_color_mix(args: str, depth: u64) -> Option<bsh.color.Hsla> {
+    let parts = style_split_top(args, ',')
+    if parts.len() != 3u64 { return .None }
+    let method = match style_parse_mix_method(parts[0]) {
+        .Some(value) => value
+        .None => return .None
+    }
+    let first = match style_parse_mix_color(parts[1], depth) {
+        .Some(value) => value
+        .None => return .None
+    }
+    let second = match style_parse_mix_color(parts[2], depth) {
+        .Some(value) => value
+        .None => return .None
+    }
+    let c1 = first.0
+    let p1 = first.1
+    let c2 = second.0
+    let p2 = second.1
+    let (wa, wb): (f32, f32) = match (p1, p2) {
+        (.None, .None) => (0.5, 0.5)
+        (.Some(a), .None) => (a, 1.0 - a)
+        (.None, .Some(b)) => (1.0 - b, b)
+        (.Some(a), .Some(b)) => (a, b)
+    }
+    let sum = wa + wb
+    if sum <= 0.0 { return .None }
+    let w1 = wa / sum
+    let mixed = style_mix_coords(c1, c2, w1, method.space, method.hue)
+    let alpha = mixed.1 * std.f32.min(sum, 1.0)
+    .Some(style_from_mix_space(mixed.0, alpha, method.space))
+}
+
+// ---------------------------------------------------------------------------
+// Public decoder
+// ---------------------------------------------------------------------------
+
+pub fn Style.set(mut style: Style, key: str, value: StyleValue) fails { StyleError } {
+    match key {
+        "display" => {
+            let parsed = match style_parse_display(value) {
+                .Some(x) => x
+                .None => fail style_invalid(key, value, "'flex', 'grid' or 'none'"),
+            }
+            style.display = parsed
+        }
+        "flexDirection" => {
+            let parsed = match style_parse_direction(value) {
+                .Some(x) => x
+                .None => fail style_invalid(key, value, "'row', 'column', 'row-reverse' or 'column-reverse'"),
+            }
+            style.direction = parsed
+        }
+        "position" => {
+            let parsed = match style_parse_position(value) {
+                .Some(x) => x
+                .None => fail style_invalid(key, value, "'relative', 'absolute' or 'sticky'"),
+            }
+            style.position = parsed
+        }
+        "flexWrap" => {
+            let parsed = match style_parse_wrap(value) {
+                .Some(x) => x
+                .None => fail style_invalid(key, value, "'nowrap', 'wrap' or 'wrap-reverse'"),
+            }
+            style.wrap = parsed
+        }
+        "alignItems" => {
+            let parsed = match style_parse_align_items(value) {
+                .Some(x) => x
+                .None => fail style_invalid(key, value, "a flex alignment keyword"),
+            }
+            style.align_items = parsed
+        }
+        "alignSelf" => {
+            let parsed = match style_parse_align_self(value) {
+                .Some(x) => x
+                .None => fail style_invalid(key, value, "'auto' or a flex alignment keyword"),
+            }
+            match parsed {
+                .Auto => style.align_self = .None
+                .Align(a) => style.align_self = .Some(a)
+            }
+        }
+        "justifyContent" => {
+            let parsed = match style_parse_justify(value) {
+                .Some(x) => x
+                .None => fail style_invalid(key, value, "a justify-content keyword"),
+            }
+            style.justify = parsed
+        }
+        "flexGrow" => {
+            let parsed = match style_parse_factor(value) {
+                .Some(x) => x
+                .None => fail style_invalid(key, value, "a non-negative number"),
+            }
+            style.grow = parsed
+        }
+        "flexShrink" => {
+            let parsed = match style_parse_factor(value) {
+                .Some(x) => x
+                .None => fail style_invalid(key, value, "a non-negative number"),
+            }
+            style.shrink = parsed
+        }
+        "flexBasis" => {
+            let parsed = match style_parse_size(value) {
+                .Some(x) => x
+                .None => fail style_invalid(key, value, "a non-negative number, percentage or 'auto'"),
+            }
+            style.basis = parsed
+        }
+        "width" => {
+            let parsed = match style_parse_size(value) {
+                .Some(x) => x
+                .None => fail style_invalid(key, value, "a non-negative number, percentage or 'auto'"),
+            }
+            style.width = parsed
+        }
+        "height" => {
+            let parsed = match style_parse_size(value) {
+                .Some(x) => x
+                .None => fail style_invalid(key, value, "a non-negative number, percentage or 'auto'"),
+            }
+            style.height = parsed
+        }
+        "minWidth" => {
+            let parsed = match style_parse_size(value) {
+                .Some(x) => x
+                .None => fail style_invalid(key, value, "a non-negative number, percentage or 'auto'"),
+            }
+            style.min_width = parsed
+        }
+        "minHeight" => {
+            let parsed = match style_parse_size(value) {
+                .Some(x) => x
+                .None => fail style_invalid(key, value, "a non-negative number, percentage or 'auto'"),
+            }
+            style.min_height = parsed
+        }
+        "maxWidth" => {
+            let parsed = match style_parse_size(value) {
+                .Some(x) => x
+                .None => fail style_invalid(key, value, "a non-negative number, percentage or 'auto'"),
+            }
+            style.max_width = parsed
+        }
+        "maxHeight" => {
+            let parsed = match style_parse_size(value) {
+                .Some(x) => x
+                .None => fail style_invalid(key, value, "a non-negative number, percentage or 'auto'"),
+            }
+            style.max_height = parsed
+        }
+        "aspectRatio" => {
+            match style_parse_aspect_ratio(value) {
+                .Some(StyleAspect.Auto) => style.aspect_ratio = .None
+                .Some(StyleAspect.Ratio(r)) => style.aspect_ratio = .Some(r)
+                .None => fail style_invalid(key, value, "a positive number, 'w / h' or 'auto'"),
+            }
+        }
+        "flex" => {
+            let parsed = match style_parse_flex(value) {
+                .Some(x) => x
+                .None => fail style_invalid(key, value, "a CSS flex shorthand"),
+            }
+            style.grow = parsed.0
+            style.shrink = parsed.1
+            style.basis = parsed.2
+        }
+        "padding" | "paddingHorizontal" | "paddingVertical" | "paddingTop"
+        | "paddingRight" | "paddingBottom" | "paddingLeft" => {
+            let len = match style_parse_padding_len(value) {
+                .Some(x) => x
+                .None => fail style_invalid(key, value, "a non-negative number or percentage length"),
+            }
+            if key == "padding" {
+                style.padding = Edges.all(len)
+            } else if key == "paddingHorizontal" {
+                style.padding.left = len
+                style.padding.right = len
+            } else if key == "paddingVertical" {
+                style.padding.top = len
+                style.padding.bottom = len
+            } else if key == "paddingTop" {
+                style.padding.top = len
+            } else if key == "paddingRight" {
+                style.padding.right = len
+            } else if key == "paddingBottom" {
+                style.padding.bottom = len
+            } else {
+                style.padding.left = len
+            }
+        }
+        "margin" | "marginHorizontal" | "marginVertical" | "marginTop"
+        | "marginRight" | "marginBottom" | "marginLeft" => {
+            let len = match style_parse_lpa(value) {
+                .Some(x) => x
+                .None => fail style_invalid(key, value, "a number, percentage or 'auto'"),
+            }
+            if key == "margin" {
+                style.margin = Edges.all(len)
+            } else if key == "marginHorizontal" {
+                style.margin.left = len
+                style.margin.right = len
+            } else if key == "marginVertical" {
+                style.margin.top = len
+                style.margin.bottom = len
+            } else if key == "marginTop" {
+                style.margin.top = len
+            } else if key == "marginRight" {
+                style.margin.right = len
+            } else if key == "marginBottom" {
+                style.margin.bottom = len
+            } else {
+                style.margin.left = len
+            }
+        }
+        "top" | "right" | "bottom" | "left" => {
+            let len = match style_parse_lpa(value) {
+                .Some(x) => x
+                .None => fail style_invalid(key, value, "a number, percentage or 'auto'"),
+            }
+            if key == "top" {
+                style.inset.top = len
+            } else if key == "right" {
+                style.inset.right = len
+            } else if key == "bottom" {
+                style.inset.bottom = len
+            } else {
+                style.inset.left = len
+            }
+        }
+        "gap" | "rowGap" | "columnGap" => {
+            let len = match style_parse_padding_len(value) {
+                .Some(x) => x
+                .None => fail style_invalid(key, value, "a non-negative number or percentage length"),
+            }
+            if key == "gap" {
+                style.row_gap = len
+                style.column_gap = len
+            } else if key == "rowGap" {
+                style.row_gap = len
+            } else {
+                style.column_gap = len
+            }
+        }
+        "color" => {
+            let c = match style_parse_color_value(value) {
+                .Some(x) => x
+                .None => fail style_invalid(key, value, "a CSS color"),
+            }
+            style.font.color = .Some(c)
+        }
+        "fontSize" => {
+            let size = match style_parse_font_size(value) {
+                .Some(x) => x
+                .None => fail style_invalid(key, value, "a non-negative number or absolute px/pt/rem length"),
+            }
+            style.font.size = .Some(size)
+        }
+        "fontWeight" => {
+            let weight = match style_parse_font_weight(value) {
+                .Some(x) => x
+                .None => fail style_invalid(key, value, "'normal', 'bold', a number or a numeric string"),
+            }
+            style.font.weight = .Some(weight)
+        }
+        "lineHeight" => {
+            match style_parse_line_height(value) {
+                .Some(StyleLineHeight.Normal) => {
+                    style.font.line_height = .None
+                    style.font.line_height_multiple = .None
+                }
+                .Some(StyleLineHeight.Points(p)) => {
+                    style.font.line_height = .Some(p)
+                    style.font.line_height_multiple = .None
+                }
+                .Some(StyleLineHeight.Multiple(m)) => {
+                    style.font.line_height = .None
+                    style.font.line_height_multiple = .Some(m)
+                }
+                .None => fail style_invalid(key, value, "a non-negative number, absolute length, unitless multiple or 'normal'"),
+            }
+        }
+        "letterSpacing" => {
+            let spacing = match style_parse_letter_spacing(value) {
+                .Some(x) => x
+                .None => fail style_invalid(key, value, "a number or absolute px/pt/rem length"),
+            }
+            style.font.letter_spacing = .Some(spacing)
+        }
+        "fontStyle" => {
+            let italic = match style_parse_font_style(value) {
+                .Some(x) => x
+                .None => fail style_invalid(key, value, "'normal' or 'italic'"),
+            }
+            style.font.italic = .Some(italic)
+        }
+        "textAlign" => {
+            match style_parse_text_align(value) {
+                .Some(StyleTextAlign.Auto) => style.font.align = .None
+                .Some(StyleTextAlign.Align(a)) => style.font.align = .Some(a)
+                .None => fail style_invalid(key, value, "'auto', 'left', 'center', 'right', 'justify', 'start' or 'end'"),
+            }
+        }
+        "backgroundColor" => {
+            let c = match style_parse_color_value(value) {
+                .Some(x) => x
+                .None => fail style_invalid(key, value, "a CSS color"),
+            }
+            style.paint.background = .Some(c)
+        }
+        "borderColor" => {
+            let c = match style_parse_color_value(value) {
+                .Some(x) => x
+                .None => fail style_invalid(key, value, "a CSS color"),
+            }
+            style.paint.border_color = .Some(c)
+        }
+        "borderWidth" => {
+            let w = match style_parse_border_width(value) {
+                .Some(x) => x
+                .None => fail style_invalid(key, value, "a number"),
+            }
+            style.paint.border_width = bsh.geometry.px(w)
+        }
+        "borderRadius" => {
+            let r = match style_parse_border_radius(value) {
+                .Some(x) => x
+                .None => fail style_invalid(key, value, "a non-negative number"),
+            }
+            style.paint.radius = bsh.geometry.px(r)
+        }
+        "opacity" => {
+            let o = match style_parse_opacity(value) {
+                .Some(x) => x
+                .None => fail style_invalid(key, value, "a number between 0 and 1"),
+            }
+            style.paint.opacity = o
+        }
+        "overflow" => {
+            let clip = match style_parse_overflow(value) {
+                .Some(x) => x
+                .None => fail style_invalid(key, value, "'visible' or 'hidden'"),
+            }
+            style.paint.clip = clip
+        }
+        "zIndex" => {
+            let z = match style_parse_z_index(value) {
+                .Some(x) => x
+                .None => fail style_invalid(key, value, "a number"),
+            }
+            style.paint.z_index = z
+        }
+        _ => fail style_unknown(key),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CSS named colors (CSS Color 4, sorted ASCII names as 0xRRGGBBAA)
+// ---------------------------------------------------------------------------
+
+priv const STYLE_NAMED_COLORS: [(str, u32); 148] = [
+    ("aliceblue", 0xf0f8ffffu32),
+    ("antiquewhite", 0xfaebd7ffu32),
+    ("aqua", 0x00ffffffu32),
+    ("aquamarine", 0x7fffd4ffu32),
+    ("azure", 0xf0ffffffu32),
+    ("beige", 0xf5f5dcffu32),
+    ("bisque", 0xffe4c4ffu32),
+    ("black", 0x000000ffu32),
+    ("blanchedalmond", 0xffebcdffu32),
+    ("blue", 0x0000ffffu32),
+    ("blueviolet", 0x8a2be2ffu32),
+    ("brown", 0xa52a2affu32),
+    ("burlywood", 0xdeb887ffu32),
+    ("cadetblue", 0x5f9ea0ffu32),
+    ("chartreuse", 0x7fff00ffu32),
+    ("chocolate", 0xd2691effu32),
+    ("coral", 0xff7f50ffu32),
+    ("cornflowerblue", 0x6495edffu32),
+    ("cornsilk", 0xfff8dcffu32),
+    ("crimson", 0xdc143cffu32),
+    ("cyan", 0x00ffffffu32),
+    ("darkblue", 0x00008bffu32),
+    ("darkcyan", 0x008b8bffu32),
+    ("darkgoldenrod", 0xb8860bffu32),
+    ("darkgray", 0xa9a9a9ffu32),
+    ("darkgreen", 0x006400ffu32),
+    ("darkgrey", 0xa9a9a9ffu32),
+    ("darkkhaki", 0xbdb76bffu32),
+    ("darkmagenta", 0x8b008bffu32),
+    ("darkolivegreen", 0x556b2fffu32),
+    ("darkorange", 0xff8c00ffu32),
+    ("darkorchid", 0x9932ccffu32),
+    ("darkred", 0x8b0000ffu32),
+    ("darksalmon", 0xe9967affu32),
+    ("darkseagreen", 0x8fbc8fffu32),
+    ("darkslateblue", 0x483d8bffu32),
+    ("darkslategray", 0x2f4f4fffu32),
+    ("darkslategrey", 0x2f4f4fffu32),
+    ("darkturquoise", 0x00ced1ffu32),
+    ("darkviolet", 0x9400d3ffu32),
+    ("deeppink", 0xff1493ffu32),
+    ("deepskyblue", 0x00bfffffu32),
+    ("dimgray", 0x696969ffu32),
+    ("dimgrey", 0x696969ffu32),
+    ("dodgerblue", 0x1e90ffffu32),
+    ("firebrick", 0xb22222ffu32),
+    ("floralwhite", 0xfffaf0ffu32),
+    ("forestgreen", 0x228b22ffu32),
+    ("fuchsia", 0xff00ffffu32),
+    ("gainsboro", 0xdcdcdcffu32),
+    ("ghostwhite", 0xf8f8ffffu32),
+    ("gold", 0xffd700ffu32),
+    ("goldenrod", 0xdaa520ffu32),
+    ("gray", 0x808080ffu32),
+    ("green", 0x008000ffu32),
+    ("greenyellow", 0xadff2fffu32),
+    ("grey", 0x808080ffu32),
+    ("honeydew", 0xf0fff0ffu32),
+    ("hotpink", 0xff69b4ffu32),
+    ("indianred", 0xcd5c5cffu32),
+    ("indigo", 0x4b0082ffu32),
+    ("ivory", 0xfffff0ffu32),
+    ("khaki", 0xf0e68cffu32),
+    ("lavender", 0xe6e6faffu32),
+    ("lavenderblush", 0xfff0f5ffu32),
+    ("lawngreen", 0x7cfc00ffu32),
+    ("lemonchiffon", 0xfffacdffu32),
+    ("lightblue", 0xadd8e6ffu32),
+    ("lightcoral", 0xf08080ffu32),
+    ("lightcyan", 0xe0ffffffu32),
+    ("lightgoldenrodyellow", 0xfafad2ffu32),
+    ("lightgray", 0xd3d3d3ffu32),
+    ("lightgreen", 0x90ee90ffu32),
+    ("lightgrey", 0xd3d3d3ffu32),
+    ("lightpink", 0xffb6c1ffu32),
+    ("lightsalmon", 0xffa07affu32),
+    ("lightseagreen", 0x20b2aaffu32),
+    ("lightskyblue", 0x87cefaffu32),
+    ("lightslategray", 0x778899ffu32),
+    ("lightslategrey", 0x778899ffu32),
+    ("lightsteelblue", 0xb0c4deffu32),
+    ("lightyellow", 0xffffe0ffu32),
+    ("lime", 0x00ff00ffu32),
+    ("limegreen", 0x32cd32ffu32),
+    ("linen", 0xfaf0e6ffu32),
+    ("magenta", 0xff00ffffu32),
+    ("maroon", 0x800000ffu32),
+    ("mediumaquamarine", 0x66cdaaffu32),
+    ("mediumblue", 0x0000cdffu32),
+    ("mediumorchid", 0xba55d3ffu32),
+    ("mediumpurple", 0x9370dbffu32),
+    ("mediumseagreen", 0x3cb371ffu32),
+    ("mediumslateblue", 0x7b68eeffu32),
+    ("mediumspringgreen", 0x00fa9affu32),
+    ("mediumturquoise", 0x48d1ccffu32),
+    ("mediumvioletred", 0xc71585ffu32),
+    ("midnightblue", 0x191970ffu32),
+    ("mintcream", 0xf5fffaffu32),
+    ("mistyrose", 0xffe4e1ffu32),
+    ("moccasin", 0xffe4b5ffu32),
+    ("navajowhite", 0xffdeadffu32),
+    ("navy", 0x000080ffu32),
+    ("oldlace", 0xfdf5e6ffu32),
+    ("olive", 0x808000ffu32),
+    ("olivedrab", 0x6b8e23ffu32),
+    ("orange", 0xffa500ffu32),
+    ("orangered", 0xff4500ffu32),
+    ("orchid", 0xda70d6ffu32),
+    ("palegoldenrod", 0xeee8aaffu32),
+    ("palegreen", 0x98fb98ffu32),
+    ("paleturquoise", 0xafeeeeffu32),
+    ("palevioletred", 0xdb7093ffu32),
+    ("papayawhip", 0xffefd5ffu32),
+    ("peachpuff", 0xffdab9ffu32),
+    ("peru", 0xcd853fffu32),
+    ("pink", 0xffc0cbffu32),
+    ("plum", 0xdda0ddffu32),
+    ("powderblue", 0xb0e0e6ffu32),
+    ("purple", 0x800080ffu32),
+    ("rebeccapurple", 0x663399ffu32),
+    ("red", 0xff0000ffu32),
+    ("rosybrown", 0xbc8f8fffu32),
+    ("royalblue", 0x4169e1ffu32),
+    ("saddlebrown", 0x8b4513ffu32),
+    ("salmon", 0xfa8072ffu32),
+    ("sandybrown", 0xf4a460ffu32),
+    ("seagreen", 0x2e8b57ffu32),
+    ("seashell", 0xfff5eeffu32),
+    ("sienna", 0xa0522dffu32),
+    ("silver", 0xc0c0c0ffu32),
+    ("skyblue", 0x87ceebffu32),
+    ("slateblue", 0x6a5acdffu32),
+    ("slategray", 0x708090ffu32),
+    ("slategrey", 0x708090ffu32),
+    ("snow", 0xfffafaffu32),
+    ("springgreen", 0x00ff7fffu32),
+    ("steelblue", 0x4682b4ffu32),
+    ("tan", 0xd2b48cffu32),
+    ("teal", 0x008080ffu32),
+    ("thistle", 0xd8bfd8ffu32),
+    ("tomato", 0xff6347ffu32),
+    ("turquoise", 0x40e0d0ffu32),
+    ("violet", 0xee82eeffu32),
+    ("wheat", 0xf5deb3ffu32),
+    ("white", 0xffffffffu32),
+    ("whitesmoke", 0xf5f5f5ffu32),
+    ("yellow", 0xffff00ffu32),
+    ("yellowgreen", 0x9acd32ffu32),
+]
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "style decoder keeps NSH defaults until set" {
+    let s = Style {}
+    assert s.display == Display.Flex
+    assert s.direction == Direction.Column
+    assert s.position == Position.Relative
+    assert s.wrap == Wrap.NoWrap
+    assert s.align_items == Align.Stretch
+    assert s.align_self is .None
+    assert s.justify == Justify.Start
+    assert s.grow == 0.0
+    assert s.shrink == 0.0
+    assert s.basis == bsh.geometry.Length.Auto
+    assert s.width == bsh.geometry.Length.Auto
+    assert s.height == bsh.geometry.Length.Auto
+    assert s.min_width == pt(0.0)
+    assert s.min_height == pt(0.0)
+    assert s.max_width == bsh.geometry.Length.Auto
+    assert s.max_height == bsh.geometry.Length.Auto
+    assert s.aspect_ratio is .None
+    assert s.padding == Edges.all(pt(0.0))
+    assert s.margin == Edges.all(pt(0.0))
+    assert s.inset == Edges.all(bsh.geometry.Length.Auto)
+    assert s.row_gap == pt(0.0)
+    assert s.column_gap == pt(0.0)
+    assert s.font.size is .None
+    assert s.font.weight is .None
+    assert s.font.color is .None
+    assert s.font.line_height is .None
+    assert s.font.line_height_multiple is .None
+    assert s.font.letter_spacing is .None
+    assert s.font.italic is .None
+    assert s.font.align is .None
+    assert s.paint.background is .None
+    assert s.paint.radius == bsh.geometry.px(0.0)
+    assert s.paint.border_width == bsh.geometry.px(0.0)
+    assert s.paint.border_color is .None
+    assert s.paint.opacity == 1.0
+    assert !s.paint.clip
+    assert s.paint.z_index == 0
+}
+
+test "style decoder resolves CSS enums, numbers and lengths" {
+    let s = Style {}
+    s.set("display", .Text("grid"))?
+    assert s.display == Display.Grid
+    s.set("display", .Text("none"))?
+    assert s.display == Display.None
+    s.set("display", .Text("flex"))?
+    assert s.display == Display.Flex
+    s.set("flexDirection", .Text("row-reverse"))?
+    assert s.direction == Direction.RowReverse
+    s.set("flexDirection", .Text("column"))?
+    assert s.direction == Direction.Column
+    s.set("position", .Text("sticky"))?
+    assert s.position == Position.Sticky
+    s.set("flexWrap", .Text("wrap-reverse"))?
+    assert s.wrap == Wrap.WrapReverse
+    s.set("alignItems", .Text("flex-start"))?
+    assert s.align_items == Align.Start
+    s.set("alignSelf", .Text("end"))?
+    assert s.align_self == .Some(Align.End)
+    s.set("alignSelf", .Text("auto"))?
+    assert s.align_self is .None
+    s.set("justifyContent", .Text("space-between"))?
+    assert s.justify == Justify.SpaceBetween
+    s.set("flexGrow", .Number(2.5))?
+    assert s.grow == 2.5
+    s.set("flexShrink", .Number(3.0))?
+    assert s.shrink == 3.0
+    s.set("width", .Number(120.0))?
+    assert s.width == pt(120.0)
+    s.set("height", .Text("50%"))?
+    assert s.height == bsh.geometry.Length.from_percentage(bsh.geometry.percentage(0.5))
+    s.set("minWidth", .Text("auto"))?
+    assert s.min_width == bsh.geometry.Length.Auto
+    s.set("maxHeight", .Number(0.0))?
+    assert s.max_height == pt(0.0)
+    s.set("flexBasis", .Number(10.0))?
+    assert s.basis == pt(10.0)
+    s.set("aspectRatio", .Text("16 / 9"))?
+    assert std.f32.abs((s.aspect_ratio ?? 0.0) - 16.0 / 9.0) < 0.0001
+    s.set("aspectRatio", .Number(2.0))?
+    assert s.aspect_ratio == .Some(2.0)
+    s.set("aspectRatio", .Text("auto"))?
+    assert s.aspect_ratio is .None
+    let bad = try {
+        s.set("display", .Text("block"))?
+        false
+    } catch {
+        StyleError { .. } => true
+    }
+    assert bad
+    let bad_size = try {
+        s.set("width", .Number(-1.0))?
+        false
+    } catch {
+        StyleError { .. } => true
+    }
+    assert bad_size
+    let bad_ratio = try {
+        s.set("aspectRatio", .Text("0 / 2"))?
+        false
+    } catch {
+        StyleError { .. } => true
+    }
+    assert bad_ratio
+}
+
+test "style decoder applies edge axes and shorthands" {
+    let s = Style {}
+    s.set("padding", .Number(4.0))?
+    assert s.padding == Edges.all(pt(4.0))
+    s.set("paddingHorizontal", .Number(8.0))?
+    assert s.padding.left == pt(8.0) && s.padding.right == pt(8.0)
+    assert s.padding.top == pt(4.0) && s.padding.bottom == pt(4.0)
+    s.set("paddingTop", .Number(2.0))?
+    assert s.padding.top == pt(2.0) && s.padding.bottom == pt(4.0)
+    s.set("margin", .Text("auto"))?
+    assert s.margin == Edges.all(bsh.geometry.Length.Auto)
+    s.set("marginLeft", .Number(-3.0))?
+    assert s.margin.left == pt(-3.0) && s.margin.right == bsh.geometry.Length.Auto
+    s.set("marginVertical", .Text("10%"))?
+    let ten = bsh.geometry.Length.from_percentage(bsh.geometry.percentage(0.1))
+    assert s.margin.top == ten && s.margin.bottom == ten
+    assert s.margin.left == pt(-3.0)
+    s.set("top", .Number(-1.0))?
+    assert s.inset.top == pt(-1.0)
+    assert s.inset.right == bsh.geometry.Length.Auto
+    s.set("bottom", .Text("25%"))?
+    assert s.inset.bottom == bsh.geometry.Length.from_percentage(bsh.geometry.percentage(0.25))
+    s.set("gap", .Number(6.0))?
+    assert s.row_gap == pt(6.0) && s.column_gap == pt(6.0)
+    s.set("rowGap", .Number(2.0))?
+    assert s.row_gap == pt(2.0) && s.column_gap == pt(6.0)
+    s.set("columnGap", .Text("5%"))?
+    assert s.column_gap == bsh.geometry.Length.from_percentage(bsh.geometry.percentage(0.05))
+    let bad = try {
+        s.set("paddingHorizontal", .Text("auto"))?
+        false
+    } catch {
+        StyleError { .. } => true
+    }
+    assert bad
+    assert s.padding.left == pt(8.0)
+    let negative_padding = try {
+        s.set("padding", .Number(-1.0))?
+        false
+    } catch {
+        StyleError { .. } => true
+    }
+    assert negative_padding
+}
+
+test "style decoder flex shorthand follows CSS and keeps NSH defaults" {
+    let d = Style {}
+    assert d.direction == Direction.Column && d.shrink == 0.0
+    let s = Style {}
+    s.set("flex", .Number(2.0))?
+    assert s.grow == 2.0 && s.shrink == 1.0 && s.basis == pt(0.0)
+    s.set("flexGrow", .Number(3.0))?
+    assert s.grow == 3.0 && s.shrink == 1.0
+    s.set("flex", .Number(0.0))?
+    assert s.grow == 0.0 && s.shrink == 1.0 && s.basis == pt(0.0)
+    s.set("flex", .Text("none"))?
+    assert s.grow == 0.0 && s.shrink == 0.0 && s.basis == bsh.geometry.Length.Auto
+    s.set("flex", .Text("auto"))?
+    assert s.grow == 1.0 && s.shrink == 1.0 && s.basis == bsh.geometry.Length.Auto
+    s.set("flex", .Text("initial"))?
+    assert s.grow == 0.0 && s.shrink == 1.0 && s.basis == bsh.geometry.Length.Auto
+    s.set("flex", .Text("2 0 50%"))?
+    assert s.grow == 2.0 && s.shrink == 0.0
+    assert s.basis == bsh.geometry.Length.from_percentage(bsh.geometry.percentage(0.5))
+    s.set("flex", .Text("30px 2"))?
+    assert s.grow == 2.0 && s.shrink == 1.0 && s.basis == pt(30.0)
+    s.set("flex", .Text("1 0"))?
+    assert s.grow == 1.0 && s.shrink == 0.0 && s.basis == pt(0.0)
+    s.set("flex", .Text("0 0 0"))?
+    assert s.grow == 0.0 && s.shrink == 0.0 && s.basis == pt(0.0)
+    for bad_flex in ["-1", "1 -1", "1 2 3 4", "nope"] {
+        let bad = try {
+            s.set("flex", .Text(bad_flex.clone()))?
+            false
+        } catch {
+            StyleError { .. } => true
+        }
+        assert bad
+    }
+    assert s.grow == 0.0 && s.shrink == 0.0 && s.basis == pt(0.0)
+}
+
+test "style decoder parses CSS colors and color mix" {
+    let s = Style {}
+    s.set("backgroundColor", .Text("#2563eb"))?
+    assert s.paint.background == .Some(bsh.color.rgb(0x2563eb).to_hsla())
+    s.set("color", .Text("#f008"))?
+    assert s.font.color == .Some(bsh.color.rgba(0xff000088).to_hsla())
+    s.set("borderColor", .Text("rgb(255, 0, 10)"))?
+    assert s.paint.border_color == .Some(bsh.color.rgb(0xff000a).to_hsla())
+    s.set("color", .Text("rgb(0 0 0 / 0.5)"))?
+    assert s.font.color == .Some(bsh.color.rgba(0x00000080).to_hsla())
+    s.set("color", .Text("hsl(0 100% 50%)"))?
+    assert s.font.color == .Some(bsh.color.rgb(0xff0000).to_hsla())
+    s.set("color", .Text("RebeccaPurple"))?
+    assert s.font.color == .Some(bsh.color.rgb(0x663399).to_hsla())
+    s.set("color", .Text("transparent"))?
+    assert s.font.color == .Some(bsh.color.rgba(0x00000000).to_hsla())
+    s.set("color", .Text("oklab(1 0 0)"))?
+    assert s.font.color == .Some(bsh.color.rgb(0xffffff).to_hsla())
+    s.set("color", .Text("color-mix(in srgb, red, blue)"))?
+    assert s.font.color == .Some(bsh.color.rgba(0x800080ff).to_hsla())
+    s.set("color", .Text("color-mix(in srgb, red 25%, blue)"))?
+    assert s.font.color == .Some(bsh.color.rgba(0x4000bfff).to_hsla())
+    s.set("color", .Text("oklch(0.7 0.1 30)"))?
+    assert s.font.color is .Some(_)
+    for bad_color in ["#12", "nope", "rgb(1 2)", "color-mix(in srgb, red 0%, blue 0%)"] {
+        let bad = try {
+            s.set("color", .Text(bad_color.clone()))?
+            false
+        } catch {
+            StyleError { .. } => true
+        }
+        assert bad
+    }
+}
+
+test "style decoder clamps opacity and resolves view paint" {
+    let s = Style {}
+    s.set("opacity", .Number(0.5))?
+    assert s.paint.opacity == 0.5
+    s.set("opacity", .Number(2.0))?
+    assert s.paint.opacity == 1.0
+    s.set("opacity", .Number(-1.0))?
+    assert s.paint.opacity == 0.0
+    s.set("borderWidth", .Number(-2.0))?
+    assert s.paint.border_width == bsh.geometry.px(0.0)
+    s.set("borderWidth", .Number(1.5))?
+    assert s.paint.border_width == bsh.geometry.px(1.5)
+    s.set("borderRadius", .Number(10.0))?
+    assert s.paint.radius == bsh.geometry.px(10.0)
+    s.set("overflow", .Text("hidden"))?
+    assert s.paint.clip
+    s.set("overflow", .Text("visible"))?
+    assert !s.paint.clip
+    s.set("zIndex", .Number(-3.0))?
+    assert s.paint.z_index == -3
+    s.set("zIndex", .Number(4.0))?
+    assert s.paint.z_index == 4
+    let bad_opacity = try {
+        s.set("opacity", .Text("half"))?
+        false
+    } catch {
+        StyleError { .. } => true
+    }
+    assert bad_opacity
+    let bad_radius = try {
+        s.set("borderRadius", .Text("10px"))?
+        false
+    } catch {
+        StyleError { .. } => true
+    }
+    assert bad_radius
+    let bad_overflow = try {
+        s.set("overflow", .Text("scroll"))?
+        false
+    } catch {
+        StyleError { .. } => true
+    }
+    assert bad_overflow
+}
+
+test "style decoder resolves font and text properties" {
+    let s = Style {}
+    s.set("fontSize", .Number(16.0))?
+    assert s.font.size == .Some(16.0)
+    s.set("fontSize", .Text("20px"))?
+    assert s.font.size == .Some(20.0)
+    s.set("fontSize", .Text("1rem"))?
+    assert s.font.size == .Some(16.0)
+    s.set("fontWeight", .Number(600.0))?
+    assert s.font.weight == .Some(600u32)
+    s.set("fontWeight", .Text("bold"))?
+    assert s.font.weight == .Some(700u32)
+    s.set("fontWeight", .Text("normal"))?
+    assert s.font.weight == .Some(400u32)
+    s.set("fontWeight", .Number(950.0))?
+    assert s.font.weight == .Some(900u32)
+    s.set("fontWeight", .Number(10.0))?
+    assert s.font.weight == .Some(100u32)
+    s.set("lineHeight", .Number(20.0))?
+    assert s.font.line_height == .Some(20.0)
+    assert s.font.line_height_multiple is .None
+    s.set("lineHeight", .Text("1.5"))?
+    assert s.font.line_height is .None
+    assert s.font.line_height_multiple == .Some(1.5)
+    s.set("lineHeight", .Text("24PX"))?
+    assert s.font.line_height == .Some(24.0)
+    assert s.font.line_height_multiple is .None
+    s.set("lineHeight", .Text("normal"))?
+    assert s.font.line_height is .None
+    assert s.font.line_height_multiple is .None
+    s.set("letterSpacing", .Number(2.0))?
+    assert s.font.letter_spacing == .Some(2.0)
+    s.set("letterSpacing", .Text("3px"))?
+    assert s.font.letter_spacing == .Some(3.0)
+    s.set("fontStyle", .Text("italic"))?
+    assert s.font.italic == .Some(true)
+    s.set("fontStyle", .Text("normal"))?
+    assert s.font.italic == .Some(false)
+    s.set("textAlign", .Text("center"))?
+    assert s.font.align == .Some(TextAlign.Center)
+    s.set("textAlign", .Text("start"))?
+    assert s.font.align == .Some(TextAlign.Left)
+    s.set("textAlign", .Text("end"))?
+    assert s.font.align == .Some(TextAlign.Right)
+    s.set("textAlign", .Text("auto"))?
+    assert s.font.align is .None
+    for bad_value in ["0.875em", "150%"] {
+        let bad_size = try {
+            s.set("fontSize", .Text(bad_value.clone()))?
+            false
+        } catch {
+            StyleError { .. } => true
+        }
+        assert bad_size
+    }
+    let bad_line = try {
+        s.set("lineHeight", .Text("150%"))?
+        false
+    } catch {
+        StyleError { .. } => true
+    }
+    assert bad_line
+    let bad_spacing = try {
+        s.set("letterSpacing", .Text("0.1em"))?
+        false
+    } catch {
+        StyleError { .. } => true
+    }
+    assert bad_spacing
+    let bad_style = try {
+        s.set("fontStyle", .Text("oblique"))?
+        false
+    } catch {
+        StyleError { .. } => true
+    }
+    assert bad_style
+}
+
+test "style decoder rejects unsupported properties without partial writes" {
+    let s = Style {}
+    let bad = try {
+        s.set("transform", .Text("none"))?
+        false
+    } catch {
+        StyleError { .. } => true
+    }
+    assert bad
+    let bad_width = try {
+        s.set("width", .Text("30px"))?
+        false
+    } catch {
+        StyleError { .. } => true
+    }
+    assert bad_width
+    assert s.width == bsh.geometry.Length.Auto
+    let bad_bool = try {
+        s.set("width", .Bool(true))?
+        false
+    } catch {
+        StyleError { .. } => true
+    }
+    assert bad_bool
+    assert s.width == bsh.geometry.Length.Auto
+    let message_ok = try {
+        s.set("nope", .Number(1.0))?
+        false
+    } catch {
+        StyleError { message } => message.contains("nope")
+    }
+    assert message_ok
+}

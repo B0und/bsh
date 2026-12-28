@@ -1,0 +1,223 @@
+/// GTK main-thread view state: one native widget per stable tree node id.
+/// This module applies a snapshot produced on the engine worker, and routes
+/// pointer presses through the same snapshot's hit test.
+namespace bsh.linux
+
+pub struct View {
+    priv surface: u64
+    priv prefix: str
+    priv handles: Map<u32, u64> = Map.new()
+    priv kinds: Map<u32, bsh.render.Kind> = Map.new()
+    priv css: str = ""
+    priv root_handle: u64 = 0u64
+    priv presented: bool = false
+    priv snapshot: Option<Snapshot> = .None
+}
+
+pub fn View.new(surface: u64) -> View {
+    let prefix = "bsh-s"
+    prefix.push_u64(surface)
+    View { surface, prefix: move prefix }
+}
+
+priv fn widget_kind(kind: bsh.render.Kind) -> u32 {
+    match kind {
+        .Text | .Literal => WIDGET_LABEL
+        _ => WIDGET_CONTAINER
+    }
+}
+
+priv fn create_widget(surface: u64, kind: bsh.render.Kind) -> u64 needs { Gtk } {
+    Gtk.widget_new(surface, widget_kind(kind))
+}
+
+priv fn apply_node_widget(mut view: View, node: RenderNode, mut retired: Map<u32, u64>) -> u64 needs { Gtk } {
+    let id = node.id
+    let old_handle = match view.handles.lookup(id) {
+        .Some(h) => h
+        .None => 0u64
+    }
+    let same_kind = match view.kinds.lookup(id) {
+        .Some(k) => k == node.kind
+        .None => false
+    }
+    let handle = old_handle
+    if old_handle == 0u64 || !same_kind {
+        if old_handle != 0u64 { retired.insert(id, old_handle) }
+        let fresh = create_widget(view.surface, node.kind)
+        handle = fresh
+        view.handles.insert(id, fresh)
+        view.kinds.insert(id, node.kind)
+        if fresh != 0u64 {
+            let class_name = node_class(view.prefix, id)
+            Gtk.widget_add_class(fresh, class_name)
+        }
+    }
+    if handle != 0u64 {
+        let visible: u32 = if node.style.display is .None { 0u32 } else { 1u32 }
+        Gtk.widget_set_visible(handle, visible)
+        let clip: u32 = if node_clips(node) { 1u32 } else { 0u32 }
+        Gtk.widget_set_clip(handle, clip)
+    }
+    handle
+}
+
+priv fn apply_label(node: RenderNode, handle: u64) needs { Gtk } {
+    if handle == 0u64 { return }
+    match node.kind {
+        .Text | .Literal => {
+            let body: [u8] = node.content
+            let runs = label_runs(node)
+            let align = align_code(node.style.font.align)
+            let wrap: u32 = if node.style.wrap is .NoWrap { 0u32 } else { 1u32 }
+            Gtk.label_set_content(handle, body, runs.view_of(), align, wrap, node.max_lines)
+        }
+        _ => {}
+    }
+}
+
+/// Consume one surface-local snapshot in a batch. Existing widgets stay keyed
+/// by tree node id while placements, text and styles are refreshed; nodes
+/// absent from the snapshot are freed after live children are reparented.
+pub fn View.apply(mut view: View, move snapshot: Snapshot) needs { Gtk } {
+    let old_order: Vec<u32> = []
+    let retired_by_id: Map<u32, u64> = Map.new()
+    let previous = std.mem.replace<Option<Snapshot>>(mut view.snapshot, .None)
+    match move previous {
+        .Some(old) => {
+            for node in old.nodes { old_order.push(node.id) }
+            let i = old_order.len()
+            while i > 0u64 {
+                i -= 1u64
+                let id = old_order[i]
+                if find_node(snapshot, id).is_none() {
+                    match view.handles.remove(id) {
+                        .Some(handle) => if handle != 0u64 { retired_by_id.insert(id, handle) }
+                        .None => {}
+                    }
+                    let _ = view.kinds.remove(id)
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let node_handles: Vec<u64> = Vec.filled<u64>(snapshot.nodes.len(), 0u64)
+    for i in 0..snapshot.nodes.len() {
+        let node = snapshot.nodes[i]
+        let handle = apply_node_widget(mut view, node, mut retired_by_id)
+        node_handles[i] = handle
+        apply_label(node, handle)
+    }
+
+    let root_handle = match find_node(snapshot, snapshot.root) {
+        .Some(index) => node_handles[index.to_u64()]
+        .None => 0u64
+    }
+    if root_handle != 0u64 && root_handle != view.root_handle {
+        Gtk.surface_set_root(view.surface, root_handle)
+        view.root_handle = root_handle
+    }
+
+    for i in 0..snapshot.nodes.len() {
+        let node = snapshot.nodes[i]
+        if node.id == snapshot.root || node.parent == 0u32 { continue }
+        let child_handle = node_handles[i]
+        let parent_handle = match find_node(snapshot, node.parent) {
+            .Some(index) => node_handles[index.to_u64()]
+            .None => 0u64
+        }
+        if child_handle != 0u64 && parent_handle != 0u64 {
+            Gtk.widget_place(
+                parent_handle,
+                child_handle,
+                node.frame.origin.x,
+                node.frame.origin.y,
+                node.frame.size.width,
+                node.frame.size.height,
+            )
+        }
+    }
+
+    for i in 0..snapshot.nodes.len() {
+        let node = snapshot.nodes[i]
+        let parent_handle = node_handles[i]
+        if parent_handle == 0u64 || node.children.len() == 0u64 { continue }
+        let child_handles: Vec<u64> = Vec.with_capacity(node.children.len())
+        for child_id in node.children {
+            match find_node(snapshot, child_id) {
+                .Some(index) => {
+                    let h = node_handles[index.to_u64()]
+                    if h != 0u64 { child_handles.push(h) }
+                }
+                .None => {}
+            }
+        }
+        Gtk.widget_sync_children(parent_handle, child_handles.view_of())
+    }
+
+    // Free retired widgets descendants-first using the old preorder snapshot:
+    // freeing a container must never destroy a child still owned by the map.
+    let oi = old_order.len()
+    while oi > 0u64 {
+        oi -= 1u64
+        let id = old_order[oi]
+        match retired_by_id.lookup(id) {
+            .Some(handle) => if handle != 0u64 { Gtk.widget_free(handle) }
+            .None => {}
+        }
+    }
+
+    let css = snapshot_css(snapshot, view.prefix)
+    if css != view.css {
+        Gtk.surface_set_css(view.surface, css)
+        view.css = css
+    }
+
+    if !view.presented && root_handle != 0u64 {
+        Gtk.surface_present(view.surface)
+        view.presented = true
+    }
+    view.snapshot = .Some(move snapshot)
+}
+
+/// Hit-test a click from GTK against the latest batch snapshot.
+pub fn View.press_target(view: View, x: f32, y: f32) -> u32 {
+    match view.snapshot {
+        .Some(snapshot) => hit_test_press(snapshot, x, y)
+        .None => 0u32
+    }
+}
+
+/// Free every native widget owned by this surface view before close.
+pub fn View.dispose(mut view: View) needs { Gtk } {
+    let previous = std.mem.replace<Option<Snapshot>>(mut view.snapshot, .None)
+    match move previous {
+        .Some(s) => {
+            let i = s.nodes.len()
+            while i > 0u64 {
+                i -= 1u64
+                let id = s.nodes[i].id
+                match view.handles.remove(id) {
+                    .Some(handle) => if handle != 0u64 { Gtk.widget_free(handle) }
+                    .None => {}
+                }
+                let _ = view.kinds.remove(id)
+            }
+        }
+        .None => {}
+    }
+    let ids: Vec<u32> = Vec.with_capacity(view.handles.len())
+    for id in view.handles.keys_view() { ids.push(id) }
+    for id in ids {
+        match view.handles.remove(id) {
+            .Some(handle) => if handle != 0u64 { Gtk.widget_free(handle) }
+            .None => {}
+        }
+        let _ = view.kinds.remove(id)
+    }
+    view.handles.clear()
+    view.kinds.clear()
+    view.root_handle = 0u64
+    view.presented = false
+}

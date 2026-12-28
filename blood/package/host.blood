@@ -1,0 +1,713 @@
+/// A package's requirements of the app that runs it, and what an app
+/// offers, ported from `nsh_package::host`.
+///
+/// A package's header names the lowest runtime that runs it (`minRuntime`),
+/// the Rust nshm it calls into (`requires`, by crate name) and the optional
+/// runtime parts it cannot load without (`parts`): its [`Requirements`]. A
+/// host describes itself as a [`HostProfile`]: its runtime version, the
+/// nshm it links and the runtime parts it has. [`HostProfile.check`]
+/// compares the two; the runtime, an updater choosing from a feed and a
+/// distribution service all use it, so they agree on what runs where.
+///
+/// JSON uses the header's names (`minRuntime`, `requires`, `parts`, and
+/// `optional` only when true) and omits empty `Requirements` fields.
+namespace bsh.package
+
+/// A package's requirement of one Rust nshm (its crate is the key it is
+/// listed under).
+///
+/// Met when the host links the crate at a version that is semver
+/// compatible with [`version`](Self::version) and not lower, a caret on the
+/// version numbers: `0.3.0` takes `0.3.x` from `0.3.0` on, not `0.4.0`;
+/// `1.2.0` takes `1.x` from `1.2.0` on; `0.0.3` only `0.0.3`. Pre-release
+/// and build suffixes are ignored, as for the minimum runtime.
+@derive(Eq, Show)
+pub struct NshmRequirement {
+    /// The lowest version that has what the package uses,
+    /// `MAJOR.MINOR.PATCH`.
+    pub version: str
+    /// The package runs without the nshm: a host that does not link it
+    /// passes, one that links an incompatible version does not.
+    pub optional: bool = false
+}
+
+/// The wire view used to decode `NshmRequirement`: `optional` defaults to
+/// false and rejects a non-boolean value, while encoding omits false.
+@derive(std.Json)
+priv struct NshmRequirementWire {
+    priv version: str
+    priv optional: bool = false
+}
+
+impl std.Json for NshmRequirement {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"version\":")
+        std.json.put_str(mut out, mut at, x.version)
+        if x.optional {
+            std.json.put(mut out, mut at, ",\"optional\":true")
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> NshmRequirement fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> NshmRequirement fails { std.json.Bad } {
+        let wire: NshmRequirementWire = std.Json.from_json_at(bytes, mut at, depth)?
+        NshmRequirement { version: wire.version, optional: wire.optional }
+    }
+
+    fn absent() -> NshmRequirement fails { std.json.Bad } {
+        let wire: NshmRequirementWire = std.Json.absent<NshmRequirementWire>()?
+        NshmRequirement { version: wire.version, optional: wire.optional }
+    }
+}
+
+/// Version `version` or a compatible newer one, required.
+pub fn NshmRequirement.new(move version: str) -> NshmRequirement {
+    NshmRequirement { version, optional: false }
+}
+
+/// Whether the package also runs on a host that does not link the
+/// nshm (default: false).
+pub fn NshmRequirement.optional(move requirement: NshmRequirement, optional: bool) -> NshmRequirement {
+    let out = move requirement
+    out.optional = optional
+    out
+}
+
+/// Every requirement a package has of its host, as its header states them.
+///
+/// Serialized with the header's names (`minRuntime`, `requires`, `parts`),
+/// each omitted when empty, so a feed entry can carry it as it is.
+@derive(std.Json, Eq, Show, std.Default)
+@std.Json(rename_all: "camelCase")
+pub struct Requirements {
+    /// The lowest runtime that runs it (`0.2.0`). A package header always
+    /// has one; requirements a service builds itself may leave it out,
+    /// which needs no particular runtime.
+    @std.Json(omit_empty: true)
+    pub min_runtime: Option<str> = .None
+    /// The Rust nshm it calls into, by crate name.
+    @std.Json(rename: "requires", omit_empty: true)
+    pub r#requires: Map<str, NshmRequirement> = Map.new()
+    /// The optional runtime parts it does not load without (`plot`,
+    /// `rich-editor`). Parts whose absence only degrades it are not listed.
+    @std.Json(omit_empty: true)
+    pub parts: Vec<str> = []
+}
+
+/// Runtime `min_runtime` or newer, and nothing else.
+pub fn Requirements.new(move min_runtime: str) -> Requirements {
+    Requirements { min_runtime: .Some(min_runtime), ..Requirements.default() }
+}
+
+/// Also requires nshm crate `name` as `requirement` says.
+pub fn Requirements.require(
+    move requirements: Requirements,
+    move name: str,
+    move requirement: NshmRequirement,
+) -> Requirements {
+    let out = move requirements
+    out.r#requires.insert(name, requirement)
+    out
+}
+
+/// Also requires runtime part `part`.
+pub fn Requirements.part(move requirements: Requirements, move part: str) -> Requirements {
+    let out = move requirements
+    push_part(mut out.parts, part)
+    out
+}
+
+/// One Rust nshm a host links.
+@derive(std.Json, Eq, Show)
+pub struct LinkedNshm {
+    /// Its crate name, the key packages list it under.
+    pub name: str
+    /// Its crate version (`0.3.1`).
+    pub version: str
+}
+
+/// Crate `name` at `version`.
+pub fn LinkedNshm.new(move name: str, move version: str) -> LinkedNshm {
+    LinkedNshm { name, version }
+}
+
+/// What a host offers the packages it runs. Plain data: a host may send it
+/// to the service it gets packages from, which checks with the same
+/// [`HostProfile.check`].
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct HostProfile {
+    /// Its runtime's version (`nsh_package::RUNTIME_VERSION` where it runs).
+    pub runtime: str
+    /// The Rust nshm it links. A crate may be linked at more than one
+    /// version (semver incompatible ones side by side).
+    pub nshm: Vec<LinkedNshm> = []
+    /// The optional runtime parts it has.
+    pub parts: Vec<str> = []
+}
+
+/// A host on runtime `runtime` that links no nshm and has no optional
+/// parts.
+pub fn HostProfile.new(move runtime: str) -> HostProfile {
+    HostProfile { runtime, nshm: [], parts: [] }
+}
+
+/// Also links `nshm`.
+pub fn HostProfile.link(move profile: HostProfile, move nshm: LinkedNshm) -> HostProfile {
+    let out = move profile
+    out.nshm.push(nshm)
+    out
+}
+
+/// Also has runtime part `part`.
+pub fn HostProfile.part(move profile: HostProfile, move part: str) -> HostProfile {
+    let out = move profile
+    push_part(mut out.parts, part)
+    out
+}
+
+/// Whether this host runs a package with `requirements`: `Ok`, or
+/// every requirement it does not meet. A version either side cannot
+/// read is not met (it cannot be shown to be compatible).
+pub fn HostProfile.check(host: HostProfile, requirements: Requirements) -> () fails { Unsatisfied } {
+    let unmet: Vec<Unmet> = []
+    let min_runtime: Option<str> = requirements.min_runtime.clone()
+    if min_runtime is .Some(needs) {
+        if !version_at_least(host.runtime, needs) {
+            unmet.push(Unmet.RuntimeTooOld {
+                needs: needs.clone(),
+                runtime: host.runtime.clone(),
+            })
+        }
+    }
+    let require_names: Vec<str> = requirements.r#requires.keys()
+    require_names.sort()
+    for name in require_names {
+        let found: Option<NshmRequirement> = requirements.r#requires.get_cloned_str(name)
+        if found is .Some(requirement) {
+            let linked: Vec<str> = []
+            let fits: Vec<Fit> = []
+            for entry in host.nshm {
+                if entry.name == name {
+                    linked.push(entry.version.clone())
+                    fits.push(fit(entry.version, requirement.version))
+                }
+            }
+            if linked.len() == 0u64 {
+                if !requirement.optional {
+                    unmet.push(Unmet.NshmMissing {
+                        name: name.clone(),
+                        needs: requirement.version.clone(),
+                    })
+                }
+                continue
+            }
+            let met: bool = false
+            let older: bool = false
+            for known in fits {
+                if known is .Met {
+                    met = true
+                }
+                if known is .Older {
+                    older = true
+                }
+            }
+            if met {
+                continue
+            }
+            if older {
+                unmet.push(Unmet.NshmTooOld {
+                    name: name.clone(),
+                    needs: requirement.version.clone(),
+                    linked: linked.clone(),
+                })
+            } else {
+                unmet.push(Unmet.NshmIncompatible {
+                    name: name.clone(),
+                    needs: requirement.version.clone(),
+                    linked: linked.clone(),
+                })
+            }
+        }
+    }
+    let parts: Vec<str> = requirements.parts.clone()
+    parts.sort()
+    parts.dedup()
+    for part in parts {
+        if !host_has_part(host.parts, part) {
+            unmet.push(Unmet.PartMissing { part: part.clone() })
+        }
+    }
+    if unmet.len() == 0u64 {
+        ()
+    } else {
+        fail Unsatisfied { unmet }
+    }
+}
+
+/// How a linked version fits a required one.
+@derive(Copy, Eq)
+priv enum Fit {
+    /// Compatible and not lower.
+    Met
+    /// Compatible, but lower.
+    Older
+    /// Another compatibility range, or a version that cannot be read.
+    Incompatible
+}
+
+/// How version `have` fits requirement `needs` (see [`NshmRequirement`]).
+priv fn fit(have: str, needs: str) -> Fit {
+    let have_parts: Option<(u64, u64, u64)> = version_parts(have)
+    let needs_parts: Option<(u64, u64, u64)> = version_parts(needs)
+    let .Some((h_major, h_minor, h_patch)) = have_parts else { return .Incompatible }
+    let .Some((n_major, n_minor, n_patch)) = needs_parts else { return .Incompatible }
+    // The leftmost number that is not 0 says what is compatible.
+    let range: u64 = if n_major == 0 && n_minor == 0 {
+        3
+    } else if n_major == 0 {
+        2
+    } else {
+        1
+    }
+    let compatible: bool = if range == 3u64 {
+        h_major == n_major && h_minor == n_minor && h_patch == n_patch
+    } else if range == 2u64 {
+        h_major == n_major && h_minor == n_minor
+    } else {
+        h_major == n_major
+    }
+    if !compatible {
+        return .Incompatible
+    }
+    if !version_ge(h_major, h_minor, h_patch, n_major, n_minor, n_patch) {
+        return .Older
+    }
+    .Met
+}
+
+/// Whether `have` is at least `needs`, ignoring suffixes and missing parts.
+priv fn version_at_least(have: str, needs: str) -> bool {
+    let have_parts: Option<(u64, u64, u64)> = version_parts(have)
+    let needs_parts: Option<(u64, u64, u64)> = version_parts(needs)
+    let .Some((h_major, h_minor, h_patch)) = have_parts else { return false }
+    let .Some((n_major, n_minor, n_patch)) = needs_parts else { return false }
+    version_ge(h_major, h_minor, h_patch, n_major, n_minor, n_patch)
+}
+
+priv fn version_ge(
+    h_major: u64,
+    h_minor: u64,
+    h_patch: u64,
+    n_major: u64,
+    n_minor: u64,
+    n_patch: u64,
+) -> bool {
+    if h_major != n_major {
+        return h_major > n_major
+    }
+    if h_minor != n_minor {
+        return h_minor > n_minor
+    }
+    h_patch >= n_patch
+}
+
+/// The numbers of a version as [`version_at_least`] reads it: missing
+/// parts are 0, suffixes are dropped, and a part that is not a `u64` or a
+/// fourth part makes it unreadable.
+priv fn version_parts(version: str) -> Option<(u64, u64, u64)> {
+    let bytes: [u8] = version
+    let n: u64 = bytes.len
+    let core_len: u64 = 0
+    while core_len < n {
+        let c: u8 = bytes[core_len]
+        if c == '-' || c == '+' {
+            break
+        }
+        core_len += 1
+    }
+    let core: str = version[0..core_len].clone()
+    let parts: Vec<str> = core.split(".")
+    if parts.len() > 3u64 {
+        return .None
+    }
+    let major: u64 = parse_version_part(parts[0]) ?? return .None
+    let minor: u64 = if parts.len() >= 2u64 {
+        parse_version_part(parts[1]) ?? return .None
+    } else {
+        0
+    }
+    let patch: u64 = if parts.len() >= 3u64 {
+        parse_version_part(parts[2]) ?? return .None
+    } else {
+        0
+    }
+    .Some((major, minor, patch))
+}
+
+priv fn parse_version_part(part: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(part)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+/// Inserts `part` keeping `parts` sorted and unique, as the Rust
+/// `BTreeSet` did.
+priv fn push_part(mut parts: Vec<str>, part: str) {
+    for have in parts {
+        if have == part {
+            return
+        }
+    }
+    parts.push(part.clone())
+    parts.sort()
+}
+
+priv fn host_has_part(parts: Vec<str>, part: str) -> bool {
+    for have in parts {
+        if have == part {
+            return true
+        }
+    }
+    false
+}
+
+/// A host does not meet a package's requirements: every unmet one.
+@derive(Eq)
+pub struct Unsatisfied {
+    /// What is not met, in the order runtime, nshm (by crate name), parts.
+    pub unmet: Vec<Unmet>
+}
+
+/// One requirement a host does not meet.
+@derive(Eq)
+pub enum Unmet {
+    /// The runtime is older than the package's minimum.
+    RuntimeTooOld {
+        /// What the package requires.
+        needs: str
+        /// The host's runtime.
+        runtime: str
+    }
+    /// A required nshm is not linked.
+    NshmMissing {
+        /// Its crate name.
+        name: str
+        /// The version the package requires.
+        needs: str
+    }
+    /// An nshm is linked at a compatible version lower than the package's.
+    NshmTooOld {
+        /// Its crate name.
+        name: str
+        /// The version the package requires.
+        needs: str
+        /// The versions the host links.
+        linked: Vec<str>
+    }
+    /// An nshm is linked only at incompatible versions (another major, or
+    /// another minor below 1.0), or at versions that cannot be read.
+    NshmIncompatible {
+        /// Its crate name.
+        name: str
+        /// The version the package requires.
+        needs: str
+        /// The versions the host links.
+        linked: Vec<str>
+    }
+    /// A runtime part the package requires was left out of the host.
+    PartMissing {
+        /// The part's name.
+        part: str
+    }
+}
+
+impl std.Show for Unmet {
+    fn show(unmet: Self, mut s: str) {
+        match unmet {
+            .RuntimeTooOld { needs, runtime } => {
+                s.push("it needs runtime ")
+                s.push(needs)
+                s.push(" or newer; the host runs ")
+                s.push(runtime)
+            }
+            .NshmMissing { name, needs } => {
+                s.push("it needs `")
+                s.push(name)
+                s.push("` ")
+                s.push(needs)
+                s.push(" or a compatible newer version, which the host does not link")
+            }
+            .NshmTooOld { name, needs, linked } => {
+                s.push("it needs `")
+                s.push(name)
+                s.push("` ")
+                s.push(needs)
+                s.push(" or a compatible newer version; the host links ")
+                show_linked(linked, mut s)
+            }
+            .NshmIncompatible { name, needs, linked } => {
+                s.push("it needs `")
+                s.push(name)
+                s.push("` ")
+                s.push(needs)
+                s.push(" or a compatible newer version; the host links ")
+                show_linked(linked, mut s)
+                s.push(", which is not compatible")
+            }
+            .PartMissing { part } => {
+                s.push("it needs the runtime part `")
+                s.push(part)
+                s.push("`, which the host was built without")
+            }
+        }
+    }
+}
+
+priv fn show_linked(linked: Vec<str>, mut s: str) {
+    let items: [str] = linked.view_of()
+    for i in 0..items.len {
+        if i > 0u64 {
+            s.push(", ")
+        }
+        s.push(items[i])
+    }
+}
+
+impl std.Show for Unsatisfied {
+    fn show(error: Self, mut s: str) {
+        s.push("this host cannot run the package: ")
+        let items: [Unmet] = error.unmet.view_of()
+        for i in 0..items.len {
+            if i > 0u64 {
+                s.push("; ")
+            }
+            std.Show.show(items[i], mut s)
+        }
+    }
+}
+
+test "the runtime must be new enough" {
+    assert passes(Requirements.new("0.9.0"))
+    assert passes(Requirements.new("0.8.5-beta.1"))
+    assert unmet(Requirements.new("0.10.0")) == [Unmet.RuntimeTooOld {
+        needs: "0.10.0",
+        runtime: "0.9.0",
+    }]
+    // Unreadable is not met.
+    assert !passes(Requirements.new("abc"))
+}
+
+test "no minimum runtime needs no runtime" {
+    assert passes(Requirements.default())
+    let needs = Requirements.default().part("editor")
+    assert unmet(needs) == [Unmet.PartMissing { part: "editor" }]
+}
+
+test "nshm versions are compatible and not lower" {
+    // Below 1.0 the minor is the compatibility range.
+    for ok in ["0.3.0", "0.3.2", "0.3.2-beta.1", "0.3.2+abc"] {
+        assert passes(needs_nshm("acme-ui", ok))
+    }
+    assert unmet(needs_nshm("acme-ui", "0.3.3")) == [Unmet.NshmTooOld {
+        name: "acme-ui",
+        needs: "0.3.3",
+        linked: ["0.3.2"],
+    }]
+    for incompatible in ["0.4.0", "0.2.0", "1.0.0"] {
+        let got = unmet(needs_nshm("acme-ui", incompatible))
+        assert got.len() == 1u64
+        assert got[0] is .NshmIncompatible { .. }
+    }
+    // From 1.0 on the major is.
+    for ok in ["1.0.0", "1.2.0", "1.4.0"] {
+        assert passes(needs_nshm("acme-icons", ok))
+    }
+    assert unmet(needs_nshm("acme-icons", "1.5.0")) == [Unmet.NshmTooOld {
+        name: "acme-icons",
+        needs: "1.5.0",
+        linked: ["1.4.0"],
+    }]
+    for incompatible in ["2.0.0", "0.9.0"] {
+        let got = unmet(needs_nshm("acme-icons", incompatible))
+        assert got.len() == 1u64
+        assert got[0] is .NshmIncompatible { .. }
+    }
+    // Below 0.1 only the same patch is.
+    assert passes(needs_nshm("tiny", "0.0.3"))
+    for incompatible in ["0.0.2", "0.0.4"] {
+        let got = unmet(needs_nshm("tiny", incompatible))
+        assert got.len() == 1u64
+        assert got[0] is .NshmIncompatible { .. }
+    }
+    // A version that cannot be read is not met, on either side.
+    for bad in ["abc", "", "0.3.x", "0.3.0.1", "0.3.99999999999999999999"] {
+        let got = unmet(needs_nshm("acme-ui", bad))
+        assert got.len() == 1u64
+        assert got[0] is .NshmIncompatible { .. }
+    }
+    // Missing parts count as 0, as for the minimum runtime (signers
+    // write all three).
+    assert passes(needs_nshm("acme-ui", "0.3"))
+    let odd = HostProfile.new("0.9.0").link(LinkedNshm.new("acme-ui", "next"))
+    let got = unmet_for(odd, needs_nshm("acme-ui", "0.3.0"))
+    assert got.len() == 1u64
+    assert got[0] is .NshmIncompatible { .. }
+}
+
+test "missing nshm fail unless optional" {
+    let required =
+        Requirements.new("0.1.0").require("acme-chart", NshmRequirement.new("0.1.0"))
+    assert unmet(required) == [Unmet.NshmMissing {
+        name: "acme-chart",
+        needs: "0.1.0",
+    }]
+    let optional_missing = Requirements.new("0.1.0")
+        .require("acme-chart", NshmRequirement.new("0.1.0").optional(true))
+    assert passes(optional_missing)
+    // Optional, but linked at an incompatible or older version: not met.
+    let optional_linked = Requirements.new("0.1.0")
+        .require("acme-ui", NshmRequirement.new("0.4.0").optional(true))
+        .require("acme-icons", NshmRequirement.new("1.5.0").optional(true))
+    let got = unmet(optional_linked)
+    assert got.len() == 2u64
+    assert got[0] is .NshmTooOld { name, .. } && name == "acme-icons"
+    assert got[1] is .NshmIncompatible { name, .. } && name == "acme-ui"
+}
+
+/// A crate linked at two incompatible versions meets a requirement
+/// either one meets.
+test "any linked version may meet it" {
+    let multi = host().link(LinkedNshm.new("acme-ui", "0.4.1"))
+    for ok in ["0.3.1", "0.4.0"] {
+        assert passes_for(multi, needs_nshm("acme-ui", ok))
+    }
+    let got = unmet_for(multi, needs_nshm("acme-ui", "0.4.2"))
+    assert got == [Unmet.NshmTooOld {
+        name: "acme-ui",
+        needs: "0.4.2",
+        linked: ["0.3.2", "0.4.1"],
+    }]
+}
+
+test "parts must be there" {
+    assert passes(Requirements.new("0.1.0").part("plot"))
+    assert unmet(Requirements.new("0.1.0").part("plot").part("rich-editor"))
+        == [Unmet.PartMissing { part: "rich-editor" }]
+}
+
+/// Every unmet requirement is listed, not only the first.
+test "every unmet requirement is listed" {
+    let needs = Requirements.new("1.0.0")
+        .require("acme-ui", NshmRequirement.new("0.5.0"))
+        .require("acme-chart", NshmRequirement.new("0.1.0"))
+        .part("term")
+    let result: Result<(), Unsatisfied> = check_result(host(), needs)
+    assert result.is_err()
+    let .Err(error) = result else { return }
+    assert error.unmet.len() == 4u64
+    assert error.unmet[0] is .RuntimeTooOld { .. }
+    // By crate name.
+    assert error.unmet[1] is .NshmMissing { name, .. } && name == "acme-chart"
+    assert error.unmet[2] is .NshmIncompatible { name, .. } && name == "acme-ui"
+    assert error.unmet[3] is .PartMissing { .. }
+    let text: str = "${error}"
+    for part in [
+        "runtime 1.0.0",
+        "`acme-chart`",
+        "`acme-ui` 0.5.0",
+        "0.3.2",
+        "`term`",
+    ] {
+        assert text.contains(part)
+    }
+}
+
+test "profiles and requirements serialize" {
+    let profile_json = std.json.encode<HostProfile>(host())
+    assert profile_json == "{\"runtime\":\"0.9.0\",\"nshm\":[{\"name\":\"acme-ui\",\"version\":\"0.3.2\"},{\"name\":\"acme-icons\",\"version\":\"1.4.0\"},{\"name\":\"tiny\",\"version\":\"0.0.3\"}],\"parts\":[\"plot\"]}"
+    let back_profile: HostProfile = std.json.decode<HostProfile>(profile_json)?
+    assert back_profile == host()
+    assert std.json.encode<HostProfile>(HostProfile.new("0.9.0"))
+        == "{\"runtime\":\"0.9.0\",\"nshm\":[],\"parts\":[]}"
+
+    assert std.json.encode<NshmRequirement>(NshmRequirement.new("0.3.0"))
+        == "{\"version\":\"0.3.0\"}"
+    assert std.json.encode<NshmRequirement>(NshmRequirement.new("0.3.0").optional(true))
+        == "{\"version\":\"0.3.0\",\"optional\":true}"
+    assert std.json.decode<NshmRequirement>("{\"version\":\"0.3.0\"}")?
+        == NshmRequirement.new("0.3.0")
+    assert std.json.decode<NshmRequirement>("{\"version\":\"0.3.0\",\"optional\":true}")?
+        == NshmRequirement.new("0.3.0").optional(true)
+
+    let needs = Requirements.new("0.9.0")
+        .require("acme-ui", NshmRequirement.new("0.3.0"))
+        .require("acme-chart", NshmRequirement.new("0.1.0").optional(true))
+        .part("plot")
+    let needs_json = std.json.encode<Requirements>(needs)
+    assert needs_json.contains("\"minRuntime\":\"0.9.0\"")
+    assert needs_json.contains("\"acme-ui\":{\"version\":\"0.3.0\"}")
+    assert needs_json.contains("\"acme-chart\":{\"version\":\"0.1.0\",\"optional\":true}")
+    assert needs_json.contains("\"parts\":[\"plot\"]")
+    let back_needs: Requirements = std.json.decode<Requirements>(needs_json)?
+    assert back_needs == needs
+    // Empty ones are left out.
+    assert std.json.encode<Requirements>(Requirements.new("0.9.0"))
+        == "{\"minRuntime\":\"0.9.0\"}"
+    // So is the minimum runtime, which a service may not know.
+    assert std.json.encode<Requirements>(Requirements.default()) == "{}"
+    assert std.json.decode<Requirements>("{\"parts\":[\"plot\"]}")?
+        == Requirements.default().part("plot")
+}
+
+priv fn host() -> HostProfile {
+    HostProfile.new("0.9.0")
+        .link(LinkedNshm.new("acme-ui", "0.3.2"))
+        .link(LinkedNshm.new("acme-icons", "1.4.0"))
+        .link(LinkedNshm.new("tiny", "0.0.3"))
+        .part("plot")
+}
+
+priv fn needs_nshm(name: str, version: str) -> Requirements {
+    Requirements.new("0.1.0")
+        .require(name.clone(), NshmRequirement.new(version.clone()))
+}
+
+priv fn check_result(
+    profile: HostProfile,
+    requirements: Requirements,
+) -> Result<(), Unsatisfied> {
+    try {
+        profile.check(requirements)?
+        .Ok(())
+    } catch {
+        error => .Err(error),
+    }
+}
+
+priv fn passes(requirements: Requirements) -> bool {
+    check_result(host(), requirements).is_ok()
+}
+
+priv fn passes_for(profile: HostProfile, requirements: Requirements) -> bool {
+    check_result(profile, requirements).is_ok()
+}
+
+priv fn unmet_for(profile: HostProfile, requirements: Requirements) -> Vec<Unmet> {
+    try {
+        profile.check(requirements)?
+        Vec.new<Unmet>()
+    } catch {
+        Unsatisfied { unmet, .. } => unmet,
+    }
+}
+
+priv fn unmet(requirements: Requirements) -> Vec<Unmet> {
+    unmet_for(host(), requirements)
+}

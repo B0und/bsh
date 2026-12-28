@@ -1,0 +1,99 @@
+/// Thin GTK4 ABI bridge used by the Linux host adapter. Each C handle is an
+/// opaque per-surface or per-widget pointer; no Blood object crosses into C.
+namespace bsh.linux
+
+pub const EVENT_PRESS: u32 = 1
+pub const EVENT_RESIZE: u32 = 2
+pub const EVENT_CLOSE: u32 = 3
+
+pub const CMD_PRESS: u32 = 1
+pub const CMD_RESIZE: u32 = 2
+pub const CMD_SHUTDOWN: u32 = 3
+
+pub const WIDGET_CONTAINER: u32 = 0
+pub const WIDGET_LABEL: u32 = 1
+
+/// One queued GTK event. Layout matches `BshEvent` in `gtk_host.c`.
+@derive(Copy)
+@repr(C)
+pub struct Event {
+    pub kind: u32
+    pub code: u32
+    pub a: f32
+    pub b: f32
+    pub c: f32
+    pub d: f32
+}
+
+/// One main-thread command for the engine worker. Layout matches `BshEvent`
+/// and `BshEvent` used as `BshWorkerCommand` in `gtk_host.c`.
+@derive(Copy)
+@repr(C)
+pub struct WorkerCommand {
+    pub kind: u32
+    pub code: u32
+    pub a: f32
+    pub b: f32
+    pub c: f32
+    pub d: f32
+}
+
+/// One resolved text run. Offsets are UTF-8 byte offsets into the label text;
+/// the color is packed `0xRRGGBBAA`. Layout matches `BshSpan` in `gtk_host.c`.
+@derive(Copy)
+@repr(C)
+pub struct SpanStyle {
+    pub start: u32
+    pub end: u32
+    pub color: u32
+    pub flags: u32
+    pub size: f32
+    pub weight: u32
+    pub italic: u32
+    pub letter_spacing: f32
+    pub line_height: f32
+    pub line_height_multiple: f32
+}
+
+/// GTK4 calls valid on the GTK main thread only.
+pub extern service Gtk {
+    fn surface_open(title: [u8], width: i32, height: i32) -> u64 = "bsh_linux_surface_open"
+    fn surface_close(surface: u64) = "bsh_linux_surface_close"
+    fn surface_set_root(surface: u64, widget: u64) = "bsh_linux_surface_set_root"
+    fn surface_present(surface: u64) = "bsh_linux_surface_present"
+    fn surface_pump(surface: u64, blocking: u32) -> i32 = "bsh_linux_surface_pump"
+    fn surface_drain_events(surface: u64, mut out: [Event]) -> u64 = "bsh_linux_surface_drain_events"
+    fn surface_dropped(surface: u64) -> u64 = "bsh_linux_surface_dropped"
+    fn surface_set_css(surface: u64, css: [u8]) = "bsh_linux_surface_set_css"
+    fn widget_new(surface: u64, kind: u32) -> u64 = "bsh_linux_widget_new"
+    fn widget_free(widget: u64) = "bsh_linux_widget_free"
+    fn widget_add_class(widget: u64, name: [u8]) = "bsh_linux_widget_add_class"
+    fn widget_place(parent: u64, child: u64, x: f32, y: f32, width: f32, height: f32) = "bsh_linux_widget_place"
+    fn widget_sync_children(parent: u64, children: [u64]) = "bsh_linux_widget_sync_children"
+    fn widget_set_visible(widget: u64, visible: u32) = "bsh_linux_widget_set_visible"
+    fn widget_set_clip(widget: u64, clip: u32) = "bsh_linux_widget_set_clip"
+    fn start_worker(surface: u64, startup_box: u64) -> i32 = "bsh_linux_start_worker"
+    fn worker_post(surface: u64, kind: u32, code: u32, a: f32, b: f32, c: f32, d: f32) -> i32 = "bsh_linux_worker_post"
+    fn worker_finished(surface: u64) -> i32 = "bsh_linux_worker_finished"
+    fn join_worker(surface: u64) = "bsh_linux_join_worker"
+    fn label_set_content(
+        widget: u64,
+        text: [u8],
+        spans: [SpanStyle],
+        align: u32,
+        wrap: u32,
+        max_lines: u32,
+    ) = "bsh_linux_label_set_content"
+}
+
+/// Thread-safe one-way wake into the GTK main context. The worker calls this
+/// after publishing a reply; it never touches GTK widgets or JavaScript.
+pub shareable extern service Wake {
+    fn wake(surface: u64) = "bsh_linux_surface_wake"
+}
+
+/// Thread-safe wait side of the bounded main-to-worker command queue.
+/// Only the worker calls this; GTK widget calls stay in `Gtk`.
+pub shareable extern service WorkerWait {
+    fn wait(surface: u64, mut out: [WorkerCommand]) -> u64 = "bsh_linux_worker_wait"
+}

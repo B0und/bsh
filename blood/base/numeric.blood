@@ -1,0 +1,2014 @@
+/// Native numeric control models, ported from `nsh-base`'s `numeric.rs`,
+/// `number_input.rs`, `slider.rs` and `progress.rs`.
+///
+/// These are host-independent state machines: values, ranges, step and snap
+/// rules, text parsing and display, keyboard and pointer transitions, and the
+/// events a host adapter dispatches. Rendering, focus plumbing, timers and
+/// platform input are the host adapter's; nothing here reads a window or
+/// paints a view.
+///
+/// Values are `f64`, as JS's numbers are: a value the app gets back is the
+/// one it would write. Progress keeps its `f32` prop type.
+namespace bsh.base.numeric
+
+/// How values spread along a slider.
+@derive(Copy, Eq, std.Default)
+pub enum Scale {
+    /// Evenly from `min` to `max`.
+    @std.Default(default)
+    Linear
+    /// By orders of magnitude: each tenth of the way multiplies the value by
+    /// the same factor. Needs `min > 0`, else the range is linear.
+    Logarithmic
+}
+
+impl std.Show for Scale {
+    fn show(x: Self, mut s: str) {
+        match x {
+            Scale.Linear => s.push("linear")
+            Scale.Logarithmic => s.push("logarithmic")
+        }
+    }
+}
+
+/// The fraction of a range a page key moves a value by (WAI-ARIA's slider
+/// pattern: "a larger amount than the step").
+priv const PAGE: f64 = 0.1
+
+/// The fraction of a range one key moves a value by when it has no step.
+priv const FREE_STEP: f64 = 0.01
+
+/// The most decimals a text step formats (`std.text`'s fixed-point limit).
+priv const MAX_FORMAT_DECIMALS: u64 = 18
+
+/// A range of numbers with a step and a scale, made valid whatever it was
+/// given: a non-finite `min` is 0, a `max` below `min` is `min`, a step that
+/// is not positive (or not finite) is none (any value), and a logarithmic
+/// scale needs `min > 0` (as `gpui-base`'s asserts), else it is linear.
+@derive(Copy, Eq)
+pub struct Range {
+    priv min_value: f64
+    priv max_value: f64
+    priv step_value: f64
+    priv scale_value: Scale
+}
+
+/// A sanitized range of values with a step and a scale.
+pub fn Range.new(min: f64, max: f64, step: f64, scale: Scale) -> Range {
+    let low = if std.f64.is_finite(min) { min } else { 0.0 }
+    let high = if std.f64.is_finite(max) && max >= low { max } else { low }
+    let step_value = if std.f64.is_finite(step) && step > 0.0 { step } else { 0.0 }
+    let scale_value = match scale {
+        Scale.Logarithmic => if low > 0.0 && high > low { Scale.Logarithmic } else { Scale.Linear }
+        Scale.Linear => Scale.Linear
+    }
+    Range {
+        min_value: low,
+        max_value: high,
+        step_value,
+        scale_value,
+    }
+}
+
+/// The smallest value.
+pub fn Range.min(value: Range) -> f64 { value.min_value }
+
+/// The largest value.
+pub fn Range.max(value: Range) -> f64 { value.max_value }
+
+/// The step, or 0 when any value is allowed.
+pub fn Range.step(value: Range) -> f64 { value.step_value }
+
+/// The scale.
+pub fn Range.scale(value: Range) -> Scale { value.scale_value }
+
+/// `v` held to the range; `NaN` is `min`.
+pub fn Range.clamp(value: Range, v: f64) -> f64 {
+    if std.f64.is_nan(v) {
+        value.min_value
+    } else {
+        std.f64.clamp(v, value.min_value, value.max_value)
+    }
+}
+
+/// The value nearest `v` that the range takes: `min`, `min` plus a whole
+/// number of steps, or `max` (so the last step may be shorter, and `max` is
+/// always reachable). Steps count from `min`, not from 0. The result carries
+/// no more decimals than the step, `min`, and `max`, so `0.1 + 0.2` snaps to
+/// `0.3` and an off-grid `max` is preserved.
+pub fn Range.snap(value: Range, v: f64) -> f64 {
+    let clamped = value.clamp(v)
+    if value.step_value == 0.0 {
+        return clamped
+    }
+    let k = std.f64.floor((clamped - value.min_value) / value.step_value)
+    let lo = value.min_value + k * value.step_value
+    let hi = std.f64.min(lo + value.step_value, value.max_value)
+    let nearest = if clamped - lo < hi - clamped { lo } else { hi }
+    value.clamp(value.round(nearest))
+}
+
+/// One keyboard step: `step`, or a hundredth of the range when it has none.
+pub fn Range.key_step(value: Range) -> f64 {
+    if value.step_value > 0.0 {
+        value.step_value
+    } else {
+        (value.max_value - value.min_value) * FREE_STEP
+    }
+}
+
+/// The decimals of the range's step (or a free slider's keyboard step),
+/// `min`, and `max`.
+pub fn Range.decimals(value: Range) -> i32 {
+    std.num.max(
+        decimals(value.key_step()),
+        std.num.max(decimals(value.min_value), decimals(value.max_value)),
+    )
+}
+
+/// `v` rounded to the decimals of the step, `min`, and `max`, so float noise
+/// on the grid drops away while an off-grid `max` stays reachable.
+priv fn Range.round(value: Range, v: f64) -> f64 {
+    let scale = std.f64.pow(10.0, value.decimals().to_f64())
+    std.f64.round(v * scale) / scale
+}
+
+/// Where `v` sits along the range, from 0 at `min` to 1 at `max`.
+pub fn Range.fraction(value: Range, v: f64) -> f64 {
+    let clamped = value.clamp(v)
+    if value.max_value <= value.min_value {
+        return 0.0
+    }
+    let f = match value.scale_value {
+        Scale.Linear => (clamped - value.min_value) / (value.max_value - value.min_value)
+        Scale.Logarithmic => std.f64.ln(clamped / value.min_value) / std.f64.ln(value.max_value / value.min_value)
+    }
+    std.f64.clamp(f, 0.0, 1.0)
+}
+
+/// The value at `fraction` of the way from `min` to `max` (not snapped).
+pub fn Range.value_at(value: Range, fraction: f64) -> f64 {
+    let f = if std.f64.is_nan(fraction) { 0.0 } else { std.f64.clamp(fraction, 0.0, 1.0) }
+    let v = match value.scale_value {
+        Scale.Linear => value.min_value + (value.max_value - value.min_value) * f
+        Scale.Logarithmic => value.min_value * std.f64.pow(value.max_value / value.min_value, f)
+    }
+    value.clamp(v)
+}
+
+/// The value at an index of the range's ordered valid sequence.
+priv fn Range.grid_value(
+    value: Range,
+    index: f64,
+    step: f64,
+    max_index: f64,
+    has_top: bool,
+    top: f64,
+) -> f64 {
+    let idx = std.f64.clamp(index, 0.0, max_index)
+    if has_top && idx >= max_index {
+        top
+    } else {
+        value.clamp(value.round(value.min_value + idx * step))
+    }
+}
+
+/// `v` moved by `steps` steps (negative: down) and snapped: what an arrow key
+/// and a screen reader's increment do. Without a step, a hundredth of the
+/// range is one.
+pub fn Range.step_by(value: Range, v: f64, steps: f64) -> f64 {
+    let step = value.key_step()
+    let from = value.clamp(v)
+    if value.step_value == 0.0 {
+        return value.clamp(from + steps * step)
+    }
+    if std.f64.is_nan(steps) {
+        return value.min_value
+    }
+    if steps == 0.0 {
+        return value.snap(from)
+    }
+    if value.max_value <= value.min_value {
+        return value.min_value
+    }
+    let span = (value.max_value - value.min_value) / step
+    if !std.f64.is_finite(span) || span >= 9e15 {
+        return value.snap(from + steps * step)
+    }
+    let last_k = std.f64.floor(span)
+    if value.round(value.min_value + (last_k + 1.0) * step) <= value.max_value {
+        last_k += 1.0
+    } else if last_k > 0.0 && value.round(value.min_value + last_k * step) > value.max_value {
+        last_k -= 1.0
+    }
+    let last_grid = value.clamp(value.round(value.min_value + last_k * step))
+    let top = value.clamp(value.round(value.max_value))
+    let has_top = top > last_grid
+    let max_idx = if has_top { last_k + 1.0 } else { last_k }
+    let tol = step * 1e-9
+    let top_tol = if has_top {
+        std.f64.min(tol, (top - last_grid) * 1e-3)
+    } else {
+        tol
+    }
+    let target = if from >= top - top_tol {
+        max_idx + std.f64.round(steps)
+    } else {
+        let nearest_k = std.f64.clamp(
+            std.f64.round((from - value.min_value) / step),
+            0.0,
+            last_k,
+        )
+        let nearest = value.grid_value(nearest_k, step, max_idx, has_top, top)
+        let grid_tol = if has_top && from > last_grid { top_tol } else { tol }
+        if std.f64.abs(from - nearest) <= grid_tol {
+            nearest_k + std.f64.round(steps)
+        } else {
+            let low = if from > nearest { nearest_k } else { std.f64.max(nearest_k - 1.0, 0.0) }
+            let high = if from > nearest { nearest_k + 1.0 } else { nearest_k }
+            if steps > 0.0 {
+                high + std.f64.round(std.f64.max(steps - 1.0, 0.0))
+            } else {
+                low + std.f64.round(std.f64.min(steps + 1.0, 0.0))
+            }
+        }
+    }
+    value.grid_value(target, step, max_idx, has_top, top)
+}
+
+/// `v` moved a tenth of the way along the range (`direction` 1 up, -1 down),
+/// on its scale, and snapped, by at least one step: what Page Up and Page
+/// Down do.
+pub fn Range.page(value: Range, v: f64, direction: f64) -> f64 {
+    let from = value.clamp(v)
+    let next = value.snap(value.value_at(value.fraction(from) + direction * PAGE))
+    if next == value.snap(from) {
+        value.step_by(from, direction)
+    } else {
+        next
+    }
+}
+
+/// `v` as text, with the decimals of the step (or a free slider's keyboard
+/// step), `min`, and `max`, and no trailing zeros (`2.5`, `3`): what screen
+/// readers say.
+pub fn Range.format(value: Range, v: f64) -> str {
+    let text = fixed_text(v, value.decimals().to_u64())
+    let trimmed = trim_decimal_zeros(text)
+    if trimmed == "-0" { "0" } else { trimmed }
+}
+
+/// How many decimals `x` has (at most 10): 0 for `5`, 1 for `0.5`, 2 for
+/// `0.25`.
+pub fn decimals(x: f64) -> i32 {
+    if !std.f64.is_finite(x) {
+        return 0
+    }
+    let v = std.f64.abs(x)
+    let d: i32 = 0
+    while d < 10 && v != 0.0 {
+        // A free slider's keyboard step comes from subtracting its bounds.
+        // Allow that rounding noise, but cap the relative tolerance so that
+        // a millisecond on a Unix timestamp still counts. Scaling a large
+        // value can itself round by a few units in the last place.
+        let tolerance = std.f64.max(
+            std.f64.clamp(1e-9 * v, 1e-9, 1e-6),
+            4.0 * std.f64.EPSILON * v,
+        )
+        if !(v < 0.5 || std.f64.abs(v - std.f64.round(v)) > tolerance) {
+            break
+        }
+        v *= 10.0
+        d += 1
+    }
+    d
+}
+
+/// The text of `v` with `decimals` digits after the point (capped at 18,
+/// fixed-point), rounded to nearest with ties to even as Rust's formatting
+/// does.
+priv fn fixed_text(v: f64, digits: u64) -> str {
+    let d: u8 = if digits > MAX_FORMAT_DECIMALS {
+        MAX_FORMAT_DECIMALS.to_u8()
+    } else {
+        digits.to_u8()
+    }
+    let text = ""
+    std.text.push_f64_ties_even(mut text, v, d)
+    text
+}
+
+/// Removes a fractional part's trailing zeros and a point left bare.
+priv fn trim_decimal_zeros(text: str) -> str {
+    if !text.contains(".") {
+        return text.clone()
+    }
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '0' {
+        end -= 1
+    }
+    if end > 0 && text.byte(end - 1) == '.' {
+        end -= 1
+    }
+    text[0..end].clone()
+}
+
+/// A number's text with its other spellings made ASCII
+/// (`gpui-base`'s `normalize_number_input`): full-width digits, signs, dot
+/// and comma, the minus sign (U+2212) and the ideographic full stop. A
+/// decimal comma stays a comma: this is the text the field shows.
+pub fn ascii_number_text(text: str) -> str {
+    let out = ""
+    for c: u32 in text.chars() {
+        let mapped: u32 = if c >= 0xff10u32 && c <= 0xff19u32 {
+            c - 0xff10u32 + 0x30u32
+        } else if c == 0xff0bu32 {
+            0x2bu32
+        } else if c == 0xff0du32 || c == 0x2212u32 {
+            0x2du32
+        } else if c == 0xff0eu32 || c == 0x3002u32 {
+            0x2eu32
+        } else if c == 0xff0cu32 {
+            0x2cu32
+        } else {
+            c
+        }
+        std.text.push_scalar(mut out, mapped)
+    }
+    out
+}
+
+/// Whether `text` writes its decimals after a comma, as the decimal key of
+/// many languages' keyboards types it: one comma and no point.
+pub fn has_decimal_comma(text: str) -> bool {
+    !text.contains(".") && std.text.count(text, ",") == 1
+}
+
+/// Replaces the first occurrence of `from` in `s` with `to`.
+priv fn replace_first(s: str, from: str, to: str) -> str {
+    if !s.contains(from) {
+        return s.clone()
+    }
+    let at = s.find(from) ?? s.len()
+    let out = s[0..at].clone()
+    std.text.push(mut out, to)
+    std.text.push(mut out, s[at + from.len()..s.len()])
+    out
+}
+
+/// A number's text made ASCII with a decimal comma (a full-width one too)
+/// read as the decimal point: the text the field's number is read from.
+pub fn normalize_number_text(text: str) -> str {
+    let ascii = ascii_number_text(text)
+    if has_decimal_comma(ascii) {
+        replace_first(ascii, ",", ".")
+    } else {
+        ascii
+    }
+}
+
+/// `text`, a number the input wrote itself (a step, a value held to a bound,
+/// the app's value), with the decimal separator of `like`, the field's text:
+/// a comma when the user typed one, else the point.
+pub fn with_separator_of(text: str, like: str) -> str {
+    if has_decimal_comma(ascii_number_text(like)) {
+        replace_first(text, ".", ",")
+    } else {
+        text.clone()
+    }
+}
+
+/// Whether `text` is a number or on the way to one, as the user types it:
+/// digits with at most one decimal point and one sign, the sign first. The
+/// empty text, `-`, `+`, `.`, `-.` and `1.` are on the way.
+pub fn is_number_text(text: str) -> bool {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let i: u64 = 0
+    if i < n && (bytes[i] == '+' || bytes[i] == '-') {
+        i += 1
+    }
+    while i < n && bytes[i] != '.' {
+        let b = bytes[i]
+        if b < '0' || b > '9' {
+            return false
+        }
+        i += 1
+    }
+    if i < n {
+        i += 1
+        while i < n {
+            let b = bytes[i]
+            if b < '0' || b > '9' {
+                return false
+            }
+            i += 1
+        }
+    }
+    true
+}
+
+/// The number `text` reads as: none for the empty text and the ones on the
+/// way to a number (`-`, `.`), `1` for `1.`, `0.5` for `.5`.
+pub fn parse_number(text: str) -> Option<f64> {
+    let trimmed = text.trim()
+    if !is_number_text(trimmed) {
+        return .None
+    }
+    let v: f64 = try { std.num.parse_f64(trimmed)? } catch { std.Malformed { .. } => return .None }
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+/// `v` as a number input shows a value it did not type: the shortest text
+/// that reads back as `v` (`0.3`, `12`, never `-0`), in plain decimal
+/// notation as Rust's `Display` writes it.
+pub fn number_text(v: f64) -> str {
+    if v == 0.0 {
+        return "0"
+    }
+    let raw = ""
+    std.text.push_f64_shortest_compact(mut raw, v)
+    if !raw.contains("e") {
+        return raw
+    }
+    expand_exponent(raw)
+}
+
+/// Expands a shortest-form scientific text (`1.5e-7`) into plain decimal
+/// (`0.00000015`), the spelling `f64::to_string` uses.
+priv fn expand_exponent(s: str) -> str {
+    let e_at = s.find("e") ?? std.u64.MAX
+    if e_at == std.u64.MAX {
+        return s.clone()
+    }
+    let mantissa = s[0..e_at].clone()
+    let exp_text = s[e_at + 1..s.len()].clone()
+    let exp: i64 = std.text.parse_i64(exp_text) ?? 0
+    let negative = mantissa.starts_with("-")
+    let unsigned = mantissa.clone()
+    if negative {
+        unsigned = unsigned[1..unsigned.len()].clone()
+    }
+    let dot = unsigned.find(".") ?? std.u64.MAX
+    let digits = ""
+    if dot != std.u64.MAX {
+        std.text.push(mut digits, unsigned[0..dot])
+        std.text.push(mut digits, unsigned[dot + 1..unsigned.len()])
+    } else {
+        digits = unsigned
+    }
+    let point: i64 = 1 + exp
+    let out = ""
+    if negative {
+        std.text.push(mut out, "-")
+    }
+    if point <= 0 {
+        std.text.push(mut out, "0.")
+        let z: i64 = 0
+        while z < -point {
+            std.text.push(mut out, "0")
+            z += 1
+        }
+        std.text.push(mut out, digits)
+    } else if point >= digits.len().to_i64() {
+        std.text.push(mut out, digits)
+        let z = digits.len().to_i64()
+        while z < point {
+            std.text.push(mut out, "0")
+            z += 1
+        }
+    } else {
+        let at = point.to_u64()
+        std.text.push(mut out, digits[0..at])
+        std.text.push(mut out, ".")
+        std.text.push(mut out, digits[at..digits.len()])
+    }
+    out
+}
+
+/// `step` times `n`, with the step's decimals and no float noise (`0.3`
+/// times 10 is `3`, not `3.0000000000000004`): a page of steps.
+pub fn steps(step: f64, n: f64) -> f64 {
+    let scale = std.f64.pow(10.0, decimals(step).to_f64())
+    std.f64.round(step * scale * n) / scale
+}
+
+/// `v` held to `min` and `max`, either of which may be absent.
+pub fn clamp_to(v: f64, min: Option<f64>, max: Option<f64>) -> f64 {
+    let out = v
+    if min is .Some(lo) {
+        out = std.f64.max(out, lo)
+    }
+    if max is .Some(hi) {
+        out = std.f64.min(out, hi)
+    }
+    out
+}
+
+/// Digits after the first point in `text`, as `step_text` counts them.
+priv fn fraction_digits(text: str) -> u64 {
+    let parts = text.split(".")
+    if parts.len() < 2 { 0 } else { parts[1].len() }
+}
+
+/// The text a step up (`up`) or down by `step` makes of `text`, held to
+/// `min` and `max`: an empty text, or one on the way to a number, counts as
+/// 0; the result keeps the decimals of the text, of the step and of a bound
+/// it was held to (`0.1` up by `0.2` is `0.3`, `99.5` up by 1 to at most 100
+/// is `100.0`). `None` when the step would not move the value the way it
+/// goes (at a bound, or outside the range on the other side): the step does
+/// nothing.
+pub fn step_text(
+    text: str,
+    up: bool,
+    step: f64,
+    min: Option<f64>,
+    max: Option<f64>,
+) -> Option<str> {
+    let current = parse_number(text)
+    let from = match current {
+        .Some(v) => v
+        .None => 0.0
+    }
+    let next = if up { from + step } else { from - step }
+    let digits = std.num.max(
+        fraction_digits(text.trim()),
+        fraction_digits(number_text(step)),
+    )
+    if min is .Some(lo) {
+        if next < lo {
+            next = lo
+            digits = std.num.max(digits, fraction_digits(number_text(lo)))
+        }
+    }
+    if max is .Some(hi) {
+        if next > hi {
+            next = hi
+            digits = std.num.max(digits, fraction_digits(number_text(hi)))
+        }
+    }
+    if current is .Some(cur) {
+        let moved = if up { next > cur } else { next < cur }
+        if !moved {
+            return .None
+        }
+    }
+    let out = fixed_text(next, digits)
+    if out.starts_with("-") {
+        let bytes: [u8] = out
+        let zero_like = true
+        for i in 1..bytes.len() {
+            let b = bytes[i]
+            if b != '0' && b != '.' {
+                zero_like = false
+            }
+        }
+        if zero_like {
+            return .Some(out[1..out.len()].clone())
+        }
+    }
+    .Some(out)
+}
+
+/// Whether [`step_text`] of the same arguments moves the value (is `Some`),
+/// from the numbers alone: no text is made.
+pub fn can_step_text(
+    text: str,
+    up: bool,
+    step: f64,
+    min: Option<f64>,
+    max: Option<f64>,
+) -> bool {
+    let current = match parse_number(text) {
+        .Some(v) => v
+        .None => return true
+    }
+    let next = clamp_to(if up { current + step } else { current - step }, min, max)
+    if up { next > current } else { next < current }
+}
+
+/// A finite number, or none.
+priv fn finite_option(value: Option<f64>) -> Option<f64> {
+    match value {
+        .Some(v) => if std.f64.is_finite(v) { .Some(v) } else { .None }
+        .None => .None
+    }
+}
+
+/// An `f64` option widened to `f32` for an accessibility value.
+priv fn option_f32(value: Option<f64>) -> Option<f32> {
+    match value {
+        .Some(v) => .Some(v.to_f32())
+        .None => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NumberInput
+// ---------------------------------------------------------------------------
+
+/// How many steps Page Up and Page Down go.
+pub const PAGE_STEPS: f64 = 10.0
+
+/// A number input's typed options (the behavior-carrying part of
+/// `NumberInputProps`; labels, slots, classes and styles belong to the host).
+@derive(Eq, std.Default)
+pub struct NumberInputOptions {
+    /// The value (controlled): a number, or `None` for an empty field.
+    pub value: Option<f64> = .None
+    /// The value at first while `value` is not set (default none: empty).
+    pub default_value: Option<f64> = .None
+    /// The smallest value.
+    pub min: Option<f64> = .None
+    /// The largest value; one below `min` is `min`.
+    pub max: Option<f64> = .None
+    /// How far a step goes (default `1`); one that is not positive is `1`.
+    pub step: f64 = 1.0
+    /// No typing, steps or focus.
+    pub disabled: bool = false
+    /// Text can be selected and copied but not changed, by typing or steps;
+    /// the buttons are disabled.
+    pub readonly: bool = false
+}
+
+/// A number input's events, for the host adapter to dispatch.
+@derive(Copy, Eq)
+pub enum NumberInputEvent {
+    /// The number changed: what the field reads as, `None` while it reads as
+    /// none (empty, `-`). May be outside `min` / `max` while typing.
+    Change(Option<f64>)
+    /// Return / Enter in the field: its value, held to `min` and `max`.
+    Submit(Option<f64>)
+    /// The field took the keyboard focus.
+    Focus
+    /// The field lost the keyboard focus (its value is held to `min` /
+    /// `max` first).
+    Blur
+}
+
+/// A step key, button or screen reader action.
+@derive(Copy, Eq)
+pub enum NumberInputNudge {
+    /// One step up.
+    Up
+    /// One step down.
+    Down
+    /// Ten steps up.
+    PageUp
+    /// Ten steps down.
+    PageDown
+}
+
+/// Whether it goes up, and by how many steps.
+pub fn NumberInputNudge.direction(nudge: NumberInputNudge) -> (bool, f64) {
+    match nudge {
+        NumberInputNudge.Up => (true, 1.0)
+        NumberInputNudge.Down => (false, 1.0)
+        NumberInputNudge.PageUp => (true, PAGE_STEPS)
+        NumberInputNudge.PageDown => (false, PAGE_STEPS)
+    }
+}
+
+/// Which software keyboard the field asks for.
+@derive(Copy, Eq)
+pub enum KeyboardType {
+    /// A decimal pad: the field's `min` is zero or above.
+    Decimal
+    /// A full numbers-and-punctuation keyboard: the field may take a sign.
+    NumbersAndPunctuation
+}
+
+/// The value screen readers get of a number input's field.
+@derive(Eq)
+pub struct NumberInputAccessibility {
+    /// The smallest value, if bounded.
+    pub min: Option<f32>
+    /// The largest value, if bounded.
+    pub max: Option<f32>
+    /// The number the text reads as, if it reads as one.
+    pub now: Option<f32>
+    /// The field's own text while non-empty.
+    pub text: Option<str>
+}
+
+/// The outcome of committing a number input's field: the value it committed
+/// (held to the range; for disabled and read-only fields the parsed text as
+/// it was), and the events that emits.
+@derive(Eq)
+pub struct NumberInputCommit {
+    /// The committed value.
+    pub value: Option<f64>
+    /// Events emitted by committing (a `Change` when a value was held).
+    pub events: Vec<NumberInputEvent>
+}
+
+/// A number input's model: its typed text, held number, focus and controlled
+/// state, with every user transition returning the events to dispatch.
+pub struct NumberInput {
+    priv value_prop: Option<f64>
+    priv min_value: Option<f64>
+    priv max_value: Option<f64>
+    priv step_value: f64
+    priv disabled_flag: bool
+    priv readonly_flag: bool
+    priv text_value: str
+    priv held_value: Option<f64>
+    priv controlled: bool
+    priv pending_value: Option<f64>
+    priv pending_text: str
+    priv focused_flag: bool
+}
+
+/// A number input at rest, from `options`.
+pub fn NumberInput.new(options: NumberInputOptions) -> NumberInput {
+    let initial = finite_option(options.value)
+    let controlled = initial is .Some(_)
+    let start = if controlled { initial } else { finite_option(options.default_value) }
+    let text = match start {
+        .Some(v) => number_text(v)
+        .None => ""
+    }
+    NumberInput {
+        value_prop: initial,
+        min_value: options.min,
+        max_value: options.max,
+        step_value: options.step,
+        disabled_flag: options.disabled,
+        readonly_flag: options.readonly,
+        text_value: text,
+        held_value: start,
+        controlled,
+        pending_value: .None,
+        pending_text: "",
+        focused_flag: false,
+    }
+}
+
+/// The field's displayed text.
+pub fn NumberInput.text(state: NumberInput) -> str {
+    state.text_value.clone()
+}
+
+/// The number the field last reported or accepted, if any.
+pub fn NumberInput.held(state: NumberInput) -> Option<f64> {
+    state.held_value
+}
+
+/// Whether the field has keyboard focus.
+pub fn NumberInput.focused(state: NumberInput) -> bool {
+    state.focused_flag
+}
+
+/// Whether the app passed a number as `value`, so it owns the value.
+pub fn NumberInput.controlled(state: NumberInput) -> bool {
+    state.controlled
+}
+
+/// The pending step's number and text, while the app has not answered it.
+pub fn NumberInput.pending(state: NumberInput) -> Option<f64> {
+    state.pending_value
+}
+
+/// Whether the field is disabled.
+pub fn NumberInput.disabled(state: NumberInput) -> bool {
+    state.disabled_flag
+}
+
+/// Whether the field is read-only.
+pub fn NumberInput.readonly(state: NumberInput) -> bool {
+    state.readonly_flag
+}
+
+/// `min` and `max`, each a finite number or none, `max` not below `min`.
+pub fn NumberInput.bounds(state: NumberInput) -> (Option<f64>, Option<f64>) {
+    let min = finite_option(state.min_value)
+    let max = finite_option(state.max_value)
+    let high: Option<f64> = match min {
+        .Some(lo) => match max {
+            .Some(hi) => if hi < lo { Option.Some(lo) } else { Option.Some(hi) }
+            .None => Option.None
+        }
+        .None => max
+    }
+    (min, high)
+}
+
+/// The step: a positive finite number, else `1`.
+pub fn NumberInput.step_size(state: NumberInput) -> f64 {
+    if std.f64.is_finite(state.step_value) && state.step_value > 0.0 {
+        state.step_value
+    } else {
+        1.0
+    }
+}
+
+/// The text a step makes of the field's, with its separator; none when the
+/// step does nothing (at a bound).
+pub fn NumberInput.stepped(state: NumberInput, nudge: NumberInputNudge) -> Option<str> {
+    let (up, n) = nudge.direction()
+    let (min, max) = state.bounds()
+    let step = steps(state.step_size(), n)
+    let original = state.text_value.clone()
+    let normalized = normalize_number_text(original)
+    match step_text(normalized, up, step, min, max) {
+        .Some(next) => .Some(with_separator_of(next, original))
+        .None => .None
+    }
+}
+
+/// Whether a step can change the value, from the numbers alone.
+pub fn NumberInput.can_step(state: NumberInput, nudge: NumberInputNudge) -> bool {
+    if state.disabled_flag || state.readonly_flag {
+        return false
+    }
+    let (up, n) = nudge.direction()
+    let (min, max) = state.bounds()
+    let step = steps(state.step_size(), n)
+    let normalized = normalize_number_text(state.text_value)
+    can_step_text(normalized, up, step, min, max)
+}
+
+/// The field's text changed: kept when it is a number or on the way to one
+/// (other keyboards' digits and signs made ASCII), else the field goes back
+/// to its text. Disabled and read-only fields reject where they are, with no
+/// event.
+pub fn NumberInput.edit(mut state: NumberInput, typed: str) -> Vec<NumberInputEvent> {
+    let events: Vec<NumberInputEvent> = []
+    if state.disabled_flag || state.readonly_flag {
+        return events
+    }
+    let normalized = normalize_number_text(typed)
+    if !is_number_text(normalized) {
+        return events
+    }
+    let n = parse_number(normalized)
+    state.pending_value = .None
+    state.pending_text = ""
+    state.text_value = ascii_number_text(typed)
+    if state.held_value != n {
+        state.held_value = n
+        events.push(NumberInputEvent.Change(n))
+    }
+    events
+}
+
+/// A key, button or screen reader's step. A controlled input reports the
+/// change for the app to answer; an uncontrolled one moves at once.
+pub fn NumberInput.nudge(mut state: NumberInput, nudge: NumberInputNudge) -> Vec<NumberInputEvent> {
+    let events: Vec<NumberInputEvent> = []
+    if state.disabled_flag || state.readonly_flag {
+        return events
+    }
+    let next = match state.stepped(nudge) {
+        .Some(text) => text
+        .None => return events
+    }
+    let n = parse_number(normalize_number_text(next))
+    if state.controlled {
+        if n is .Some(num) {
+            state.pending_value = .Some(num)
+            state.pending_text = next.clone()
+        }
+        events.push(NumberInputEvent.Change(n))
+    } else {
+        state.text_value = next.clone()
+        if state.held_value != n {
+            state.held_value = n
+            events.push(NumberInputEvent.Change(n))
+        }
+    }
+    events
+}
+
+/// The field was left or Enter pressed: a value out of range is held to
+/// `min` / `max` and reported, and the field shows the app's value (an edit
+/// the app did not take goes); a text that reads as no number stays as it
+/// is.
+pub fn NumberInput.commit(mut state: NumberInput) -> NumberInputCommit {
+    let (value, events) = state.commit_events()
+    NumberInputCommit { value, events }
+}
+
+priv fn NumberInput.commit_events(
+    mut state: NumberInput,
+) -> (Option<f64>, Vec<NumberInputEvent>) {
+    let text = state.text_value.clone()
+    let typed = parse_number(normalize_number_text(text))
+    let events: Vec<NumberInputEvent> = []
+    if state.disabled_flag || state.readonly_flag {
+        return (typed, events)
+    }
+    let (min, max) = state.bounds()
+    let held: Option<f64> = match typed {
+        .Some(v) => Option.Some(clamp_to(v, min, max))
+        .None => Option.None
+    }
+    if held is .Some(h) {
+        let n: Option<f64> = .Some(h)
+        if state.held_value != n {
+            state.held_value = n
+            events.push(NumberInputEvent.Change(n))
+        }
+    }
+    state.pending_value = .None
+    state.pending_text = ""
+    if state.controlled {
+        let value = finite_option(state.value_prop)
+        state.held_value = value
+        if typed != value {
+            state.text_value = match value {
+                .Some(v) => with_separator_of(number_text(v), text)
+                .None => ""
+            }
+        }
+    } else {
+        if typed is .Some(t) {
+            if held is .Some(h) {
+                if t != h {
+                    state.text_value = with_separator_of(number_text(h), text)
+                }
+            }
+        }
+    }
+    (held, events)
+}
+
+/// The text the field shows for an app-set value it did not report, with
+/// the separator of the text currently shown.
+priv fn follow_text(value: Option<f64>, like: str) -> str {
+    match value {
+        .Some(v) => with_separator_of(number_text(v), like)
+        .None => ""
+    }
+}
+
+/// The app set `value`: the field shows it, unless it is the number the
+/// field holds (what the user is typing stays: `1.`, `0.50`). A `None` from
+/// an app that passed a number empties the field.
+pub fn NumberInput.follow(mut state: NumberInput, value: Option<f64>) {
+    let target = finite_option(value)
+    state.value_prop = target
+    if target is .Some(_) {
+        state.controlled = true
+    }
+    if !state.controlled || state.held_value == target {
+        return
+    }
+    state.held_value = target
+    let pending_number = state.pending_value
+    let pending_text = state.pending_text.clone()
+    state.pending_value = .None
+    state.pending_text = ""
+    let like = state.text_value.clone()
+    let shown = match pending_number {
+        .Some(n) => if target == .Some(n) { pending_text } else { follow_text(target, like) }
+        .None => follow_text(target, like)
+    }
+    state.text_value = shown
+}
+
+/// Updates the `min` option (tracked props in the host adapter).
+pub fn NumberInput.set_min(mut state: NumberInput, min: Option<f64>) {
+    state.min_value = min
+}
+
+/// Updates the `max` option.
+pub fn NumberInput.set_max(mut state: NumberInput, max: Option<f64>) {
+    state.max_value = max
+}
+
+/// Updates the `step` option.
+pub fn NumberInput.set_step(mut state: NumberInput, step: f64) {
+    state.step_value = step
+}
+
+/// Updates the `readonly` option.
+pub fn NumberInput.set_readonly(mut state: NumberInput, readonly: bool) {
+    state.readonly_flag = readonly
+}
+
+/// Updates the `disabled` option. Turning disabled while focused drops the
+/// focus and emits `Blur` immediately, as the component's disabled effect
+/// does.
+pub fn NumberInput.set_disabled(mut state: NumberInput, disabled: bool) -> Vec<NumberInputEvent> {
+    state.disabled_flag = disabled
+    let events: Vec<NumberInputEvent> = []
+    if disabled && state.focused_flag {
+        state.focused_flag = false
+        events.push(NumberInputEvent.Blur)
+    }
+    events
+}
+
+/// Takes the keyboard focus into the field. A disabled field stays
+/// unfocused; an already focused field emits nothing.
+pub fn NumberInput.focus(mut state: NumberInput) -> Vec<NumberInputEvent> {
+    let events: Vec<NumberInputEvent> = []
+    if state.disabled_flag || state.focused_flag {
+        return events
+    }
+    state.focused_flag = true
+    events.push(NumberInputEvent.Focus)
+    events
+}
+
+/// The field lost focus (its value is held to `min` and `max` first).
+pub fn NumberInput.blur(mut state: NumberInput) -> Vec<NumberInputEvent> {
+    let events: Vec<NumberInputEvent> = []
+    let was_focused = state.focused_flag
+    state.focused_flag = false
+    if was_focused {
+        let (_, commit_events) = state.commit_events()
+        for e in move commit_events {
+            events.push(e)
+        }
+        events.push(NumberInputEvent.Blur)
+    }
+    events
+}
+
+/// Return / Enter in the field: commits and emits `Submit`. A disabled
+/// field ignores it; a read-only field reports its unchanged value when the
+/// platform still reports submit.
+pub fn NumberInput.submit(mut state: NumberInput) -> Vec<NumberInputEvent> {
+    let events: Vec<NumberInputEvent> = []
+    if state.disabled_flag {
+        return events
+    }
+    let (value, commit_events) = state.commit_events()
+    for e in move commit_events {
+        events.push(e)
+    }
+    events.push(NumberInputEvent.Submit(value))
+    events
+}
+
+/// A focused number input's step key (WAI-ARIA spin button: Up, Down, Page
+/// Up, Page Down; Home and End stay the field's). Unbound when not focused,
+/// or disabled or read-only.
+pub fn NumberInput.key(mut state: NumberInput, key: str) -> Vec<NumberInputEvent> {
+    let events: Vec<NumberInputEvent> = []
+    if !state.focused_flag || state.disabled_flag || state.readonly_flag {
+        return events
+    }
+    let nudge = match key {
+        "up" => NumberInputNudge.Up
+        "down" => NumberInputNudge.Down
+        "pageup" => NumberInputNudge.PageUp
+        "pagedown" => NumberInputNudge.PageDown
+        _ => return events
+    }
+    state.nudge(nudge)
+}
+
+/// A screen reader action by name (`increment` / `decrement`).
+pub fn NumberInput.accessibility_action(
+    mut state: NumberInput,
+    action: str,
+) -> Vec<NumberInputEvent> {
+    match action {
+        "increment" => state.nudge(NumberInputNudge.Up)
+        "decrement" => state.nudge(NumberInputNudge.Down)
+        _ => []
+    }
+}
+
+/// What screen readers get of the field: the number it reads as between
+/// `min` and `max`, and its text.
+pub fn NumberInput.accessibility_value(state: NumberInput) -> NumberInputAccessibility {
+    let (min, max) = state.bounds()
+    let now: Option<f32> = match parse_number(normalize_number_text(state.text_value)) {
+        .Some(v) => Option.Some(v.to_f32())
+        .None => Option.None
+    }
+    let text = state.text_value.clone()
+    let shown_text: Option<str> = if text.is_empty() { Option.None } else { Option.Some(text) }
+    NumberInputAccessibility {
+        min: option_f32(min),
+        max: option_f32(max),
+        now,
+        text: shown_text,
+    }
+}
+
+/// The software keyboard the field asks for: a decimal pad when `min >= 0`
+/// (phones' decimal pads have no minus sign), else numbers and punctuation.
+pub fn NumberInput.keyboard_type(state: NumberInput) -> KeyboardType {
+    let (min, _) = state.bounds()
+    match min {
+        .Some(lo) => if lo >= 0.0 { KeyboardType.Decimal } else { KeyboardType.NumbersAndPunctuation }
+        .None => KeyboardType.NumbersAndPunctuation
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Slider
+// ---------------------------------------------------------------------------
+
+/// How values spread along a slider's track (`SliderScale`).
+@derive(Copy, Eq, std.Default)
+pub enum SliderScale {
+    /// Evenly.
+    @std.Default(default)
+    Linear
+    /// By orders of magnitude; linear when `min <= 0`.
+    Logarithmic
+}
+
+impl std.Show for SliderScale {
+    fn show(x: Self, mut s: str) {
+        match x {
+            SliderScale.Linear => s.push("linear")
+            SliderScale.Logarithmic => s.push("logarithmic")
+        }
+    }
+}
+
+/// Converts a slider's scale to the range's scale.
+priv fn slider_scale_to_scale(scale: SliderScale) -> Scale {
+    match scale {
+        SliderScale.Linear => Scale.Linear
+        SliderScale.Logarithmic => Scale.Logarithmic
+    }
+}
+
+/// The direction of a slider's track.
+@derive(Copy, Eq, std.Default)
+pub enum Axis {
+    /// Runs left to right (right to left in a mirrored layout).
+    @std.Default(default)
+    Horizontal
+    /// Runs bottom to top; `min` at the bottom.
+    Vertical
+}
+
+/// Which thumb of a range to focus or move, in value order.
+@derive(Copy, Eq)
+pub enum SliderThumb {
+    /// The lower value.
+    Start
+    /// The upper value, or a single slider's only value.
+    End
+}
+
+/// A slider's value: one number, or a range of two with one thumb each. A
+/// range's start is never past its end.
+@derive(Copy, Eq, std.Default)
+pub enum SliderValue {
+    /// One value, one thumb.
+    @std.Default(default)
+    Single(f64)
+    /// From a start to an end, a thumb at each.
+    Range(f64, f64)
+}
+
+/// Whether it is a range of two values.
+pub fn SliderValue.is_range(value: SliderValue) -> bool {
+    match value {
+        SliderValue.Range(_, _) => true
+        SliderValue.Single(_) => false
+    }
+}
+
+/// A range's start; a single value's value.
+pub fn SliderValue.start(value: SliderValue) -> f64 {
+    match value {
+        SliderValue.Single(v) => v
+        SliderValue.Range(a, _) => a
+    }
+}
+
+/// A range's end; a single value's value.
+pub fn SliderValue.end(value: SliderValue) -> f64 {
+    match value {
+        SliderValue.Single(v) => v
+        SliderValue.Range(_, b) => b
+    }
+}
+
+/// The value of `thumb`.
+pub fn SliderValue.of(value: SliderValue, thumb: SliderThumb) -> f64 {
+    match thumb {
+        SliderThumb.Start => value.start()
+        SliderThumb.End => value.end()
+    }
+}
+
+/// The value as a slider shows it: in `range`, a range's ends in order.
+pub fn SliderValue.held(value: SliderValue, range: Range) -> SliderValue {
+    match value {
+        SliderValue.Single(v) => SliderValue.Single(range.clamp(v))
+        SliderValue.Range(a, b) => {
+            let low = range.clamp(a)
+            let high = range.clamp(b)
+            SliderValue.Range(std.f64.min(low, high), std.f64.max(low, high))
+        }
+    }
+}
+
+/// The value with `thumb` at `v`: a range's thumbs never cross (the start
+/// stays at or before the end, the end at or after the start).
+pub fn SliderValue.with(value: SliderValue, thumb: SliderThumb, v: f64) -> SliderValue {
+    match value {
+        SliderValue.Single(_) => SliderValue.Single(v)
+        SliderValue.Range(a, b) => match thumb {
+            SliderThumb.Start => SliderValue.Range(std.f64.min(v, b), b)
+            SliderThumb.End => SliderValue.Range(a, std.f64.max(a, v))
+        }
+    }
+}
+
+/// A key, or a screen reader's action, on a slider thumb.
+@derive(Copy, Eq)
+pub enum SliderNudge {
+    /// One step up.
+    Up
+    /// One step down.
+    Down
+    /// One step toward the track's start in reading order.
+    Left
+    /// One step toward the track's end in reading order.
+    Right
+    /// A tenth of the range up.
+    PageUp
+    /// A tenth of the range down.
+    PageDown
+    /// The minimum.
+    Min
+    /// The maximum.
+    Max
+}
+
+/// A slider's events, for the host adapter to dispatch.
+@derive(Copy, Eq)
+pub enum SliderEvent {
+    /// The user changed the value (a press on the track, a drag, a key, a
+    /// screen reader's increment): the value it asks for, snapped to the
+    /// step, as many times as it changes during a drag.
+    Change(SliderValue)
+    /// The user's change ended (the pointer lifted, a key or screen
+    /// reader's step done): the value it ended at, once.
+    ChangeEnd(SliderValue)
+}
+
+/// The indicator's frame in the slider's track, in points/host units along
+/// the axes. The host adapter reports it from layout.
+@derive(Copy, Eq, std.Default)
+pub struct SliderRail {
+    /// Left edge.
+    pub x: f64 = 0.0
+    /// Top edge.
+    pub y: f64 = 0.0
+    /// Width along the indicator.
+    pub width: f64 = 0.0
+    /// Height along the indicator.
+    pub height: f64 = 0.0
+}
+
+/// A slider's typed options (the behavior-carrying part of `SliderProps`;
+/// styling, labels and thumb rendering belong to the host adapter).
+@derive(Eq, std.Default)
+pub struct SliderOptions {
+    /// The value (controlled); `None` leaves the slider uncontrolled.
+    pub value: Option<SliderValue> = .None
+    /// The value at first, while `value` is not set (default `0`).
+    pub default_value: SliderValue = SliderValue.Single(0.0)
+    /// The smallest value (default `0`).
+    pub min: f64 = 0.0
+    /// The largest value (default `100`); one below `min` is `min`.
+    pub max: f64 = 100.0
+    /// The step values snap to, counted from `min` (default `1`); `0`: any
+    /// value.
+    pub step: f64 = 1.0
+    /// How values spread along the track (default linear).
+    pub scale: SliderScale = .Linear
+    /// The direction of the track (default horizontal).
+    pub axis: Axis = .Horizontal
+    /// The track runs from the right: horizontal slider in a right-to-left
+    /// layout. The host adapter updates this from layout direction.
+    pub mirrored: bool = false
+    /// No pointer, keyboard or screen reader changes.
+    pub disabled: bool = false
+    /// The host surface is a terminal: each key step is its own change and
+    /// emits `ChangeEnd` immediately (no key-release event exists there).
+    pub terminal: bool = false
+}
+
+/// A pointer drag, from the grant to the release.
+@derive(Copy)
+priv struct SliderDrag {
+    thumb: SliderThumb
+    from: f64
+    value: SliderValue
+    moved: bool
+    undecided: bool
+}
+
+/// The value screen readers get of a slider thumb: its value as text,
+/// between the values it can take (a range's start up to the end, the end
+/// from the start).
+@derive(Eq)
+pub struct SliderAccessibility {
+    /// The lowest value this thumb can take.
+    pub min: Option<f32>
+    /// The highest value this thumb can take.
+    pub max: Option<f32>
+    /// The thumb's current value.
+    pub now: Option<f32>
+    /// The value as formatted text.
+    pub text: Option<str>
+}
+
+/// A slider's model: its controlled or own value, the active drag, pending
+/// pointer value, focused thumb and keyboard change end.
+pub struct Slider {
+    priv value_prop: Option<SliderValue>
+    priv own_value: SliderValue
+    priv min_value: f64
+    priv max_value: f64
+    priv step_value: f64
+    priv scale_value: SliderScale
+    priv axis_value: Axis
+    priv mirrored_flag: bool
+    priv disabled_flag: bool
+    priv terminal_flag: bool
+    priv rail_bounds: SliderRail
+    priv drag_state: Option<SliderDrag>
+    priv key_end_value: Option<SliderValue>
+    priv dragging_thumb: Option<SliderThumb>
+    priv pending_value: Option<SliderValue>
+    priv focused_thumb: Option<SliderThumb>
+    priv answer_pending: bool
+}
+
+/// A slider at rest, from `options`.
+pub fn Slider.new(options: SliderOptions) -> Slider {
+    Slider {
+        value_prop: options.value,
+        own_value: options.default_value,
+        min_value: options.min,
+        max_value: options.max,
+        step_value: options.step,
+        scale_value: options.scale,
+        axis_value: options.axis,
+        mirrored_flag: options.mirrored,
+        disabled_flag: options.disabled,
+        terminal_flag: options.terminal,
+        rail_bounds: SliderRail { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
+        drag_state: .None,
+        key_end_value: .None,
+        dragging_thumb: .None,
+        pending_value: .None,
+        focused_thumb: .None,
+        answer_pending: false,
+    }
+}
+
+/// The range of values (from current `min`, `max`, `step` and `scale`).
+pub fn Slider.range(state: Slider) -> Range {
+    Range.new(
+        state.min_value,
+        state.max_value,
+        state.step_value,
+        slider_scale_to_scale(state.scale_value),
+    )
+}
+
+/// The smallest value.
+pub fn Slider.min(state: Slider) -> f64 {
+    state.min_value
+}
+
+/// The largest value.
+pub fn Slider.max(state: Slider) -> f64 {
+    state.max_value
+}
+
+/// The configured step (0 allows any value).
+pub fn Slider.step_value(state: Slider) -> f64 {
+    state.step_value
+}
+
+/// The configured scale.
+pub fn Slider.scale(state: Slider) -> SliderScale {
+    state.scale_value
+}
+
+/// The track's direction.
+pub fn Slider.axis(state: Slider) -> Axis {
+    state.axis_value
+}
+
+/// The value shown: a drag's, else the app's, else its own.
+pub fn Slider.shown(state: Slider) -> SliderValue {
+    let raw = match state.pending_value {
+        .Some(v) => v
+        .None => match state.value_prop {
+            .Some(v) => v
+            .None => state.own_value
+        }
+    }
+    raw.held(state.range())
+}
+
+/// The value shown, now (the same in this non-reactive model).
+pub fn Slider.current(state: Slider) -> SliderValue {
+    state.shown()
+}
+
+/// Where `thumb` sits along the indicator, from 0 to 1.
+pub fn Slider.fraction(state: Slider, thumb: SliderThumb) -> f64 {
+    state.range().fraction(state.shown().of(thumb))
+}
+
+/// The indicator's length along the axis.
+pub fn Slider.length(state: Slider) -> f64 {
+    match state.axis_value {
+        Axis.Horizontal => state.rail_bounds.width
+        Axis.Vertical => state.rail_bounds.height
+    }
+}
+
+/// Whether a horizontal track runs from the right (a vertical slider keeps
+/// its keys and direction regardless of the surrounding layout).
+pub fn Slider.mirrored(state: Slider) -> bool {
+    state.mirrored_flag && state.axis_value == Axis.Horizontal
+}
+
+/// Points from the indicator's `min` end of `(x, y)`, a point in the track
+/// (bottom up on a vertical slider, right to left on a mirrored one).
+pub fn Slider.along(state: Slider, x: f64, y: f64) -> f64 {
+    let rail = state.rail_bounds
+    match state.axis_value {
+        Axis.Horizontal => if state.mirrored() { rail.x + rail.width - x } else { x - rail.x }
+        Axis.Vertical => rail.y + rail.height - y
+    }
+}
+
+/// How far a pointer gesture's delta `(dx, dy)` went toward `max`.
+pub fn Slider.offset(state: Slider, dx: f64, dy: f64) -> f64 {
+    match state.axis_value {
+        Axis.Horizontal => if state.mirrored() { -dx } else { dx }
+        Axis.Vertical => -dy
+    }
+}
+
+/// The value at `points` from the `min` end, snapped; none before the
+/// indicator is laid out.
+pub fn Slider.value_at(state: Slider, points: f64) -> Option<f64> {
+    let length = state.length()
+    if length <= 0.0 {
+        return .None
+    }
+    let range = state.range()
+    .Some(range.snap(range.value_at(points / length)))
+}
+
+/// The thumb the pointer is dragging, from press to release.
+pub fn Slider.dragging(state: Slider) -> Option<SliderThumb> {
+    state.dragging_thumb
+}
+
+/// The drag's pending value while the app has not answered.
+pub fn Slider.pending(state: Slider) -> Option<SliderValue> {
+    state.pending_value
+}
+
+/// The focused thumb, if any.
+pub fn Slider.focused(state: Slider) -> Option<SliderThumb> {
+    state.focused_thumb
+}
+
+/// The value a held key has moved the focused thumb to, reported on key up.
+pub fn Slider.key_end(state: Slider) -> Option<SliderValue> {
+    state.key_end_value
+}
+
+/// Whether the slider is disabled.
+pub fn Slider.disabled(state: Slider) -> bool {
+    state.disabled_flag
+}
+
+/// The slider's own (uncontrolled) value.
+pub fn Slider.own_value(state: Slider) -> SliderValue {
+    state.own_value
+}
+
+/// The app's controlled value, if any.
+pub fn Slider.controlled(state: Slider) -> Option<SliderValue> {
+    state.value_prop
+}
+
+/// The host reported the indicator's frame (layout).
+pub fn Slider.set_rail(mut state: Slider, rail: SliderRail) {
+    state.rail_bounds = rail
+}
+
+/// The host reported the layout direction: a horizontal track runs from the
+/// right when `mirrored`.
+pub fn Slider.set_mirrored(mut state: Slider, mirrored: bool) {
+    state.mirrored_flag = mirrored
+}
+
+/// Updates the smallest value (`min` prop).
+pub fn Slider.set_min(mut state: Slider, min: f64) {
+    state.min_value = min
+}
+
+/// Updates the largest value (`max` prop).
+pub fn Slider.set_max(mut state: Slider, max: f64) {
+    state.max_value = max
+}
+
+/// Updates the step (`step` prop).
+pub fn Slider.set_step(mut state: Slider, step: f64) {
+    state.step_value = step
+}
+
+/// Updates the scale (`scale` prop).
+pub fn Slider.set_scale(mut state: Slider, scale: SliderScale) {
+    state.scale_value = scale
+}
+
+/// The app set its controlled `value` (or cleared it). No event is emitted;
+/// single-range cleanup effects run as they would after a reactive update.
+pub fn Slider.set_value(mut state: Slider, value: Option<SliderValue>) -> Vec<SliderEvent> {
+    state.value_prop = value
+    let events: Vec<SliderEvent> = []
+    state.settle(mut events)
+    events
+}
+
+/// Updates `disabled`. Disabling cancels any active drag immediately (the
+/// pending value is dropped), ends a pending keyboard change with
+/// `ChangeEnd`, and drops keyboard focus; a disabled slider takes no
+/// pointer, key or screen reader changes.
+pub fn Slider.set_disabled(mut state: Slider, disabled: bool) -> Vec<SliderEvent> {
+    state.disabled_flag = disabled
+    let events: Vec<SliderEvent> = []
+    if disabled {
+        state.clear_drag()
+        state.end_keys(mut events)
+        state.focused_thumb = .None
+    }
+    events
+}
+
+/// Reports and clears the end of a keyboard change, if it left one.
+priv fn Slider.end_keys(mut state: Slider, mut events: Vec<SliderEvent>) {
+    match state.key_end_value {
+        .Some(value) => {
+            state.key_end_value = .None
+            events.push(SliderEvent.ChangeEnd(value))
+        }
+        .None => ()
+    }
+}
+
+/// The thumb a drag moves is now `thumb` (none once it ends).
+priv fn Slider.set_dragging(mut state: Slider, thumb: Option<SliderThumb>) {
+    if state.dragging_thumb != thumb {
+        state.dragging_thumb = thumb
+    }
+}
+
+/// Drops any active drag and its pending value without emitting
+/// `ChangeEnd`.
+priv fn Slider.clear_drag(mut state: Slider) {
+    state.drag_state = .None
+    state.set_dragging(.None)
+    state.pending_value = .None
+}
+
+/// Drops any active drag without emitting `ChangeEnd`; reactive range/single
+/// cleanup runs afterwards.
+pub fn Slider.cancel_drag(mut state: Slider) -> Vec<SliderEvent> {
+    let events: Vec<SliderEvent> = []
+    state.clear_drag()
+    state.settle(mut events)
+    events
+}
+
+/// The range/single shape effect: when the shown value stops being a range,
+/// a focused start thumb ends its held key change and loses focus, and an
+/// active drag of the start thumb is cancelled.
+priv fn Slider.settle(mut state: Slider, mut events: Vec<SliderEvent>) {
+    if state.shown().is_range() {
+        return
+    }
+    if state.focused_thumb == .Some(SliderThumb.Start) {
+        state.end_keys(mut events)
+        state.focused_thumb = .None
+    }
+    let drag_start = match state.drag_state {
+        .Some(d) => d.thumb == SliderThumb.Start
+        .None => false
+    }
+    if drag_start || state.dragging_thumb == .Some(SliderThumb.Start) {
+        state.clear_drag()
+    }
+}
+
+/// The app finished handling the events of a release that had a pending
+/// value: the pending value is dropped when no new drag has started.
+pub fn Slider.after_answer(mut state: Slider) -> Vec<SliderEvent> {
+    let events: Vec<SliderEvent> = []
+    if state.answer_pending {
+        state.answer_pending = false
+        if state.drag_state is .None {
+            state.pending_value = .None
+        }
+        state.settle(mut events)
+    }
+    events
+}
+
+/// Moves `thumb` as `nudge` says and reports the change; the value it set,
+/// none when it changes nothing. Also returns the emitted event.
+pub fn Slider.step(
+    mut state: Slider,
+    thumb: SliderThumb,
+    nudge: SliderNudge,
+) -> (Option<SliderValue>, Vec<SliderEvent>) {
+    let events: Vec<SliderEvent> = []
+    if state.disabled_flag {
+        return (.None, events)
+    }
+    let range = state.range()
+    let now = state.current()
+    let v = now.of(thumb)
+    let to = match nudge {
+        SliderNudge.Up => range.step_by(v, 1.0)
+        SliderNudge.Down => range.step_by(v, -1.0)
+        SliderNudge.Left => {
+            let raises = false != state.mirrored()
+            range.step_by(v, if raises { 1.0 } else { -1.0 })
+        }
+        SliderNudge.Right => {
+            let raises = true != state.mirrored()
+            range.step_by(v, if raises { 1.0 } else { -1.0 })
+        }
+        SliderNudge.PageUp => range.page(v, 1.0)
+        SliderNudge.PageDown => range.page(v, -1.0)
+        SliderNudge.Min => range.min()
+        SliderNudge.Max => range.max()
+    }
+    let next = now.with(thumb, to)
+    if next == now {
+        return (.None, events)
+    }
+    if state.value_prop is .None {
+        state.own_value = next
+    }
+    events.push(SliderEvent.Change(next))
+    (.Some(next), events)
+}
+
+/// A screen reader's step on `thumb`: a whole change, so it reports its end
+/// too.
+pub fn Slider.nudge(mut state: Slider, thumb: SliderThumb, nudge: SliderNudge) -> Vec<SliderEvent> {
+    let (next, events) = state.step(thumb, nudge)
+    if next is .Some(value) {
+        events.push(SliderEvent.ChangeEnd(value))
+    }
+    events
+}
+
+/// A screen reader action by name (`increment` / `decrement`).
+pub fn Slider.accessibility_action(
+    mut state: Slider,
+    thumb: SliderThumb,
+    action: str,
+) -> Vec<SliderEvent> {
+    match action {
+        "increment" => state.nudge(thumb, SliderNudge.Up)
+        "decrement" => state.nudge(thumb, SliderNudge.Down)
+        _ => []
+    }
+}
+
+/// Takes keyboard focus to a thumb without changing its value. A range
+/// defaults to its start, the first Tab stop; a single value always focuses
+/// its only thumb. A disabled slider does nothing.
+pub fn Slider.focus(mut state: Slider, thumb: Option<SliderThumb>) -> Vec<SliderEvent> {
+    let events: Vec<SliderEvent> = []
+    if state.disabled_flag {
+        return events
+    }
+    let start_exists = state.shown().is_range()
+    let actual = if thumb != .Some(SliderThumb.End) && start_exists {
+        SliderThumb.Start
+    } else {
+        SliderThumb.End
+    }
+    if state.focused_thumb is .Some(old) {
+        if old != actual {
+            state.end_keys(mut events)
+            state.focused_thumb = .None
+        }
+    }
+    state.focused_thumb = .Some(actual)
+    events
+}
+
+/// A platform focus event on one thumb: ignored for a disabled slider or a
+/// range's start thumb shown on a single value.
+pub fn Slider.focus_thumb(mut state: Slider, thumb: SliderThumb) -> Vec<SliderEvent> {
+    let events: Vec<SliderEvent> = []
+    if state.disabled_flag || (thumb == SliderThumb.Start && !state.shown().is_range()) {
+        return events
+    }
+    state.focused_thumb = .Some(thumb)
+    events
+}
+
+/// A platform blur event on `thumb`: ends any held key change and clears
+/// focus when it was this thumb's.
+pub fn Slider.blur(mut state: Slider, thumb: SliderThumb) -> Vec<SliderEvent> {
+    let events: Vec<SliderEvent> = []
+    state.end_keys(mut events)
+    if state.focused_thumb == .Some(thumb) {
+        state.focused_thumb = .None
+    }
+    events
+}
+
+/// The end of a keyboard change (its key came up): reports the value it left
+/// once.
+pub fn Slider.key_up(mut state: Slider) -> Vec<SliderEvent> {
+    let events: Vec<SliderEvent> = []
+    state.end_keys(mut events)
+    events
+}
+
+/// A key on the focused thumb: WAI-ARIA's slider keys (Right and Up raise;
+/// Left and Right trade places on a horizontal mirrored slider; Home and
+/// End go as far as the thumb can; Page Up / Page Down move a tenth). Each
+/// auto-repeat is a step; the change ends on key up, or immediately in a
+/// terminal.
+pub fn Slider.key(mut state: Slider, key: str) -> Vec<SliderEvent> {
+    let events: Vec<SliderEvent> = []
+    let thumb = match state.focused_thumb {
+        .Some(t) => t
+        .None => return events
+    }
+    if state.disabled_flag {
+        return events
+    }
+    let nudge = match key {
+        "right" => SliderNudge.Right
+        "up" => SliderNudge.Up
+        "left" => SliderNudge.Left
+        "down" => SliderNudge.Down
+        "pageup" => SliderNudge.PageUp
+        "pagedown" => SliderNudge.PageDown
+        "home" => SliderNudge.Min
+        "end" => SliderNudge.Max
+        _ => return events
+    }
+    let (next, events) = state.step(thumb, nudge)
+    if next is .Some(value) {
+        if state.terminal_flag {
+            events.push(SliderEvent.ChangeEnd(value))
+        } else {
+            state.key_end_value = .Some(value)
+        }
+    }
+    events
+}
+
+/// A press on the track: the nearer thumb (a single value's only one) jumps
+/// to the value under the pointer, and a drag goes on from there.
+pub fn Slider.press_track(mut state: Slider, x: f64, y: f64) -> Vec<SliderEvent> {
+    let events: Vec<SliderEvent> = []
+    if state.disabled_flag {
+        return events
+    }
+    let now = state.current()
+    let at = state.along(x, y)
+    let thumb = match now {
+        SliderValue.Range(_, _) => {
+            let s = state.fraction(SliderThumb.Start)
+            let t = state.fraction(SliderThumb.End)
+            if at < (s + t) / 2.0 * state.length() {
+                SliderThumb.Start
+            } else {
+                SliderThumb.End
+            }
+        }
+        SliderValue.Single(_) => SliderThumb.End
+    }
+    state.drag_state = .Some(SliderDrag {
+        thumb,
+        from: at,
+        value: now,
+        moved: false,
+        undecided: false,
+    })
+    state.set_dragging(.Some(thumb))
+    state.drag_to(0.0)
+}
+
+/// A press on `thumb`: a drag moves it by the pointer's offset. Two thumbs
+/// at one value wait for the first move to pick the one that can go that
+/// way.
+pub fn Slider.press_thumb(mut state: Slider, thumb: SliderThumb) -> Vec<SliderEvent> {
+    let events: Vec<SliderEvent> = []
+    if state.disabled_flag {
+        return events
+    }
+    let now = state.current()
+    let from = state.fraction(thumb) * state.length()
+    let undecided = match now {
+        SliderValue.Range(start, end) => start == end
+        SliderValue.Single(_) => false
+    }
+    state.drag_state = .Some(SliderDrag {
+        thumb,
+        from,
+        value: now,
+        moved: false,
+        undecided,
+    })
+    state.set_dragging(.Some(thumb))
+    events
+}
+
+/// The drag moved `offset` points toward `max` since it started.
+pub fn Slider.drag_to(mut state: Slider, offset: f64) -> Vec<SliderEvent> {
+    let events: Vec<SliderEvent> = []
+    if state.disabled_flag {
+        state.clear_drag()
+        state.settle(mut events)
+        return events
+    }
+    let drag = match state.drag_state {
+        .Some(d) => d
+        .None => return events
+    }
+    let v = match state.value_at(drag.from + offset) {
+        .Some(v) => v
+        .None => return events
+    }
+    // Pressed on two thumbs at one value: the one that can go where the
+    // pointer goes, so they never stick together. Once picked, a drag keeps
+    // its thumb, which stops at the other.
+    if drag.undecided {
+        match drag.value {
+            SliderValue.Range(start, _) => {
+                if v != start {
+                    drag.thumb = if v < start { SliderThumb.Start } else { SliderThumb.End }
+                    drag.undecided = false
+                    state.set_dragging(.Some(drag.thumb))
+                }
+            }
+            SliderValue.Single(_) => ()
+        }
+    }
+    drag.moved = true
+    let next = drag.value.with(drag.thumb, v)
+    let changed = next != drag.value
+    drag.value = next
+    state.drag_state = .Some(drag)
+    if changed {
+        // Shown at once, natively: no wait for the app's `value`.
+        state.pending_value = .Some(next)
+        if state.value_prop is .None {
+            state.own_value = next
+        }
+        events.push(SliderEvent.Change(next))
+    }
+    state.settle(mut events)
+    events
+}
+
+/// The pointer lifted (or the system took the drag): the change ends.
+pub fn Slider.release(mut state: Slider) -> Vec<SliderEvent> {
+    let events: Vec<SliderEvent> = []
+    if state.disabled_flag {
+        state.clear_drag()
+        state.settle(mut events)
+        return events
+    }
+    let drag = state.drag_state
+    state.drag_state = .None
+    if drag is .Some(d) {
+        if d.moved {
+            events.push(SliderEvent.ChangeEnd(d.value))
+        }
+    }
+    state.set_dragging(.None)
+    if state.pending_value is .Some(_) {
+        state.answer_pending = true
+    }
+    events
+}
+
+/// What screen readers get of `thumb`: its value as text, between the
+/// values it can take (a range's start up to the end, the end from the
+/// start).
+pub fn Slider.accessibility_value(state: Slider, thumb: SliderThumb) -> SliderAccessibility {
+    let range = state.range()
+    let value = state.shown()
+    let (low, high) = match value {
+        SliderValue.Single(_) => (range.min(), range.max())
+        SliderValue.Range(a, b) => match thumb {
+            SliderThumb.Start => (range.min(), b)
+            SliderThumb.End => (a, range.max())
+        }
+    }
+    let now = value.of(thumb)
+    SliderAccessibility {
+        min: .Some(low.to_f32()),
+        max: .Some(high.to_f32()),
+        now: .Some(now.to_f32()),
+        text: .Some(range.format(now)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Progress
+// ---------------------------------------------------------------------------
+
+/// The range of a progress bar's `value`, as a percentage (`gpui-base`'s).
+pub const PROGRESS_MAX: f32 = 100.0
+
+/// A progress bar's typed options (behavior-carrying part of
+/// `ProgressProps`; styling and children belong to the host).
+@derive(Copy, Eq, std.Default)
+pub struct ProgressOptions {
+    /// How far the work is, as a percentage from 0 to 100 (clamped).
+    pub value: f32 = 0.0
+    /// The work's extent is unknown: screen readers hear no value.
+    pub indeterminate: bool = false
+}
+
+/// The value screen readers get of a progress bar.
+@derive(Copy, Eq)
+pub struct ProgressAccessibility {
+    /// The bar's lowest value, 0.
+    pub min: Option<f32>
+    /// The bar's highest value, 100.
+    pub max: Option<f32>
+    /// The current value, none while indeterminate.
+    pub now: Option<f32>
+}
+
+/// A progress bar's model: its value (clamped on read) and indeterminate
+/// state.
+@derive(Copy)
+pub struct Progress {
+    priv value_prop: f32
+    priv indeterminate_flag: bool
+}
+
+/// A progress bar, from `options`.
+pub fn Progress.new(options: ProgressOptions) -> Progress {
+    Progress { value_prop: options.value, indeterminate_flag: options.indeterminate }
+}
+
+/// Updates the app's `value`.
+pub fn Progress.set_value(mut state: Progress, value: f32) {
+    state.value_prop = value
+}
+
+/// Updates `indeterminate`.
+pub fn Progress.set_indeterminate(mut state: Progress, indeterminate: bool) {
+    state.indeterminate_flag = indeterminate
+}
+
+/// The app's raw `value`.
+pub fn Progress.value(state: Progress) -> f32 {
+    state.value_prop
+}
+
+/// Whether the work's extent is unknown.
+pub fn Progress.indeterminate(state: Progress) -> bool {
+    state.indeterminate_flag
+}
+
+/// `value` held to `0..=100`; `NaN` is no progress yet, 0.
+pub fn Progress.clamped(state: Progress) -> f32 {
+    let v = state.value_prop
+    if std.f32.is_nan(v) {
+        0.0
+    } else {
+        std.f32.clamp(v, 0.0, PROGRESS_MAX)
+    }
+}
+
+/// The indicator's width as a fraction of the track while determinate.
+pub fn Progress.fraction(state: Progress) -> f32 {
+    state.clamped() / PROGRESS_MAX
+}
+
+/// What screen readers get of the progress bar: 0 to 100 and the clamped
+/// value, none while indeterminate.
+pub fn Progress.accessibility_value(state: Progress) -> ProgressAccessibility {
+    let now: Option<f32> = if state.indeterminate_flag { Option.None } else { Option.Some(state.clamped()) }
+    ProgressAccessibility {
+        min: .Some(0.0),
+        max: .Some(PROGRESS_MAX),
+        now,
+    }
+}

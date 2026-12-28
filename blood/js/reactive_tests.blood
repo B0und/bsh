@@ -1,0 +1,237 @@
+namespace bsh.js
+
+priv fn rx_blood_reactive_fixture() -> Option<Cx> needs { Native } {
+    let .Some(cx) = Native.open(16 << 20, 1 << 20) else {
+        return .None
+    }
+    Native.begin(cx, 2000)
+    let exports = Native.object(cx)
+    Cx.install_reactive(cx, exports)
+    Native.module(cx, c"fixture", exports)
+    Native.end(cx)
+    .Some(cx)
+}
+
+test "JS app memos are glitch free and lazy reads are current" {
+    provide { Native } {
+        let .Some(cx) = rx_blood_reactive_fixture() else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        cx.eval(r#"
+            import { signal, computed, effect, batch } from 'fixture';
+            const a = signal(1);
+            const b = computed(() => a() * 2);
+            const c = computed(() => a() + 1);
+            const log = [];
+            effect(() => log.push(`${b()}/${c()}`));
+            a.set(2);
+            batch(() => {
+              a.set(3);
+              log.push(`read ${b()}`);
+            });
+            globalThis.result = log.join(',');
+        "#)?
+        let out = cx.text(Native.get(cx, Native.global(cx), "result"))
+        assert out == "2/2,4/3,read 6,6/4"
+    }
+}
+
+test "JS app writes respect equality, untracked reads, batching and cleanup" {
+    provide { Native } {
+        let .Some(cx) = rx_blood_reactive_fixture() else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        cx.eval(r#"
+            import { signal, effect, batch, untracked, cleanup } from 'fixture';
+            const a = signal(0);
+            const b = signal(0);
+            const c = signal({}, { equals: false });
+            const d = signal(1, { equals: (x, y) => x % 2 === y % 2 });
+            const log = [];
+            effect(() => {
+              log.push(`ab ${a()} ${untracked(() => b())}`);
+              return () => log.push('clean ab');
+            });
+            effect(() => {
+              c();
+              cleanup(() => log.push('clean c'));
+              log.push('c');
+            });
+            effect(() => log.push(`d ${d()}`));
+            batch(() => { a.set(1); a.set(2); b.set(5); });
+            b.set(6);
+            c.set(c());
+            d.set(3);
+            d.set(4);
+            a.update((n) => n + 1);
+            globalThis.result = log.join('|');
+        "#)?
+        let out = cx.text(Native.get(cx, Native.global(cx), "result"))
+        assert out == "ab 0 0|c|d 1|clean ab|ab 2 5|clean c|c|d 4|clean ab|ab 3 6"
+    }
+}
+
+test "JS app linkedSignal holds local writes until its source changes" {
+    provide { Native } {
+        let .Some(cx) = rx_blood_reactive_fixture() else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        cx.eval(r#"
+            import { signal, linkedSignal } from 'fixture';
+            const source = signal(1);
+            const doubled = linkedSignal(() => source() * 2);
+            const log = [doubled()];
+            doubled.set(100);
+            log.push(doubled());
+            source.set(2);
+            log.push(doubled());
+            doubled.update((v) => v + 1);
+            log.push(doubled());
+            source.set(2);
+            log.push(doubled());
+            source.set(3);
+            log.push(doubled());
+            globalThis.result = log.join(',');
+        "#)?
+        let out = cx.text(Native.get(cx, Native.global(cx), "result"))
+        assert out == "2,100,4,5,5,6"
+    }
+}
+
+test "JS app context Provider resolves children under its value" {
+    provide { Native } {
+        let .Some(cx) = rx_blood_reactive_fixture() else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        cx.eval(r#"
+            import { context } from 'fixture';
+            const Theme = context('light');
+            const seen = [Theme()];
+            const Child = () => { seen.push(Theme()); return 'child'; };
+            const rendered = Theme.Provider({ value: 'dark', children: [Child] });
+            const items = rendered();
+            seen.push(items[0]);
+            seen.push(Theme());
+            let nested = '';
+            const Inner = () => { nested = Theme(); return null; };
+            const dark = Theme.Provider({ value: 'blue', children: Inner });
+            dark();
+            seen.push(nested);
+            seen.push(Theme());
+            globalThis.result = seen.join(',');
+        "#)?
+        let out = cx.text(Native.get(cx, Native.global(cx), "result"))
+        assert out == "light,dark,child,light,blue,light"
+    }
+}
+
+test "JS app throwing effect throws from the write and recovers" {
+    provide { Native } {
+        let .Some(cx) = rx_blood_reactive_fixture() else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        cx.eval(r#"
+            import { signal, effect } from 'fixture';
+            const a = signal(0);
+            const log = [];
+            effect(() => {
+              const v = a();
+              if (v === 1) throw new Error('boom');
+              log.push(`ok ${v}`);
+            });
+            effect(() => log.push(`other ${a()}`));
+            try { a.set(1); } catch (e) { log.push(`caught ${e.message}`); }
+            a.set(2);
+            globalThis.result = log.join(',');
+        "#)?
+        let out = cx.text(Native.get(cx, Native.global(cx), "result"))
+        assert out == "ok 0,other 0,other 1,caught boom,ok 2,other 2"
+    }
+}
+
+test "JS app throwing memo retries on read and recovers on write" {
+    provide { Native } {
+        let .Some(cx) = rx_blood_reactive_fixture() else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        cx.eval(r#"
+            import { signal, computed, effect } from 'fixture';
+            const a = signal(0);
+            const log = [];
+            const value = computed(() => {
+              const n = a();
+              if (n === 1) throw new Error('memo boom');
+              return n * 2;
+            });
+            const derived = computed(() => value() + 1);
+            effect(() => log.push(`value ${derived()}`));
+            try { a.set(1); } catch (e) { log.push(`caught ${e.message}`); }
+            try { value(); } catch (e) { log.push(`read ${e.message}`); }
+            a.set(2);
+            globalThis.result = log.join(',');
+        "#)?
+        let out = cx.text(Native.get(cx, Native.global(cx), "result"))
+        assert out == "value 1,caught memo boom,read memo boom,value 5"
+    }
+}
+
+test "owners run owned JS untracked and dispose effects and cleanups" {
+    provide { Native } {
+        let .Some(cx) = rx_blood_reactive_fixture() else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        let _ = cx.eval(r#"
+            import { signal, effect } from 'fixture';
+            globalThis.a = signal(0);
+            globalThis.log = [];
+            globalThis.make = () => {
+              effect(() => {
+                const v = a();
+                log.push(`run ${v}`);
+                return () => log.push(`cleanup ${v}`);
+              });
+            };
+        "#)?
+        let owner = Cx.new_owner(cx, 0)
+        let make = Native.get(cx, Native.global(cx), "make")
+        let args: [u32] = []
+        let _ = Cx.run_owned(cx, owner, make, args)
+        let _ = cx.eval("globalThis.a.set(1)")?
+        Cx.dispose(cx, owner)
+        Cx.dispose(cx, owner)
+        let _ = cx.eval("globalThis.a.set(2)")?
+        let _ = cx.eval("globalThis.result = globalThis.log.join(',')")?
+        let out = cx.text(Native.get(cx, Native.global(cx), "result"))
+        assert out == "run 0,cleanup 0,run 1,cleanup 1"
+    }
+}
+
+test "batch_call batches JS writes and returns the callback result" {
+    provide { Native } {
+        let .Some(cx) = rx_blood_reactive_fixture() else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        let _ = cx.eval(r#"
+            import { signal, effect } from 'fixture';
+            globalThis.a = signal(0);
+            globalThis.log = [];
+            effect(() => log.push(`effect ${a()}`));
+            globalThis.write = (n) => { a.set(n); log.push(`inside ${a()}`); return n * 2; };
+        "#)?
+        let f = Native.get(cx, Native.global(cx), "write")
+        let args: [u32] = [Native.number(cx, 7.0)]
+        let result = Cx.batch_call(cx, f, args)
+        assert Native.numeric(cx, result) == 14.0
+        let _ = cx.eval("globalThis.result = globalThis.log.join(',')")?
+        let out = cx.text(Native.get(cx, Native.global(cx), "result"))
+        assert out == "effect 0,inside 7,effect 7"
+    }
+}

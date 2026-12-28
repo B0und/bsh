@@ -1,0 +1,2015 @@
+/// Pointer hit testing, press lifecycle, event paths, focus and keyboard
+/// navigation over [`bsh.render.Tree`].
+///
+/// The tree is the renderer boundary: slot 1 is the root, slot 0 is absent,
+/// frames are relative to their parent and `Node.live` marks deleted slots.
+/// Per-node input properties the scene node does not carry (hit slop, scroll
+/// offset, press listeners, disabled/focusable overrides, overlay Tab order)
+/// live in [`InputMeta`]. Geometry is in points as bare `f32`, matching the
+/// other core Blood modules.
+namespace bsh.input
+
+/// The root node slot in a [`bsh.render.Tree`].
+pub const ROOT: u32 = 1
+/// Distance a pointer moves before a pan or scroll drag starts.
+pub const PAN_SLOP: f32 = 6.0
+/// Distance a pointer moves before its press is cancelled.
+pub const PRESS_SLOP: f32 = 10.0
+/// How far outside the pressed view (and its hit slop) a release still
+/// counts as a press.
+pub const PRESS_RETENTION: f32 = 8.0
+/// How far apart a finger may go down for two taps to be consecutive.
+pub const TAP_SLOP: f32 = 24.0
+/// Default `delayLongPress`, milliseconds.
+pub const LONG_PRESS: f32 = 500.0
+/// Minimum duration a completed short press holds its `PRESSED` visual state.
+pub const TAP_FEEDBACK: f64 = 64.0
+/// Delay before `onPressDown` for touches inside scroll views, milliseconds.
+pub const SCROLL_PRESS_DELAY: f64 = 130.0
+/// Wheel notches this close together (ms) are one scroll.
+pub const WHEEL_LATCH: f64 = 200.0
+/// A precise scroll without phases ends after this idle time (ms).
+pub const TOUCHPAD_IDLE: f64 = 150.0
+/// Scale one Ctrl + wheel notch pinches by.
+pub const ZOOM_STEP: f32 = 1.1
+/// A Ctrl + wheel pinch ends after this idle time (ms).
+pub const ZOOM_IDLE: u64 = 300
+
+/// Per-side hit slop in points (positive expands the hit box).
+@derive(Copy, Eq, Show)
+pub struct Insets {
+    pub left: f32 = 0.0
+    pub right: f32 = 0.0
+    pub top: f32 = 0.0
+    pub bottom: f32 = 0.0
+}
+
+/// Insets from four sides.
+pub fn Insets.new(left: f32, right: f32, top: f32, bottom: f32) -> Insets {
+    Insets { left: left, right: right, top: top, bottom: bottom }
+}
+
+/// Equal insets on every side.
+pub fn Insets.all(value: f32) -> Insets {
+    Insets { left: value, right: value, top: value, bottom: value }
+}
+
+/// Horizontal and vertical insets.
+pub fn Insets.xy(horizontal: f32, vertical: f32) -> Insets {
+    Insets {
+        left: horizontal,
+        right: horizontal,
+        top: vertical,
+        bottom: vertical,
+    }
+}
+
+/// Insets from four sides.
+pub fn insets(left: f32, right: f32, top: f32, bottom: f32) -> Insets {
+    Insets.new(left, right, top, bottom)
+}
+
+/// Which press callbacks a node listens to.
+@derive(Copy, Eq, Show)
+pub struct PressEvents {
+    /// `onPress`: a completed tap.
+    pub press: bool = false
+    /// `onLongPress`.
+    pub long_press: bool = false
+    /// `onPressDown`.
+    pub press_down: bool = false
+    /// `onPressUp`.
+    pub press_up: bool = false
+}
+
+/// No press listeners.
+pub fn PressEvents.new() -> PressEvents {
+    PressEvents {}
+}
+
+/// Whether `events` hold a press listener.
+pub fn PressEvents.has_press(events: PressEvents) -> bool {
+    events.press || events.long_press || events.press_down || events.press_up
+}
+
+/// Whether `events` hold a tap listener (a press listener other than
+/// `onLongPress`).
+pub fn PressEvents.has_tap(events: PressEvents) -> bool {
+    events.press || events.press_down || events.press_up
+}
+
+/// Free-function form of [`PressEvents.has_press`].
+pub fn has_press(events: PressEvents) -> bool {
+    events.has_press()
+}
+
+/// Free-function form of [`PressEvents.has_tap`].
+pub fn has_tap(events: PressEvents) -> bool {
+    events.has_tap()
+}
+
+/// Where a point is relative to a view, for hit testing.
+@derive(Copy, Eq, Show)
+pub struct HitArea {
+    /// Inside its bounds.
+    pub inside: bool = false
+    /// Inside its bounds and hit slop: the view itself is hit.
+    pub in_slop: bool = false
+    /// Its children are looked into.
+    pub children: bool = false
+}
+
+/// Whether the core lays out the children of a view of `kind`, so that they
+/// are outside its bounds only in its overflow area.
+pub fn laid_out(kind: bsh.render.Kind, id: u32) -> bool {
+    if id == ROOT {
+        return false
+    }
+    match kind {
+        .View | .Text => true,
+        _ => false,
+    }
+}
+
+/// Where `p` (the view's coordinates) is on a view of `size` with hit
+/// `slop`, whose descendants cover `overflow` outside it; `clip`: it clips
+/// its children; `laid_out`: the core lays them out ([`laid_out`]), else
+/// the platform places them and the core knows no area for them.
+pub fn hit_area(
+    p: bsh.geometry.Point,
+    size: bsh.geometry.Size,
+    slop: Insets,
+    overflow: Option<bsh.geometry.Bounds>,
+    clip: bool,
+    laid_out: bool,
+) -> HitArea {
+    let x = p.x
+    let y = p.y
+    let w = size.width
+    let h = size.height
+    let inside = x >= 0.0 && y >= 0.0 && x < w && y < h
+    let in_slop = x >= -slop.left && y >= -slop.top && x < w + slop.right && y < h + slop.bottom
+    let children = if clip {
+        inside
+    } else if laid_out {
+        in_slop || match overflow {
+            .Some(e) => {
+                let ex = e.origin.x
+                let ey = e.origin.y
+                x >= ex && y >= ey && x < ex + e.size.width && y < ey + e.size.height
+            }
+            .None => false,
+        }
+    } else {
+        true
+    }
+    HitArea { inside: inside, in_slop: in_slop, children: children }
+}
+
+/// Per-node input properties not represented in the scene node itself.
+@derive(Copy, Eq)
+pub struct NodeMeta {
+    /// Hit slop around the node's box.
+    pub slop: Insets = Insets {}
+    /// Scroll offset of a scroll view, in points (positive scrolls content
+    /// up and left). Applied to its children's coordinates.
+    pub scroll: bsh.geometry.Point = bsh.geometry.Point.zero()
+    /// Press callbacks listened to beyond `Node.on_press`.
+    pub events: PressEvents = PressEvents {}
+    /// `delayLongPress`, milliseconds; `None` is [`LONG_PRESS`].
+    pub long_press_delay: Option<f32> = .None
+    /// Disabled subtree marker (inherited by descendants for focus/press).
+    pub disabled: bool = false
+    /// Whether an input is editable; editable inputs are focus stops by
+    /// default. Meaningful only for `Kind.Input`.
+    pub editable: bool = true
+    /// Explicit `focusable`: `Some(true)` makes a view a Tab stop,
+    /// `Some(false)` keeps a pressable out; `None` uses the default rule.
+    pub focusable: Option<bool> = .None
+    /// For an overlay, the node it follows in Tab order.
+    pub tab_after: Option<u32> = .None
+    /// Hidden subtree marker (in addition to `Style.display == .None`).
+    pub hidden: bool = false
+    /// Whether the node tracks hover state or mouse enter/leave/move.
+    pub hoverable: bool = false
+}
+
+/// Sparse per-node input metadata keyed by node id.
+pub struct InputMeta {
+    priv nodes: Map<u32, NodeMeta>
+}
+
+/// Empty metadata (all nodes use defaults).
+pub fn InputMeta.new() -> InputMeta {
+    let nodes: Map<u32, NodeMeta> = Map.new()
+    InputMeta { nodes: nodes }
+}
+
+/// Replaces all metadata for `id`.
+pub fn InputMeta.set(mut meta: InputMeta, id: u32, value: NodeMeta) {
+    meta.nodes.insert(id, value)
+}
+
+/// The metadata of `id` (defaults when absent).
+pub fn InputMeta.node(meta: InputMeta, id: u32) -> NodeMeta {
+    match meta.nodes.lookup(id) {
+        .Some(value) => value,
+        .None => NodeMeta {}
+    }
+}
+
+/// Sets a node's hit slop.
+pub fn InputMeta.set_slop(mut meta: InputMeta, id: u32, value: Insets) {
+    let old = meta.node(id)
+    meta.set(id, NodeMeta { slop: value, ..old })
+}
+
+/// Sets a scroll view's content offset.
+pub fn InputMeta.set_scroll(mut meta: InputMeta, id: u32, value: bsh.geometry.Point) {
+    let old = meta.node(id)
+    meta.set(id, NodeMeta { scroll: value, ..old })
+}
+
+/// Sets a node's press listeners.
+pub fn InputMeta.set_events(mut meta: InputMeta, id: u32, value: PressEvents) {
+    let old = meta.node(id)
+    meta.set(id, NodeMeta { events: value, ..old })
+}
+
+/// Sets a node's long-press delay in milliseconds.
+pub fn InputMeta.set_long_press_delay(mut meta: InputMeta, id: u32, value: Option<f32>) {
+    let old = meta.node(id)
+    meta.set(id, NodeMeta { long_press_delay: value, ..old })
+}
+
+/// Marks a node disabled or enabled.
+pub fn InputMeta.set_disabled(mut meta: InputMeta, id: u32, value: bool) {
+    let old = meta.node(id)
+    meta.set(id, NodeMeta { disabled: value, ..old })
+}
+
+/// Sets an input's editable flag.
+pub fn InputMeta.set_editable(mut meta: InputMeta, id: u32, value: bool) {
+    let old = meta.node(id)
+    meta.set(id, NodeMeta { editable: value, ..old })
+}
+
+/// Sets a node's explicit focusable override.
+pub fn InputMeta.set_focusable(mut meta: InputMeta, id: u32, value: Option<bool>) {
+    let old = meta.node(id)
+    meta.set(id, NodeMeta { focusable: value, ..old })
+}
+
+/// Sets an overlay's Tab-order anchor.
+pub fn InputMeta.set_tab_after(mut meta: InputMeta, id: u32, value: Option<u32>) {
+    let old = meta.node(id)
+    meta.set(id, NodeMeta { tab_after: value, ..old })
+}
+
+/// Marks a node hidden for input and focus.
+pub fn InputMeta.set_hidden(mut meta: InputMeta, id: u32, value: bool) {
+    let old = meta.node(id)
+    meta.set(id, NodeMeta { hidden: value, ..old })
+}
+
+/// Marks a node hoverable.
+pub fn InputMeta.set_hoverable(mut meta: InputMeta, id: u32, value: bool) {
+    let old = meta.node(id)
+    meta.set(id, NodeMeta { hoverable: value, ..old })
+}
+
+/// Whether `id` is a live slot in `tree`.
+pub fn alive(tree: bsh.render.Tree, id: u32) -> bool {
+    if id == 0 {
+        return false
+    }
+    let idx = id.to_u64()
+    if idx >= tree.nodes.len() {
+        return false
+    }
+    tree.nodes[idx].live
+}
+
+priv fn parent_has_child(tree: bsh.render.Tree, parent: u32, child: u32) -> bool {
+    let count = tree.nodes[parent.to_u64()].children.len()
+    let i: u64 = 0
+    while i < count {
+        if tree.nodes[parent.to_u64()].children[i] == child {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Whether `id` is live and linked to the root through live parents whose
+/// child lists still contain it (stale/deleted nodes and detached subtrees
+/// are false).
+pub fn is_attached(tree: bsh.render.Tree, id: u32) -> bool {
+    if !alive(tree, id) || !alive(tree, ROOT) {
+        return false
+    }
+    let limit = tree.nodes.len() + 2
+    let steps: u64 = 0
+    let cur = id
+    while cur != ROOT {
+        if !alive(tree, cur) {
+            return false
+        }
+        let parent = tree.nodes[cur.to_u64()].parent
+        if parent == 0 || parent == cur || !alive(tree, parent) {
+            return false
+        }
+        if !parent_has_child(tree, parent, cur) {
+            return false
+        }
+        if steps > limit {
+            return false
+        }
+        cur = parent
+        steps += 1
+    }
+    true
+}
+
+/// The live ancestor chain of `id`, innermost first and ending at the root.
+/// Empty when `id` is stale, deleted or detached.
+pub fn event_path(tree: bsh.render.Tree, id: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if !is_attached(tree, id) {
+        return out
+    }
+    let cur = id
+    out.push(cur)
+    while cur != ROOT {
+        cur = tree.nodes[cur.to_u64()].parent
+        out.push(cur)
+    }
+    out
+}
+
+/// Whether `ancestor` is `node` or one of its attached ancestors.
+pub fn is_ancestor(tree: bsh.render.Tree, ancestor: u32, node: u32) -> bool {
+    if !is_attached(tree, ancestor) || !is_attached(tree, node) {
+        return false
+    }
+    let cur = node
+    while cur != 0 {
+        if cur == ancestor {
+            return true
+        }
+        if cur == ROOT {
+            break
+        }
+        cur = tree.nodes[cur.to_u64()].parent
+    }
+    false
+}
+
+/// Whether `node` is a descendant of `scope` (or `scope` itself).
+pub fn within(tree: bsh.render.Tree, scope: u32, node: u32) -> bool {
+    is_ancestor(tree, scope, node)
+}
+
+priv fn node_clips(tree: bsh.render.Tree, id: u32) -> bool {
+    let idx = id.to_u64()
+    if tree.nodes[idx].style.paint.clip {
+        return true
+    }
+    match tree.nodes[idx].kind {
+        .Scroll | .Image | .Input | .List => true,
+        _ => false,
+    }
+}
+
+priv fn stack_rank(tree: bsh.render.Tree, id: u32) -> i64 {
+    let idx = id.to_u64()
+    let z = tree.nodes[idx].style.paint.z_index
+    let sticky = tree.nodes[idx].style.position is .Sticky
+    let lift: i64 = if sticky { 1 } else { 0 }
+    z.to_i64() * 2 + lift
+}
+
+/// A pointer hit: the innermost topmost node and the point in its box.
+@derive(Copy, Eq, Show)
+pub struct Hit {
+    pub node: u32
+    pub local: bsh.geometry.Point
+    pub inside: bool
+    pub in_slop: bool
+}
+
+/// The innermost topmost live node at `point` (root coordinates).
+///
+/// Frames are relative to parents and scroll offsets shift children; clips
+/// and `Style.display == .None` hide descendants; `pointerEvents` follows
+/// `None` (whole subtree pass-through), `BoxOnly` (no children), `BoxNone`
+/// (children only) and `Auto`; and siblings are tested by stacking order
+/// (`z_index`, then `Position.Sticky`, then tree order, last on top).
+pub fn hit_test(
+    tree: bsh.render.Tree,
+    meta: InputMeta,
+    point: bsh.geometry.Point,
+) -> Option<Hit> {
+    hit_node(tree, meta, ROOT, point)
+}
+
+priv fn hit_node(
+    tree: bsh.render.Tree,
+    meta: InputMeta,
+    id: u32,
+    p: bsh.geometry.Point,
+) -> Option<Hit> {
+    if !alive(tree, id) {
+        return .None
+    }
+    let idx = id.to_u64()
+    let pe = tree.nodes[idx].pointer_events
+    if pe is .None {
+        return .None
+    }
+    if tree.nodes[idx].style.display is .None {
+        return .None
+    }
+    let m = meta.node(id)
+    if m.hidden {
+        return .None
+    }
+    let kind = tree.nodes[idx].kind
+    let frame = tree.nodes[idx].frame
+    let clip = node_clips(tree, id)
+    let laid = laid_out(kind, id)
+    let area = hit_area(p, frame.size, m.slop, .None, clip, laid)
+
+    let look_children = if clip { area.inside } else { true }
+    if !(pe is .BoxOnly) && look_children {
+        let count = tree.nodes[idx].children.len()
+        let ranked: Vec<(i64, u32)> = Vec.with_capacity(count)
+        let i: u64 = 0
+        while i < count {
+            let child = tree.nodes[idx].children[i]
+            if alive(tree, child) && tree.nodes[child.to_u64()].parent == id {
+                ranked.push((stack_rank(tree, child), child))
+            }
+            i += 1
+        }
+        // Stable ascending insertion sort by rank; ties stay in tree order.
+        let at: u64 = 1
+        while at < ranked.len() {
+            let cur = ranked[at]
+            let rank = cur.0
+            let child = cur.1
+            let j = at
+            while j > 0 && ranked[j - 1].0 > rank {
+                ranked[j] = ranked[j - 1]
+                j -= 1
+            }
+            ranked[j] = (rank, child)
+            at += 1
+        }
+        // Highest rank first, and last sibling first within a rank.
+        let k = ranked.len()
+        while k > 0 {
+            k -= 1
+            let child = ranked[k].1
+            let cf = tree.nodes[child.to_u64()].frame
+            let cp = bsh.geometry.point(p.x - cf.origin.x + m.scroll.x, p.y - cf.origin.y + m.scroll.y)
+            match hit_node(tree, meta, child, cp) {
+                .Some(hit) => return .Some(hit),
+                .None => {}
+            }
+        }
+    }
+
+    if !(pe is .BoxNone) && area.in_slop {
+        return .Some(Hit {
+            node: id,
+            local: p,
+            inside: area.inside,
+            in_slop: area.in_slop,
+        })
+    }
+    .None
+}
+
+/// A point in root coordinates converted into `id`'s own box (frames and
+/// scroll offsets undone). `None` when `id` is not attached.
+pub fn point_in_node(
+    tree: bsh.render.Tree,
+    meta: InputMeta,
+    id: u32,
+    point: bsh.geometry.Point,
+) -> Option<bsh.geometry.Point> {
+    let chain = event_path(tree, id)
+    if chain.is_empty() {
+        return .None
+    }
+    let p = point
+    let i = chain.len() - 1
+    while i > 0 {
+        i -= 1
+        let child = chain[i]
+        let parent = chain[i + 1]
+        let cf = tree.nodes[child.to_u64()].frame
+        let sc = meta.node(parent).scroll
+        p = bsh.geometry.point(p.x - cf.origin.x + sc.x, p.y - cf.origin.y + sc.y)
+    }
+    .Some(p)
+}
+
+/// `id`'s bounds in root coordinates (frames and scroll offsets applied),
+/// ignoring transforms.
+pub fn bounds_in_root(
+    tree: bsh.render.Tree,
+    meta: InputMeta,
+    id: u32,
+) -> Option<bsh.geometry.Bounds> {
+    let chain = event_path(tree, id)
+    if chain.is_empty() {
+        return .None
+    }
+    let frame = tree.nodes[id.to_u64()].frame
+    let ox = frame.origin.x
+    let oy = frame.origin.y
+    let i: u64 = 1
+    while i < chain.len() {
+        let parent = chain[i]
+        if parent != ROOT {
+            let pf = tree.nodes[parent.to_u64()].frame
+            ox += pf.origin.x
+            oy += pf.origin.y
+        }
+        let sc = meta.node(parent).scroll
+        ox -= sc.x
+        oy -= sc.y
+        i += 1
+    }
+    .Some(bsh.geometry.bounds(bsh.geometry.point(ox, oy), frame.size))
+}
+
+// --- Event paths --------------------------------------------------------------------
+
+/// The phase an event listener runs in.
+@derive(Copy, Eq, Show)
+pub enum EventPhase { Capture, Bubble }
+
+/// A node visited in one phase of event dispatch.
+@derive(Copy, Eq, Show)
+pub struct Visit {
+    pub node: u32
+    pub phase: EventPhase
+}
+
+/// A listener registered for an event path.
+@derive(Copy, Eq, Show)
+pub struct Listener {
+    pub node: u32
+    pub capture: bool
+    pub bubble: bool
+    pub enabled: bool = true
+}
+
+/// The path from the root down to `target` (outermost first).
+pub fn capture_path(tree: bsh.render.Tree, target: u32) -> Vec<u32> {
+    let chain = event_path(tree, target)
+    let out: Vec<u32> = Vec.with_capacity(chain.len())
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        out.push(chain[i])
+    }
+    out
+}
+
+/// The path from `target` back to the root (innermost first).
+pub fn bubble_path(tree: bsh.render.Tree, target: u32) -> Vec<u32> {
+    event_path(tree, target)
+}
+
+/// Every phase visit in dispatch order: capture from the root down to the
+/// target, then bubble from the target back up to the root (the target is in
+/// both, as Native Shell's touch handlers are).
+pub fn event_visits(tree: bsh.render.Tree, target: u32) -> Vec<Visit> {
+    let chain = event_path(tree, target)
+    let out: Vec<Visit> = Vec.with_capacity(chain.len() * 2)
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        out.push(Visit { node: chain[i], phase: .Capture })
+    }
+    let j: u64 = 0
+    while j < chain.len() {
+        out.push(Visit { node: chain[j], phase: .Bubble })
+        j += 1
+    }
+    out
+}
+
+/// Routes an event to `listeners` on the live event path of `target`:
+/// capture listeners outside in, then bubble listeners inside out. Disabled
+/// listeners are skipped.
+pub fn route_event(
+    tree: bsh.render.Tree,
+    target: u32,
+    listeners: [Listener],
+) -> Vec<Visit> {
+    let chain = event_path(tree, target)
+    let out: Vec<Visit> = []
+    let pass: u64 = 0
+    while pass < 2 {
+        let capture = pass == 0
+        let step: u64 = 0
+        while step < chain.len() {
+            let node = if capture {
+                chain[chain.len() - 1 - step]
+            } else {
+                chain[step]
+            }
+            let l: u64 = 0
+            while l < listeners.len() {
+                let item = listeners[l]
+                if item.enabled && item.node == node {
+                    if capture && item.capture {
+                        out.push(Visit { node: node, phase: .Capture })
+                    } else if !capture && item.bubble {
+                        out.push(Visit { node: node, phase: .Bubble })
+                    }
+                }
+                l += 1
+            }
+            step += 1
+        }
+        pass += 1
+    }
+    out
+}
+
+// --- Presses ------------------------------------------------------------------------
+
+/// Whether `at` stays within Euclidean [`PRESS_SLOP`] of `start`.
+pub fn within_press_slop(start: bsh.geometry.Point, at: bsh.geometry.Point) -> bool {
+    let dx = at.x - start.x
+    let dy = at.y - start.y
+    dx * dx + dy * dy <= PRESS_SLOP * PRESS_SLOP
+}
+
+/// Whether a release at `local` (the pressed view's coordinates) is on a
+/// view of `size`, its hit `slop` and [`PRESS_RETENTION`] around them.
+pub fn released_inside(
+    local: bsh.geometry.Point,
+    size: bsh.geometry.Size,
+    slop: Insets,
+) -> bool {
+    let lx = local.x
+    let ly = local.y
+    let r = PRESS_RETENTION
+    lx >= -slop.left - r
+        && ly >= -slop.top - r
+        && lx <= size.width + slop.right + r
+        && ly <= size.height + slop.bottom + r
+}
+
+/// How long to hold a completed short press's `PRESSED` state after a
+/// pointer release `elapsed` milliseconds after the press began; `None` when
+/// the press lasted at least [`TAP_FEEDBACK`], was `cancelled` or must end
+/// `immediate`ly.
+pub fn tap_feedback_delay(elapsed: f64, cancelled: bool, immediate: bool) -> Option<f64> {
+    if cancelled || immediate {
+        return .None
+    }
+    let remain = TAP_FEEDBACK - elapsed
+    if remain > 0.0 { .Some(remain) } else { .None }
+}
+
+/// The press event kinds a press lifecycle emits.
+@derive(Copy, Eq, Show)
+pub enum EventKind { Press, LongPress, PressDown, PressUp }
+
+/// A press in progress on node `node`.
+@derive(Copy)
+pub struct Press {
+    /// The node that gets tap and press events.
+    pub node: u32
+    /// Its press listeners.
+    pub events: PressEvents
+    /// Milliseconds before a long press.
+    pub long_delay: f32
+    /// `onPressDown` was reported (or accepted to report later).
+    pub pressed: bool
+    /// `onLongPress` was reported: the release is no press.
+    pub long: bool
+    /// Distinguishes this press's timers from earlier presses.
+    pub generation: u64
+    /// Consecutive clicks (1 for a click, 2 for a double click).
+    pub clicks: u32
+    /// Inner view listening only to `onLongPress` while taps go to `node`.
+    pub long_node: Option<u32>
+    /// Cancelled by slop, pointer cancellation or removal.
+    pub cancelled: bool
+}
+
+/// A press of `node` listening to `events`, with `long_delay` (`None` is
+/// [`LONG_PRESS`]) and timer `generation`.
+pub fn Press.new(
+    node: u32,
+    events: PressEvents,
+    long_delay: Option<f32>,
+    generation: u64,
+) -> Press {
+    let delay = match long_delay {
+        .Some(value) => value,
+        .None => LONG_PRESS,
+    }
+    Press {
+        node: node,
+        events: events,
+        long_delay: delay,
+        pressed: false,
+        long: false,
+        generation: generation,
+        clicks: 1,
+        long_node: .None,
+        cancelled: false,
+    }
+}
+
+/// A copy of `press` with `clicks` (at least 1).
+pub fn Press.with_clicks(mut press: Press, clicks: u32) -> Press {
+    press.clicks = if clicks < 1 { 1 } else { clicks }
+    press
+}
+
+/// The node that gets an event of `kind`: the long-press-only inner view
+/// for `LongPress`, else [`Press.node`].
+pub fn Press.target(press: Press, kind: EventKind) -> u32 {
+    match (kind, press.long_node) {
+        (.LongPress, .Some(node)) => node,
+        _ => press.node,
+    }
+}
+
+/// The press goes in: `PressDown`, the first time, if it listens.
+pub fn Press.press_in(mut press: Press) -> Option<EventKind> {
+    if press.pressed {
+        return .None
+    }
+    press.pressed = true
+    if press.events.press_down { .Some(.PressDown) } else { .None }
+}
+
+/// Fires the long press when its delay elapsed: `LongPress` once, if the
+/// press is active, listens to it and has not fired it yet.
+pub fn Press.fire_long(mut press: Press) -> Option<EventKind> {
+    if press.pressed && !press.long && press.events.long_press {
+        press.long = true
+        .Some(.LongPress)
+    } else {
+        .None
+    }
+}
+
+/// The press ends: `PressUp`, then `Press` if `fire` (released inside) and
+/// it was no long press, those it listens to.
+pub fn Press.press_out(mut press: Press, fire: bool) -> Vec<EventKind> {
+    let was = press.pressed
+    press.pressed = false
+    let out: Vec<EventKind> = []
+    if was && press.events.press_up {
+        out.push(.PressUp)
+    }
+    if was && fire && !press.long && press.events.press {
+        out.push(.Press)
+    }
+    out
+}
+
+/// Cancels the press: marks it cancelled and ends it without a `Press`.
+pub fn Press.cancel(mut press: Press) -> Vec<EventKind> {
+    press.cancelled = true
+    press.press_out(false)
+}
+
+/// The press the views under the pointer start, innermost first. Disabled
+/// views and views without press listeners are skipped. When an inner view
+/// listens only to `onLongPress`, it stays the long-press target while the
+/// nearest enabled tap listener outside gets the press.
+pub fn pick_press(
+    tree: bsh.render.Tree,
+    meta: InputMeta,
+    chain: [u32],
+    generation: u64,
+) -> Option<Press> {
+    let long: Option<Press> = .None
+    let i: u64 = 0
+    while i < chain.len() {
+        let id = chain[i]
+        i += 1
+        if !alive(tree, id) {
+            continue
+        }
+        let m = meta.node(id)
+        if m.disabled {
+            continue
+        }
+        let events = events_for(tree, meta, id)
+        if !events.has_press() {
+            continue
+        }
+        if long.is_none() {
+            if events.has_tap() {
+                return .Some(Press.new(id, events, m.long_press_delay, generation))
+            }
+            long = .Some(Press.new(id, events, m.long_press_delay, generation))
+        } else {
+            if events.has_tap() {
+                let inner = match long {
+                    .Some(value) => value,
+                    .None => Press.new(id, events, m.long_press_delay, generation),
+                }
+                let outer_events = events
+                outer_events.long_press = true
+                let press = Press.new(
+                    id,
+                    outer_events,
+                    .Some(inner.long_delay),
+                    generation,
+                )
+                press.long_node = .Some(inner.node)
+                return .Some(press)
+            }
+        }
+    }
+    long
+}
+
+priv fn events_for(
+    tree: bsh.render.Tree,
+    meta: InputMeta,
+    id: u32,
+) -> PressEvents {
+    if !alive(tree, id) {
+        return PressEvents {}
+    }
+    let events = meta.node(id).events
+    if tree.nodes[id.to_u64()].on_press {
+        events.press = true
+    }
+    events
+}
+
+/// Counts consecutive taps on a node within time and distance.
+@derive(Copy)
+pub struct TapCounter {
+    priv has_last: bool = false
+    priv node: u32 = 0
+    priv start: bsh.geometry.Point = bsh.geometry.Point.zero()
+    priv time: f64 = 0.0
+    priv count: u32 = 0
+}
+
+/// A fresh counter with no previous tap.
+pub fn TapCounter.new() -> TapCounter {
+    TapCounter {}
+}
+
+/// Forgets the previous tap.
+pub fn TapCounter.reset(mut taps: TapCounter) {
+    taps.has_last = false
+    taps.node = 0
+    taps.time = 0.0
+    taps.count = 0
+}
+
+/// A finger went down on `node` at `start` at `time` (ms): the consecutive
+/// taps this is, one more than the last tap on the same node within
+/// `interval` ms and [`TAP_SLOP`] points. Every press uses the last tap up.
+pub fn TapCounter.press(
+    mut taps: TapCounter,
+    node: u32,
+    start: bsh.geometry.Point,
+    time: f64,
+    interval: f64,
+) -> u32 {
+    if !taps.has_last {
+        return 1
+    }
+    let last = taps
+    taps.has_last = false
+    let dx = start.x - last.start.x
+    let dy = start.y - last.start.y
+    let near = dx * dx + dy * dy <= TAP_SLOP * TAP_SLOP
+    let soon = time - last.time >= 0.0 && time - last.time <= interval
+    if last.node == node && near && soon {
+        if last.count >= 0xffff_fffeu32 { 0xffff_ffffu32 } else { last.count + 1 }
+    } else {
+        1
+    }
+}
+
+/// The press of `node` that went down at `start` at `time` (ms) ended as tap
+/// `count`: the next press counts on from it.
+pub fn TapCounter.tapped(
+    mut taps: TapCounter,
+    node: u32,
+    start: bsh.geometry.Point,
+    time: f64,
+    count: u32,
+) {
+    taps.has_last = true
+    taps.node = node
+    taps.start = start
+    taps.time = time
+    taps.count = count
+}
+
+// --- Pointer tracking ---------------------------------------------------------------
+
+/// One event produced by [`PointerTracker`].
+@derive(Copy, Eq, Show)
+pub struct Dispatched {
+    /// Event target (`long_node` for a `LongPress`, else the pressed node).
+    pub node: u32
+    /// The pressed view whose box defines `local`.
+    pub press: u32
+    pub kind: EventKind
+    /// Pointer position in the pressed view's coordinates.
+    pub local: bsh.geometry.Point
+    /// Pointer position in root coordinates.
+    pub page: bsh.geometry.Point
+    /// Consecutive click count.
+    pub clicks: u32
+}
+
+/// Hover changes between two root-to-target chains.
+pub struct HoverChanges {
+    /// Nodes left, inside out (innermost first).
+    pub left: Vec<u32>
+    /// Nodes entered, outside in (outermost first).
+    pub entered: Vec<u32>
+}
+
+/// Whether a node tracks hover or listens to mouse enter/leave/move.
+pub fn hoverable(meta: InputMeta, id: u32) -> bool {
+    meta.node(id).hoverable
+}
+
+/// The live chain of views under a pointer (innermost first), empty when
+/// nothing is hit.
+pub fn hover_path(
+    tree: bsh.render.Tree,
+    meta: InputMeta,
+    point: bsh.geometry.Point,
+) -> Vec<u32> {
+    match hit_test(tree, meta, point) {
+        .Some(hit) => event_path(tree, hit.node),
+        .None => []
+    }
+}
+
+/// The views under the mouse went from `old` to `new` (innermost first):
+/// those it left inside out and those it came over outside in.
+pub fn hover_changes(old: [u32], new: [u32]) -> HoverChanges {
+    let left: Vec<u32> = []
+    let i: u64 = 0
+    while i < old.len() {
+        if !slice_has(new, old[i]) {
+            left.push(old[i])
+        }
+        i += 1
+    }
+    let entered: Vec<u32> = []
+    let j = new.len()
+    while j > 0 {
+        j -= 1
+        if !slice_has(old, new[j]) {
+            entered.push(new[j])
+        }
+    }
+    HoverChanges { left: left, entered: entered }
+}
+
+priv fn slice_has(values: [u32], id: u32) -> bool {
+    let i: u64 = 0
+    while i < values.len() {
+        if values[i] == id {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// One pointer's gesture and press lifecycle over a scene tree.
+pub struct PointerTracker {
+    pub press: Option<Press> = .None
+    pub active: bool = false
+    pub start: bsh.geometry.Point = bsh.geometry.Point.zero()
+    pub last: bsh.geometry.Point = bsh.geometry.Point.zero()
+    pub down_time: f64 = 0.0
+    pub next_generation: u64 = 1
+    pub taps: TapCounter = TapCounter {}
+    pub click_interval: f64 = 400.0
+    pub hover: Vec<u32> = []
+}
+
+/// A fresh pointer tracker.
+pub fn PointerTracker.new() -> PointerTracker {
+    PointerTracker {}
+}
+
+/// Sets the double-click interval in milliseconds.
+pub fn PointerTracker.set_click_interval(mut tracker: PointerTracker, interval: f64) {
+    tracker.click_interval = interval
+}
+
+/// Whether a press is in progress.
+pub fn PointerTracker.is_active(tracker: PointerTracker) -> bool {
+    tracker.active
+}
+
+/// The node of the active press, if any.
+pub fn PointerTracker.pressed_node(tracker: PointerTracker) -> Option<u32> {
+    match tracker.press {
+        .Some(press) => .Some(press.node),
+        .None => .None,
+    }
+}
+
+/// When the active press's long-press timer is due, if it has one.
+pub fn PointerTracker.long_press_due(tracker: PointerTracker) -> Option<f64> {
+    match tracker.press {
+        .Some(press) => {
+            if tracker.active && press.pressed && !press.long && press.events.long_press {
+                .Some(tracker.down_time + press.long_delay.to_f64())
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn can_press_complete(
+    tree: bsh.render.Tree,
+    meta: InputMeta,
+    node: u32,
+) -> bool {
+    if !is_attached(tree, node) {
+        return false
+    }
+    let cur = node
+    let limit = tree.nodes.len() + 2
+    let steps: u64 = 0
+    while cur != 0 {
+        let idx = cur.to_u64()
+        let m = meta.node(cur)
+        if m.disabled || m.hidden {
+            return false
+        }
+        if tree.nodes[idx].style.display is .None {
+            return false
+        }
+        let pe = tree.nodes[idx].pointer_events
+        if pe is .None {
+            return false
+        }
+        if cur != node && pe is .BoxOnly {
+            return false
+        }
+        if cur == ROOT {
+            return true
+        }
+        if steps > limit {
+            return false
+        }
+        cur = tree.nodes[idx].parent
+    }
+    false
+}
+
+priv fn dispatch_press(
+    tree: bsh.render.Tree,
+    meta: InputMeta,
+    press: Press,
+    kind: EventKind,
+    page: bsh.geometry.Point,
+) -> Dispatched {
+    let target = press.target(kind)
+    let local = point_in_node(tree, meta, press.node, page) ?? bsh.geometry.Point.zero()
+    Dispatched {
+        node: target,
+        press: press.node,
+        kind: kind,
+        local: local,
+        page: page,
+        clicks: press.clicks,
+    }
+}
+
+/// A pointer went down at `at` (root coordinates) at `time` (ms).
+pub fn PointerTracker.down(
+    mut tracker: PointerTracker,
+    tree: bsh.render.Tree,
+    meta: InputMeta,
+    at: bsh.geometry.Point,
+    time: f64,
+) -> Vec<Dispatched> {
+    let out: Vec<Dispatched> = []
+    match tracker.press {
+        .Some(previous) => {
+            let old = previous
+            let kinds = old.cancel()
+            let i: u64 = 0
+            while i < kinds.len() {
+                out.push(dispatch_press(tree, meta, old, kinds[i], at))
+                i += 1
+            }
+        }
+        .None => {}
+    }
+    tracker.press = .None
+    tracker.active = false
+    tracker.last = at
+    let hit = match hit_test(tree, meta, at) {
+        .Some(value) => value,
+        .None => {
+            tracker.taps.reset()
+            return out
+        }
+    }
+    let chain = event_path(tree, hit.node)
+    if chain.is_empty() {
+        tracker.taps.reset()
+        return out
+    }
+    let generation = tracker.next_generation
+    tracker.next_generation += 1
+    let started = pick_press(tree, meta, chain.view_of(), generation)
+    let found = match started {
+        .Some(value) => value,
+        .None => {
+            tracker.taps.reset()
+            return out
+        }
+    }
+    let clicks = tracker.taps.press(found.node, at, time, tracker.click_interval)
+    let press = found.with_clicks(clicks)
+    let entering = press.press_in()
+    tracker.press = .Some(press)
+    tracker.active = true
+    tracker.start = at
+    tracker.down_time = time
+    match entering {
+        .Some(kind) => out.push(dispatch_press(tree, meta, press, kind, at)),
+        .None => {}
+    }
+    out
+}
+
+/// The pointer moved to `at` at `time` (ms). Moving beyond [`PRESS_SLOP`]
+/// irreversibly cancels the press; holding to the long-press delay fires
+/// `LongPress`; removing the target cancels too.
+pub fn PointerTracker.move_pointer(
+    mut tracker: PointerTracker,
+    tree: bsh.render.Tree,
+    meta: InputMeta,
+    at: bsh.geometry.Point,
+    time: f64,
+) -> Vec<Dispatched> {
+    let out: Vec<Dispatched> = []
+    tracker.last = at
+    let current = match tracker.press {
+        .Some(value) => value,
+        .None => return out,
+    }
+    if !tracker.active || !can_press_complete(tree, meta, current.node) {
+        let press = current
+        let kinds = press.cancel()
+        let i: u64 = 0
+        while i < kinds.len() {
+            out.push(dispatch_press(tree, meta, press, kinds[i], at))
+            i += 1
+        }
+        tracker.press = .None
+        tracker.active = false
+        return out
+    }
+    if !within_press_slop(tracker.start, at) {
+        let press = current
+        let kinds = press.cancel()
+        let i: u64 = 0
+        while i < kinds.len() {
+            out.push(dispatch_press(tree, meta, press, kinds[i], at))
+            i += 1
+        }
+        tracker.press = .None
+        tracker.active = false
+        return out
+    }
+    let press = current
+    match press.long_node {
+        .Some(inner) => {
+            if !is_attached(tree, inner) {
+                press.long_node = .None
+                press.events.long_press = false
+            }
+        }
+        .None => {}
+    }
+    if !press.long
+        && press.pressed
+        && press.events.long_press
+        && time - tracker.down_time >= press.long_delay.to_f64()
+    {
+        match press.fire_long() {
+            .Some(kind) => out.push(dispatch_press(tree, meta, press, kind, at)),
+            .None => {}
+        }
+    }
+    tracker.press = .Some(press)
+    out
+}
+
+/// Advances the active press's long-press timer without pointer movement.
+pub fn PointerTracker.tick(
+    mut tracker: PointerTracker,
+    tree: bsh.render.Tree,
+    meta: InputMeta,
+    now: f64,
+) -> Vec<Dispatched> {
+    let at = tracker.last
+    tracker.move_pointer(tree, meta, at, now)
+}
+
+/// The pointer lifted at `at` at `time` (ms): ends the press with `PressUp`,
+/// then `Press` when the release is inside the pressed view (its slop and
+/// retention, still within press slop) and no long press fired.
+pub fn PointerTracker.up(
+    mut tracker: PointerTracker,
+    tree: bsh.render.Tree,
+    meta: InputMeta,
+    at: bsh.geometry.Point,
+    time: f64,
+) -> Vec<Dispatched> {
+    let out: Vec<Dispatched> = []
+    tracker.last = at
+    let current = match tracker.press {
+        .Some(value) => value,
+        .None => return out,
+    }
+    let press = current
+    let can = can_press_complete(tree, meta, press.node)
+    let local = point_in_node(tree, meta, press.node, at)
+    let fire = false
+    match local {
+        .Some(value) => {
+            let m = meta.node(press.node)
+            let size = tree.nodes[press.node.to_u64()].frame.size
+            fire = can && within_press_slop(tracker.start, at) && released_inside(value, size, m.slop)
+        }
+        .None => fire = false,
+    }
+    let was_long = press.long
+    let clicks = press.clicks
+    let node = press.node
+    let kinds = press.press_out(fire)
+    let i: u64 = 0
+    while i < kinds.len() {
+        out.push(dispatch_press(tree, meta, press, kinds[i], at))
+        i += 1
+    }
+    if fire && !was_long {
+        tracker.taps.tapped(node, tracker.start, tracker.down_time, clicks)
+    }
+    tracker.press = .None
+    tracker.active = false
+    out
+}
+
+/// Cancels the active press at the last pointer position (slop exit,
+/// pointer cancel, window deactivation). Returns the `PressUp` it emits.
+pub fn PointerTracker.cancel(
+    mut tracker: PointerTracker,
+    tree: bsh.render.Tree,
+    meta: InputMeta,
+) -> Vec<Dispatched> {
+    let out: Vec<Dispatched> = []
+    match tracker.press {
+        .Some(current) => {
+            let press = current
+            let kinds = press.cancel()
+            let i: u64 = 0
+            while i < kinds.len() {
+                out.push(dispatch_press(tree, meta, press, kinds[i], tracker.last))
+                i += 1
+            }
+            tracker.press = .None
+            tracker.active = false
+        }
+        .None => {}
+    }
+    out
+}
+
+/// Cancels the press when its target (or an enclosing clip/pointer block)
+/// disappeared; drops stale long-press inner targets otherwise.
+pub fn PointerTracker.reconcile(
+    mut tracker: PointerTracker,
+    tree: bsh.render.Tree,
+    meta: InputMeta,
+) -> Vec<Dispatched> {
+    let out: Vec<Dispatched> = []
+    match tracker.press {
+        .Some(current) => {
+            if !tracker.active || !can_press_complete(tree, meta, current.node) {
+                let press = current
+                let kinds = press.cancel()
+                let i: u64 = 0
+                while i < kinds.len() {
+                    out.push(dispatch_press(tree, meta, press, kinds[i], tracker.last))
+                    i += 1
+                }
+                tracker.press = .None
+                tracker.active = false
+            } else {
+                let press = current
+                match press.long_node {
+                    .Some(inner) => {
+                        if !is_attached(tree, inner) {
+                            press.long_node = .None
+                            press.events.long_press = false
+                        }
+                    }
+                    .None => {}
+                }
+                tracker.press = .Some(press)
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+/// Updates the hovered path for a mouse move without a button, returning
+/// what was left and entered. GTK should filter these with [`hoverable`].
+pub fn PointerTracker.hover_at(
+    mut tracker: PointerTracker,
+    tree: bsh.render.Tree,
+    meta: InputMeta,
+    at: bsh.geometry.Point,
+) -> HoverChanges {
+    let old: Vec<u32> = std.mem.take(mut tracker.hover)
+    let next = hover_path(tree, meta, at)
+    let changes = hover_changes(old.view_of(), next.view_of())
+    tracker.hover = next
+    changes
+}
+
+/// Clears the hover path (the pointer left the window), returning the
+/// nodes it left inside out.
+pub fn PointerTracker.hover_leave(mut tracker: PointerTracker) -> Vec<u32> {
+    let old: Vec<u32> = std.mem.take(mut tracker.hover)
+    old
+}
+
+// --- Focus and keyboard -------------------------------------------------------------
+
+/// Whether `id`'s own node, ancestors and display allow it to show.
+pub fn shown(tree: bsh.render.Tree, meta: InputMeta, id: u32) -> bool {
+    if !is_attached(tree, id) {
+        return false
+    }
+    let cur = id
+    while cur != 0 {
+        let idx = cur.to_u64()
+        if meta.node(cur).hidden || tree.nodes[idx].style.display is .None {
+            return false
+        }
+        if cur == ROOT {
+            return true
+        }
+        cur = tree.nodes[idx].parent
+    }
+    false
+}
+
+/// Whether `id` or one of its ancestors is disabled.
+pub fn disabled(tree: bsh.render.Tree, meta: InputMeta, id: u32) -> bool {
+    if !is_attached(tree, id) {
+        return false
+    }
+    let cur = id
+    while cur != 0 {
+        if meta.node(cur).disabled {
+            return true
+        }
+        if cur == ROOT {
+            break
+        }
+        cur = tree.nodes[cur.to_u64()].parent
+    }
+    false
+}
+
+/// Whether `id` is currently a Tab stop: shown, enabled, and either an
+/// editable input, `focusable == Some(true)`, or (unset) a pressable view.
+/// `focusable == Some(false)` keeps any view out; inputs default to
+/// `NodeMeta.editable`.
+pub fn focus_stop(tree: bsh.render.Tree, meta: InputMeta, id: u32) -> bool {
+    if !shown(tree, meta, id) || disabled(tree, meta, id) {
+        return false
+    }
+    let idx = id.to_u64()
+    let m = meta.node(id)
+    if tree.nodes[idx].kind is .Input {
+        return match m.focusable {
+            .Some(value) => value,
+            .None => m.editable,
+        }
+    }
+    match m.focusable {
+        .Some(value) => value,
+        .None => tree.nodes[idx].on_press || m.events.press,
+    }
+}
+
+/// An alias of [`focus_stop`] matching the platform's "accepts key focus"
+/// question (shown, a stop and enabled in its own window).
+pub fn accepts_focus(tree: bsh.render.Tree, meta: InputMeta, id: u32) -> bool {
+    focus_stop(tree, meta, id)
+}
+
+/// Depth-first tree order of live attached nodes (ignores `z_index` and
+/// `display: none`; Tab order is tree order, not paint order).
+priv fn tree_order(tree: bsh.render.Tree) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if !alive(tree, ROOT) {
+        return out
+    }
+    let stack: Vec<u32> = []
+    stack.push(ROOT)
+    while stack.len() > 0 {
+        let top = stack.len() - 1
+        let id = stack[top]
+        stack.truncate(top)
+        out.push(id)
+        let count = tree.nodes[id.to_u64()].children.len()
+        let i = count
+        while i > 0 {
+            i -= 1
+            let child = tree.nodes[id.to_u64()].children[i]
+            if alive(tree, child) && tree.nodes[child.to_u64()].parent == id {
+                stack.push(child)
+            }
+        }
+    }
+    out
+}
+
+priv fn node_depth(tree: bsh.render.Tree, id: u32) -> u64 {
+    let depth: u64 = 0
+    let cur = id
+    let limit = tree.nodes.len() + 2
+    while cur != 0 && cur != ROOT {
+        depth += 1
+        if depth > limit {
+            break
+        }
+        cur = tree.nodes[cur.to_u64()].parent
+    }
+    depth
+}
+
+priv fn relocate_block(
+    tree: bsh.render.Tree,
+    meta: InputMeta,
+    move order: Vec<u32>,
+    node: u32,
+    after: u32,
+) -> Vec<u32> {
+    let start: Option<u64> = .None
+    let i: u64 = 0
+    while i < order.len() {
+        if order[i] == node {
+            start = .Some(i)
+            break
+        }
+        i += 1
+    }
+    let begin = match start {
+        .Some(value) => value,
+        .None => return order,
+    }
+    let d = node_depth(tree, node)
+    let end = begin + 1
+    while end < order.len() && node_depth(tree, order[end]) > d {
+        end += 1
+    }
+    let j = begin
+    while j < end {
+        if order[j] == after {
+            return order
+        }
+        j += 1
+    }
+    let block: Vec<u32> = []
+    let rest: Vec<u32> = []
+    let k: u64 = 0
+    while k < order.len() {
+        if k >= begin && k < end {
+            block.push(order[k])
+        } else {
+            rest.push(order[k])
+        }
+        k += 1
+    }
+    let target: Option<u64> = .None
+    let t: u64 = 0
+    while t < rest.len() {
+        if rest[t] == after {
+            target = .Some(t)
+            break
+        }
+        t += 1
+    }
+    let at = match target {
+        .Some(value) => value,
+        .None => return order,
+    }
+    // Insert after the target and after any overlays already placed after it.
+    let insert_at = at + 1
+    while insert_at < rest.len() {
+        let cand = rest[insert_at]
+        let follows = match meta.node(cand).tab_after {
+            .Some(value) => value == after,
+            .None => false,
+        }
+        if !follows {
+            break
+        }
+        let cd = node_depth(tree, cand)
+        insert_at += 1
+        while insert_at < rest.len() && node_depth(tree, rest[insert_at]) > cd {
+            insert_at += 1
+        }
+    }
+    let out: Vec<u32> = Vec.with_capacity(rest.len() + block.len())
+    let r: u64 = 0
+    while r < rest.len() {
+        if r == insert_at {
+            let b: u64 = 0
+            while b < block.len() {
+                out.push(block[b])
+                b += 1
+            }
+        }
+        out.push(rest[r])
+        r += 1
+    }
+    if insert_at >= rest.len() {
+        let b: u64 = 0
+        while b < block.len() {
+            out.push(block[b])
+            b += 1
+        }
+    }
+    out
+}
+
+/// The views under the root in Tab order: depth first, each before its
+/// children in tree order, except a shown overlay (`NodeMeta.tab_after`)
+/// goes right after the view it names and before that view's children.
+/// Overlays whose target is not met stay in their tree place.
+pub fn tab_order(tree: bsh.render.Tree, meta: InputMeta) -> Vec<u32> {
+    let base = tree_order(tree)
+    let specials: Vec<(u32, u32)> = []
+    let i: u64 = 0
+    while i < base.len() {
+        let id = base[i]
+        match meta.node(id).tab_after {
+            .Some(after) => specials.push((id, after)),
+            .None => {}
+        }
+        i += 1
+    }
+    let order = base
+    let s: u64 = 0
+    while s < specials.len() {
+        let pair = specials[s]
+        let next_order = relocate_block(tree, meta, move order, pair.0, pair.1)
+        order = next_order
+        s += 1
+    }
+    order
+}
+
+/// The Tab stops of the whole tree, in [`tab_order`] order.
+pub fn tab_stops(tree: bsh.render.Tree, meta: InputMeta) -> Vec<u32> {
+    let order = tab_order(tree, meta)
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < order.len() {
+        if focus_stop(tree, meta, order[i]) {
+            out.push(order[i])
+        }
+        i += 1
+    }
+    out
+}
+
+/// The Tab stops inside `scope` (a dialog's root, or `ROOT`/0 for the whole
+/// tree), in Tab order.
+pub fn scope_stops(tree: bsh.render.Tree, meta: InputMeta, scope: u32) -> Vec<u32> {
+    let target = if scope == 0 { ROOT } else { scope }
+    let stops = tab_stops(tree, meta)
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < stops.len() {
+        if within(tree, target, stops[i]) {
+            out.push(stops[i])
+        }
+        i += 1
+    }
+    out
+}
+
+/// The Tab stop index Tab (Shift + Tab with `back`) moves to among `n`
+/// stops from `current`: wraps with `wrap`, else leaves the ends (`None`).
+pub fn tab_stop_index(
+    current: Option<u64>,
+    n: u64,
+    back: bool,
+    wrap: bool,
+) -> Option<u64> {
+    if n == 0 {
+        return .None
+    }
+    match current {
+        .None => {
+            if back { .Some(n - 1) } else { .Some(0) }
+        }
+        .Some(i) => {
+            if back {
+                if i == 0 {
+                    if wrap { .Some(n - 1) } else { .None }
+                } else {
+                    .Some(i - 1)
+                }
+            } else if i + 1 == n {
+                if wrap { .Some(0) } else { .None }
+            } else {
+                .Some(i + 1)
+            }
+        }
+    }
+}
+
+/// The next Tab stop of `tree` from `current`: forward or backward, wrapping
+/// at the ends when `wrap`, inside `scope`. A `current` that is not a stop
+/// starts at the first (forward) or last (backward) stop.
+pub fn next_stop(
+    tree: bsh.render.Tree,
+    meta: InputMeta,
+    current: Option<u32>,
+    forward: bool,
+    wrap: bool,
+    scope: u32,
+) -> Option<u32> {
+    let stops = scope_stops(tree, meta, scope)
+    let at: Option<u64> = match current {
+        .None => .None,
+        .Some(id) => {
+            let found: Option<u64> = .None
+            let i: u64 = 0
+            while i < stops.len() {
+                if stops[i] == id {
+                    found = .Some(i)
+                    break
+                }
+                i += 1
+            }
+            found
+        }
+    }
+    match tab_stop_index(at, stops.len(), !forward, wrap) {
+        .Some(index) => .Some(stops[index]),
+        .None => .None,
+    }
+}
+
+/// The keyboard input modality the surface last received.
+@derive(Copy, Eq, Show)
+pub enum InputModality { Pointer, Keyboard }
+
+/// Keyboard focus state for one surface.
+@derive(Copy, Eq)
+pub struct FocusState {
+    /// The focused node, if any.
+    pub focused: Option<u32> = .None
+    /// Last input modality; `None` before any input.
+    pub modality: Option<InputModality> = .None
+    /// System keyboard-cues setting: `Some(false)` hides the focus ring
+    /// until a key, `Some(true)` always shows it, `None` follows focus moves.
+    pub keyboard_cues: Option<bool> = .None
+    /// Whether `focus-visible` currently shows for the focused node.
+    pub visible: bool = false
+}
+
+/// Empty focus state (nothing focused, no input yet).
+pub fn FocusState.new() -> FocusState {
+    FocusState {}
+}
+
+/// Whether the focus coming to `id` shows (`focus-visible`): an editable
+/// input always shows it, any view when keyboard cues are forced on, or
+/// when the keyboard (or an app focus after a key, or before any input unless
+/// cues are off) moved the focus.
+pub fn FocusState.focus_shows(
+    f: FocusState,
+    tree: bsh.render.Tree,
+    meta: InputMeta,
+    id: u32,
+) -> bool {
+    if !alive(tree, id) {
+        return false
+    }
+    let edits = tree.nodes[id.to_u64()].kind is .Input && meta.node(id).editable
+    if edits {
+        return true
+    }
+    let cues_on = match f.keyboard_cues {
+        .Some(value) => value,
+        .None => false,
+    }
+    if cues_on {
+        return true
+    }
+    match f.modality {
+        .Some(modality) => modality is .Keyboard,
+        .None => match f.keyboard_cues {
+            .Some(value) => value,
+            .None => true,
+        }
+    }
+}
+
+/// Updates the system keyboard-cues setting and recomputes the current
+/// focus's visibility. Returns whether visibility changed.
+pub fn FocusState.set_keyboard_cues(
+    mut f: FocusState,
+    tree: bsh.render.Tree,
+    meta: InputMeta,
+    cues: Option<bool>,
+) -> bool {
+    f.keyboard_cues = cues
+    let next = match f.focused {
+        .Some(id) => alive(tree, id) && f.focus_shows(tree, meta, id),
+        .None => false,
+    }
+    let changed = next != f.visible
+    f.visible = next
+    changed
+}
+
+/// Reports a key typed while the focus does not show makes it show, as
+/// browsers do. Returns whether visibility changed.
+pub fn FocusState.set_modality(mut f: FocusState, modality: InputModality) -> bool {
+    f.modality = .Some(modality)
+    let has_focus = match f.focused {
+        .Some(_) => true,
+        .None => false,
+    }
+    if modality is .Keyboard && has_focus && !f.visible {
+        f.visible = true
+        return true
+    }
+    false
+}
+
+/// Requests focus on `id`: only a shown, enabled stop takes it. Returns
+/// whether focus moved.
+pub fn FocusState.focus(
+    mut f: FocusState,
+    tree: bsh.render.Tree,
+    meta: InputMeta,
+    id: u32,
+) -> bool {
+    if !focus_stop(tree, meta, id) {
+        return false
+    }
+    if f.focused == .Some(id) {
+        return false
+    }
+    f.focused = .Some(id)
+    f.visible = f.focus_shows(tree, meta, id)
+    true
+}
+
+/// Clears focus, returning the node that had it.
+pub fn FocusState.blur(mut f: FocusState) -> Option<u32> {
+    let old = f.focused
+    f.focused = .None
+    f.visible = false
+    old
+}
+
+/// Clears focus only when `id` has it.
+pub fn FocusState.blur_node(mut f: FocusState, id: u32) -> Option<u32> {
+    if f.focused == .Some(id) {
+        return f.blur()
+    }
+    .None
+}
+
+/// Drops a focus that became stale, detached, hidden, disabled or
+/// non-focusable. Returns the blurred node when it cleared focus.
+pub fn FocusState.reconcile(
+    mut f: FocusState,
+    tree: bsh.render.Tree,
+    meta: InputMeta,
+) -> Option<u32> {
+    match f.focused {
+        .Some(id) => {
+            if !focus_stop(tree, meta, id) {
+                return f.blur()
+            }
+            .None
+        }
+        .None => {
+            f.visible = false
+            .None
+        }
+    }
+}
+
+/// Whether `id` currently holds focus.
+pub fn FocusState.is_focused(f: FocusState, id: u32) -> bool {
+    f.focused == .Some(id)
+}
+
+/// The focused node when the focus ring is visible.
+pub fn FocusState.visible_focus(f: FocusState) -> Option<u32> {
+    if f.visible { f.focused } else { .None }
+}
+
+/// The focused node and its attached ancestors up to the root (empty when
+/// nothing is focused or the focus is stale).
+pub fn FocusState.focus_path(f: FocusState, tree: bsh.render.Tree) -> Vec<u32> {
+    match f.focused {
+        .Some(id) => event_path(tree, id),
+        .None => [],
+    }
+}
+
+/// Whether `id` is the focused node or an ancestor of it (`focus-within`).
+pub fn FocusState.has_focus_within(f: FocusState, tree: bsh.render.Tree, id: u32) -> bool {
+    match f.focused {
+        .Some(target) => {
+            if !is_attached(tree, target) || !is_attached(tree, id) {
+                return false
+            }
+            let cur = target
+            while cur != 0 {
+                if cur == id {
+                    return true
+                }
+                if cur == ROOT {
+                    break
+                }
+                cur = tree.nodes[cur.to_u64()].parent
+            }
+            false
+        }
+        .None => false,
+    }
+}
+
+/// Moves focus to the next (`forward`) or previous Tab stop inside `scope`,
+/// wrapping when asked. Returns the newly focused node, or `None` when there
+/// is nowhere to move.
+pub fn FocusState.tab_next(
+    mut f: FocusState,
+    tree: bsh.render.Tree,
+    meta: InputMeta,
+    forward: bool,
+    wrap: bool,
+    scope: u32,
+) -> Option<u32> {
+    let stops = scope_stops(tree, meta, scope)
+    let at: Option<u64> = match f.focused {
+        .Some(id) => {
+            let found: Option<u64> = .None
+            let i: u64 = 0
+            while i < stops.len() {
+                if stops[i] == id {
+                    found = .Some(i)
+                    break
+                }
+                i += 1
+            }
+            found
+        }
+        .None => .None,
+    }
+    match tab_stop_index(at, stops.len(), !forward, wrap) {
+        .Some(index) => {
+            let next = stops[index]
+            let _ = f.focus(tree, meta, next)
+            return .Some(next)
+        }
+        .None => .None
+    }
+}
+
+/// Whether `id` or an ancestor is `focusable == Some(false)`: a press there
+/// leaves keyboard focus where it is.
+pub fn keeps_focus(tree: bsh.render.Tree, meta: InputMeta, id: u32) -> bool {
+    if !is_attached(tree, id) {
+        return false
+    }
+    let cur = id
+    while cur != 0 {
+        if meta.node(cur).focusable is .Some(false) {
+            return true
+        }
+        if cur == ROOT {
+            break
+        }
+        cur = tree.nodes[cur.to_u64()].parent
+    }
+    false
+}
+
+/// The stop a pointer press on `node` should focus (the node or its nearest
+/// ancestor that is a Tab stop), or `None` when the press is in a
+/// `focusable={false}` region or on no stop.
+pub fn press_focus(tree: bsh.render.Tree, meta: InputMeta, node: u32) -> Option<u32> {
+    if !is_attached(tree, node) {
+        return .None
+    }
+    let cur = node
+    while cur != 0 {
+        if meta.node(cur).focusable is .Some(false) {
+            return .None
+        }
+        if focus_stop(tree, meta, cur) {
+            return .Some(cur)
+        }
+        if cur == ROOT {
+            break
+        }
+        cur = tree.nodes[cur.to_u64()].parent
+    }
+    .None
+}
+
+/// How the keyboard focus reached a native component.
+@derive(Copy, Eq, Show)
+pub enum FocusDirection {
+    /// Tab reached it from the stop before: its first control.
+    Forward,
+    /// Shift + Tab reached it from the stop after: its last control.
+    Backward,
+    /// The app or a press gave it focus: its remembered or first control.
+    Programmatic,
+}
+
+/// A logical key used by focus activation checks.
+@derive(Copy, Eq, Show)
+pub enum Key { Enter, Space, F9, F10, Menu, Other }
+
+/// Modifier keys held for a key event.
+@derive(Copy, Eq, Show, std.Default)
+pub struct Modifiers {
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub shift: bool = false
+    pub cmd: bool = false
+}
+
+/// Whether a key down asks for the focused view's context menu: the Menu
+/// key or Shift+F10 with neither Control, Alt nor Command held.
+pub fn opens_context_menu(menu_key: bool, key: Option<Key>, modifiers: Modifiers) -> bool {
+    if modifiers.ctrl || modifiers.alt || modifiers.cmd {
+        return false
+    }
+    if menu_key {
+        return true
+    }
+    if !modifiers.shift {
+        return false
+    }
+    match key {
+        .Some(value) => value is .F10,
+        .None => false,
+    }
+}
+
+/// Whether a key down presses the focused control: Return/Enter or Space
+/// with no Control, Alt or Command held (Shift allowed).
+pub fn presses_focused_control(key: Key, modifiers: Modifiers) -> bool {
+    if modifiers.ctrl || modifiers.alt || modifiers.cmd {
+        return false
+    }
+    key is .Enter || key is .Space
+}

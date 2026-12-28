@@ -1,0 +1,240 @@
+namespace bsh.js
+
+test "each keeps row identity across reorders, duplicate keys and item updates" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        let nsh = Native.object(cx)
+        let rt = Native.object(cx)
+        cx.install_collection(nsh, rt)
+        let global = Native.global(cx)
+        Native.set(cx, global, "rt", rt)
+        Native.set(cx, global, "nsh", nsh)
+        assert Native.kind(cx, Native.get(cx, rt, "each")) == 4
+        assert Native.kind(cx, Native.get(cx, nsh, "For")) == 4
+        cx.eval("globalThis.initial = [{ id: 'a', v: 0 }, { id: 'a', v: 1 }, { id: 'b', v: 2 }]")?
+        let initial = Native.get(cx, global, "initial")
+        let source = cx.signal(initial, UNDEFINED)
+        Native.set(cx, global, "source", source)
+        cx.eval(r#"
+            const rt = globalThis.rt;
+            const rows = rt.each(globalThis.source, (item, index) => ({ item, index }), (x) => x.id);
+            const first = rows();
+            if (first.length !== 3) throw new Error('expected three rows');
+            const a0 = first[0], a1 = first[1], b = first[2];
+            if (a0.item().v !== 0 || a1.item().v !== 1 || b.item().v !== 2) {
+                throw new Error('initial items');
+            }
+            if (a0.index() !== 0 || a1.index() !== 1 || b.index() !== 2) {
+                throw new Error('initial indices');
+            }
+            globalThis.source.set([
+                { id: 'a', v: 10 }, { id: 'b', v: 20 }, { id: 'a', v: 30 },
+            ]);
+            const reordered = rows();
+            if (reordered === first) throw new Error('reorder should replace the row array');
+            if (reordered[0] !== a0 || reordered[1] !== b || reordered[2] !== a1) {
+                throw new Error('duplicate keys should reuse rows in order');
+            }
+            if (reordered[0].item().v !== 10 || reordered[1].item().v !== 20
+                || reordered[2].item().v !== 30) {
+                throw new Error('reordered items');
+            }
+            if (reordered[0].index() !== 0 || reordered[1].index() !== 1
+                || reordered[2].index() !== 2) {
+                throw new Error('reordered indices');
+            }
+            globalThis.source.set([
+                { id: 'a', v: 11 }, { id: 'b', v: 21 }, { id: 'a', v: 31 },
+            ]);
+            const updated = rows();
+            if (updated !== reordered) throw new Error('same order should keep the row array');
+            if (updated[0] !== a0 || updated[1] !== b || updated[2] !== a1) {
+                throw new Error('item update should keep rows');
+            }
+            if (updated[0].item().v !== 11 || updated[1].item().v !== 21
+                || updated[2].item().v !== 31) {
+                throw new Error('item signals after update');
+            }
+            globalThis.source.set([{ id: 'a', v: 99 }, { id: 'a', v: 100 }]);
+            const removed = rows();
+            if (removed.length !== 2 || removed[0] !== a0 || removed[1] !== a1) {
+                throw new Error('removed rows should keep surviving duplicates');
+            }
+            if (removed[0].index() !== 0 || removed[1].index() !== 1) {
+                throw new Error('indices after removal');
+            }
+        "#)?
+    }
+}
+
+test "each index keys update rows and throwing key callbacks recover" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        let nsh = Native.object(cx)
+        let rt = Native.object(cx)
+        cx.install_collection(nsh, rt)
+        let global = Native.global(cx)
+        Native.set(cx, global, "rt", rt)
+        cx.eval("globalThis.indexItems = ['a', 'b']")?
+        let index_initial = Native.get(cx, global, "indexItems")
+        let index_source = cx.signal(index_initial, UNDEFINED)
+        Native.set(cx, global, "indexSource", index_source)
+        cx.eval("globalThis.failItems = [{ id: 'a', v: 1 }, { id: 'b', v: 2 }]")?
+        let fail_initial = Native.get(cx, global, "failItems")
+        let fail_source = cx.signal(fail_initial, UNDEFINED)
+        Native.set(cx, global, "failSource", fail_source)
+        cx.eval(r#"
+            const rt = globalThis.rt;
+            const indexRows = rt.each(
+                globalThis.indexSource,
+                (item, index) => ({ item, index }),
+                'index',
+            );
+            const first = indexRows();
+            const r0 = first[0], r1 = first[1];
+            if (r0.item() !== 'a' || r1.item() !== 'b') throw new Error('index items');
+            globalThis.indexSource.set(['x', 'y', 'z']);
+            const next = indexRows();
+            if (next.length !== 3) throw new Error('index length');
+            if (next[0] !== r0 || next[1] !== r1) throw new Error('index rows keep identity');
+            if (next[0].item() !== 'x' || next[1].item() !== 'y') throw new Error('index items update');
+            if (next[2].item() !== 'z' || next[2].index() !== 2) throw new Error('index append');
+
+            const failRows = rt.each(
+                globalThis.failSource,
+                (item, index) => ({ item, index }),
+                (x) => {
+                    if (x.id === 'bad') throw new Error('bad key');
+                    return x.id;
+                },
+            );
+            const prefix = failRows()[0];
+            let threw = false;
+            try {
+                globalThis.failSource.set([{ id: 'a', v: 2 }, { id: 'bad', v: 3 }]);
+            } catch (error) {
+                threw = error.message === 'bad key';
+            }
+            if (!threw) throw new Error('key callback should throw');
+            const survived = failRows();
+            if (survived.length !== 1 || survived[0] !== prefix) {
+                throw new Error('prefix row should survive a key failure');
+            }
+            if (survived[0].item().v !== 2) throw new Error('prefix item update before failure');
+            globalThis.failSource.set([{ id: 'a', v: 4 }]);
+            const recovered = failRows();
+            if (recovered.length !== 1 || recovered[0] !== prefix
+                || recovered[0].item().v !== 4) {
+                throw new Error('recovery with the surviving prefix');
+            }
+            globalThis.failSource.set([{ id: 'a', v: 5 }, { id: 'c', v: 6 }]);
+            const appended = failRows();
+            if (appended.length !== 2 || appended[0] !== prefix) {
+                throw new Error('recovery should append new rows');
+            }
+            if (appended[1].item().v !== 6 || appended[1].index() !== 1) {
+                throw new Error('appended row state');
+            }
+        "#)?
+    }
+}
+
+test "removing a row disposes its owner and nested collections" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        let nsh = Native.object(cx)
+        let rt = Native.object(cx)
+        cx.install_collection(nsh, rt)
+        let global = Native.global(cx)
+        Native.set(cx, global, "rt", rt)
+        cx.eval("globalThis.outerItems = ['a', 'b']")?
+        let initial = Native.get(cx, global, "outerItems")
+        let source = cx.signal(initial, UNDEFINED)
+        Native.set(cx, global, "outerSource", source)
+        cx.eval(r#"
+            const rt = globalThis.rt;
+            const outer = rt.each(globalThis.outerSource, (item, index) => {
+                const inner = rt.each(() => [1, 2], (value, position) => ({
+                    value: value(),
+                    position: position(),
+                }));
+                return { item, inner };
+            });
+            const rows = outer();
+            if (rows.length !== 2) throw new Error('outer rows');
+            const innerA = rows[0].inner;
+            const innerB = rows[1].inner;
+            if (innerA().length !== 2 || innerB().length !== 2) throw new Error('inner rows');
+            globalThis.outerSource.set(['b']);
+            const after = outer();
+            if (after.length !== 1 || after[0] !== rows[1]) throw new Error('kept outer row');
+            if (innerA().length !== 0) throw new Error('removed row should dispose its inner list');
+            if (innerB().length !== 2) throw new Error('kept row should keep its inner list');
+        "#)?
+    }
+}
+
+test "cond follows truthiness, returns fallback and disposes the previous branch" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        let nsh = Native.object(cx)
+        let rt = Native.object(cx)
+        cx.install_collection(nsh, rt)
+        let global = Native.global(cx)
+        Native.set(cx, global, "rt", rt)
+        let when_source = cx.signal(cx.flag(true), UNDEFINED)
+        Native.set(cx, global, "whenSource", when_source)
+        cx.eval(r#"
+            const rt = globalThis.rt;
+            let thenRuns = 0;
+            let elseRuns = 0;
+            const view = rt.cond(globalThis.whenSource, () => {
+                thenRuns++;
+                const inner = rt.each(() => ['t'], (value) => ({ value: value() }));
+                return { side: 'then', inner };
+            }, () => {
+                elseRuns++;
+                return { side: 'else' };
+            });
+            const first = view();
+            if (first.side !== 'then' || thenRuns !== 1 || elseRuns !== 0) {
+                throw new Error('initial then branch');
+            }
+            if (first.inner().length !== 1) throw new Error('branch inner list');
+            const inner = first.inner;
+            globalThis.whenSource.set(2);
+            const kept = view();
+            if (kept !== first || thenRuns !== 1) {
+                throw new Error('truthy value change should keep the branch');
+            }
+            globalThis.whenSource.set(0);
+            const fallback = view();
+            if (fallback.side !== 'else' || elseRuns !== 1) {
+                throw new Error('else fallback');
+            }
+            if (inner().length !== 0) {
+                throw new Error('switching branches should dispose the previous owner');
+            }
+            globalThis.whenSource.set(3);
+            const again = view();
+            if (again.side !== 'then' || thenRuns !== 2) throw new Error('then branch again');
+            if (again === first) throw new Error('new branch owner should render anew');
+            const plain = rt.cond(globalThis.whenSource, () => 'yes');
+            if (plain() !== 'yes') throw new Error('plain then');
+            globalThis.whenSource.set(0);
+            if (plain() !== undefined) throw new Error('missing else should be undefined');
+        "#)?
+    }
+}

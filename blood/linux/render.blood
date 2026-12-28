@@ -1,0 +1,533 @@
+/// Pure snapshot, style, text-span and press-routing logic for the GTK host.
+/// Nothing here touches GTK or QuickJS, so it runs on the worker or in tests.
+namespace bsh.linux
+
+pub struct RenderStyle {
+    pub display: bsh.render.Display
+    pub wrap: bsh.render.Wrap
+    pub font: bsh.render.Font
+    pub paint: bsh.render.Paint
+}
+
+pub struct RenderRun {
+    pub start: u64
+    pub end: u64
+    pub font: bsh.render.Font
+}
+
+pub struct RenderNode {
+    pub id: u32
+    pub kind: bsh.render.Kind
+    pub parent: u32
+    pub children: Vec<u32>
+    pub frame: bsh.geometry.Bounds
+    pub style: RenderStyle
+    pub pointer_events: bsh.render.PointerEvents
+    pub on_press: bool
+    pub content: str
+    pub runs: Vec<RenderRun>
+    pub max_lines: u32
+}
+
+pub struct Snapshot {
+    pub nodes: Vec<RenderNode>
+    pub root: u32
+    pub viewport: bsh.geometry.Size
+}
+
+priv fn empty_font() -> bsh.render.Font {
+    bsh.render.Font {}
+}
+
+priv fn pick_f32(base: Option<f32>, over: Option<f32>) -> Option<f32> {
+    match over {
+        .Some(v) => .Some(v)
+        .None => base
+    }
+}
+
+priv fn pick_u32(base: Option<u32>, over: Option<u32>) -> Option<u32> {
+    match over {
+        .Some(v) => .Some(v)
+        .None => base
+    }
+}
+
+priv fn pick_color(base: Option<bsh.color.Hsla>, over: Option<bsh.color.Hsla>) -> Option<bsh.color.Hsla> {
+    match over {
+        .Some(v) => .Some(v)
+        .None => base
+    }
+}
+
+priv fn pick_bool(base: Option<bool>, over: Option<bool>) -> Option<bool> {
+    match over {
+        .Some(v) => .Some(v)
+        .None => base
+    }
+}
+
+priv fn pick_align(base: Option<bsh.render.TextAlign>, over: Option<bsh.render.TextAlign>) -> Option<bsh.render.TextAlign> {
+    match over {
+        .Some(v) => .Some(v)
+        .None => base
+    }
+}
+
+/// Merge explicit span attributes over the enclosing effective font.
+pub fn merge_font(base: bsh.render.Font, over: bsh.render.Font) -> bsh.render.Font {
+    bsh.render.Font {
+        size: pick_f32(base.size, over.size)
+        weight: pick_u32(base.weight, over.weight)
+        color: pick_color(base.color, over.color)
+        line_height: pick_f32(base.line_height, over.line_height)
+        line_height_multiple: pick_f32(base.line_height_multiple, over.line_height_multiple)
+        letter_spacing: pick_f32(base.letter_spacing, over.letter_spacing)
+        italic: pick_bool(base.italic, over.italic)
+        align: pick_align(base.align, over.align)
+    }
+}
+
+/// Build a channel-friendly snapshot from a renderer tree. Node ids stay the
+/// tree slot ids so a host keeps the same native widget across batches. Only
+/// live nodes reachable from root are included, in preorder (parents before
+/// descendants), so disposal can free descendants before their containers.
+pub fn snapshot_tree(tree: bsh.render.Tree, viewport: bsh.geometry.Size) -> Snapshot {
+    let count = tree.nodes.len()
+    let fonts: Vec<Option<bsh.render.Font>> = Vec.with_capacity(count)
+    for _ in 0..count { fonts.push(.None) }
+    let included: Vec<bool> = Vec.filled<bool>(count, false)
+    let parent_out: Vec<u32> = Vec.filled<u32>(count, 0u32)
+    let order: Vec<u32> = []
+    let stack: Vec<(u32, u32)> = []
+    if count > 1u64 && tree.nodes[1].live {
+        stack.push((1u32, 0u32))
+    }
+    while stack.try_pop() is .Some(entry) {
+        let (id, native_parent) = entry
+        let idx = id.to_u64()
+        if idx >= count || !tree.nodes[idx].live { continue }
+        let n = tree.nodes[idx]
+        let base = if n.parent > 0u32 && n.parent.to_u64() < count {
+            match fonts[n.parent.to_u64()] {
+                .Some(f) => f
+                .None => empty_font()
+            }
+        } else {
+            empty_font()
+        }
+        let effective = merge_font(base, n.style.font)
+        fonts[idx] = .Some(effective)
+
+        // Literal nodes and nested Text nodes are folded into their outer
+        // Text label by the renderer; only native views get GTK widgets.
+        let native = true
+        if id != 1u32 {
+            if n.kind is .Literal {
+                native = false
+            } else if n.kind is .Text && n.parent != 0u32 && n.parent.to_u64() < count {
+                let parent_node = tree.nodes[n.parent.to_u64()]
+                if parent_node.live && parent_node.kind is .Text {
+                    native = false
+                }
+            }
+        }
+        let next_parent = native_parent
+        if native {
+            included[idx] = true
+            parent_out[idx] = native_parent
+            order.push(id)
+            next_parent = id
+        }
+        let ci = n.children.len()
+        while ci > 0u64 {
+            ci -= 1u64
+            let child = n.children[ci]
+            stack.push((child, next_parent))
+        }
+    }
+
+    let nodes: Vec<RenderNode> = Vec.with_capacity(order.len())
+    for id in order {
+        let idx = id.to_u64()
+        let n = tree.nodes[idx]
+        let effective = match fonts[idx] {
+            .Some(f) => f
+            .None => empty_font()
+        }
+        let content = ""
+        let runs: Vec<RenderRun> = []
+        if n.spans.len() > 0u64 {
+            for span in n.spans {
+                let start = content.len()
+                content.push(span.text)
+                let end = content.len()
+                runs.push(RenderRun { start, end, font: span.font })
+            }
+        } else {
+            content.push(n.content)
+        }
+
+        let children: Vec<u32> = Vec.with_capacity(n.children.len())
+        for child in n.children {
+            let ci = child.to_u64()
+            if ci < count && included[ci] && parent_out[ci] == id {
+                children.push(child)
+            }
+        }
+
+        nodes.push(RenderNode {
+            id
+            kind: n.kind
+            parent: parent_out[idx]
+            children: move children
+            frame: n.frame
+            style: RenderStyle {
+                display: n.style.display
+                wrap: n.style.wrap
+                font: effective
+                paint: n.style.paint
+            }
+            pointer_events: n.pointer_events
+            on_press: n.on_press
+            content: move content
+            runs: move runs
+            max_lines: n.max_lines
+        })
+    }
+    Snapshot { nodes: move nodes, root: 1u32, viewport }
+}
+
+/// Index in `snapshot.nodes` of the node with stable id `id`, if live.
+pub fn find_node(snapshot: Snapshot, id: u32) -> Option<u32> {
+    for i in 0..snapshot.nodes.len() {
+        if snapshot.nodes[i].id == id { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+priv fn find_index(snapshot: Snapshot, id: u32) -> Option<u32> {
+    find_node(snapshot, id)
+}
+
+pub fn node_clips(node: RenderNode) -> bool {
+    if node.style.paint.clip { return true }
+    match node.kind {
+        .Scroll | .Image | .Input => true
+        _ => false
+    }
+}
+
+priv fn hit_node(snapshot: Snapshot, id: u32, x: f32, y: f32) -> u32 {
+    let idx = match find_index(snapshot, id) {
+        .Some(i) => i
+        .None => return 0u32
+    }
+    let node = snapshot.nodes[idx.to_u64()]
+    if node.style.display is .None { return 0u32 }
+    let pe = node.pointer_events
+    if pe is .None { return 0u32 }
+    let inside = x >= 0.0 && y >= 0.0
+        && x < node.frame.size.width && y < node.frame.size.height
+    if node_clips(node) && !inside { return 0u32 }
+    if !(pe is .BoxOnly) {
+        let i = node.children.len()
+        while i > 0u64 {
+            i -= 1u64
+            let child_id = node.children[i]
+            match find_index(snapshot, child_id) {
+                .Some(ci) => {
+                    let child = snapshot.nodes[ci.to_u64()]
+                    let child_x = x - child.frame.origin.x
+                    let child_y = y - child.frame.origin.y
+                    let hit = hit_node(snapshot, child_id, child_x, child_y)
+                    if hit != 0u32 { return hit }
+                }
+                .None => {}
+            }
+        }
+    }
+    if node.on_press && !(pe is .BoxNone) && inside { return node.id }
+    0u32
+}
+
+/// Innermost pressable node under a root-local point, or 0 for no target.
+pub fn hit_test_press(snapshot: Snapshot, x: f32, y: f32) -> u32 {
+    hit_node(snapshot, snapshot.root, x, y)
+}
+
+pub fn node_class(prefix: str, id: u32) -> str {
+    "$prefix-n$id"
+}
+
+pub fn css_num(value: f32) -> str {
+    if !std.f32.is_finite(value) { return "0" }
+    if value == 0.0 { return "0" }
+    let raw = std.text.fmt_f32_fixed(value, 3)
+    let bytes: [u8] = raw
+    let end = raw.len()
+    while end > 0u64 && bytes[end - 1u64] == '0' { end -= 1u64 }
+    if end > 0u64 && bytes[end - 1u64] == '.' { end -= 1u64 }
+    if end == 0u64 { return "0" }
+    let out = ""
+    out.push(raw[0..end])
+    out
+}
+
+pub fn css_color(c: bsh.color.Hsla) -> str {
+    let rgb = c.to_rgb24()
+    let r = (rgb >> 16u32) & 0xffu32
+    let g = (rgb >> 8u32) & 0xffu32
+    let b = rgb & 0xffu32
+    let a = std.f32.clamp(c.a, 0.0, 1.0)
+    "rgba($r, $g, $b, ${css_num(a)})"
+}
+
+pub fn node_style_css(node: RenderNode, class_name: str) -> str {
+    let css = ".$class_name {"
+    let paint = node.style.paint
+    match paint.background {
+        .Some(c) => {
+            css.push(" background-color: ")
+            css.push(css_color(c))
+            css.push(";")
+        }
+        .None => {}
+    }
+    if paint.radius.value > 0.0 {
+        css.push(" border-radius: ")
+        css.push(css_num(paint.radius.value))
+        css.push("px;")
+    }
+    if paint.border_width.value > 0.0 {
+        match paint.border_color {
+            .Some(c) => {
+                css.push(" border: ")
+                css.push(css_num(paint.border_width.value))
+                css.push("px solid ")
+                css.push(css_color(c))
+                css.push(";")
+            }
+            .None => {}
+        }
+    }
+    if paint.opacity < 1.0 {
+        css.push(" opacity: ")
+        css.push(css_num(std.f32.clamp(paint.opacity, 0.0, 1.0)))
+        css.push(";")
+    }
+    if node.style.display is .None {
+        css.push(" min-width: 0; min-height: 0;")
+    }
+    css.push(" }\n")
+    css
+}
+
+pub fn snapshot_css(snapshot: Snapshot, prefix: str) -> str {
+    let css = ""
+    for node in snapshot.nodes {
+        let class_name = node_class(prefix, node.id)
+        css.push(node_style_css(node, class_name))
+    }
+    css
+}
+
+priv fn font_size(font: bsh.render.Font) -> f32 {
+    match font.size {
+        .Some(v) => if std.f32.is_finite(v) && v > 0.0 { v } else { 16.0 }
+        .None => 16.0
+    }
+}
+
+priv fn font_weight(font: bsh.render.Font) -> u32 {
+    match font.weight {
+        .Some(w) => std.num.min(std.num.max(w, 1u32), 1000u32)
+        .None => 400u32
+    }
+}
+
+priv fn font_color(font: bsh.render.Font) -> bsh.color.Hsla {
+    match font.color {
+        .Some(c) => c
+        .None => bsh.color.black()
+    }
+}
+
+pub fn pack_hsla(c: bsh.color.Hsla) -> u32 {
+    let rgb = c.to_rgb24()
+    let a = std.f32.round(std.f32.clamp(c.a, 0.0, 1.0) * 255.0).to_u32()
+    (rgb << 8u32) | a
+}
+
+pub fn align_code(align: Option<bsh.render.TextAlign>) -> u32 {
+    match align {
+        .Some(v) => match v {
+            .Center => 1u32
+            .Right => 2u32
+            .Justify => 3u32
+            .Left => 0u32
+        }
+        .None => 0u32
+    }
+}
+
+priv fn run_style(font: bsh.render.Font, start: u64, end: u64) -> SpanStyle {
+    let fixed = match font.line_height {
+        .Some(v) => v
+        .None => 0.0
+    }
+    let multiple = match font.line_height_multiple {
+        .Some(v) => v
+        .None => 0.0
+    }
+    SpanStyle {
+        start: start.to_u32()
+        end: end.to_u32()
+        color: pack_hsla(font_color(font))
+        flags: 0u32
+        size: font_size(font)
+        weight: font_weight(font)
+        italic: match font.italic { .Some(true) => 1u32, _ => 0u32 }
+        letter_spacing: match font.letter_spacing { .Some(v) => v, .None => 0.0 }
+        line_height: fixed
+        line_height_multiple: multiple
+    }
+}
+
+/// Resolved Pango runs for one text node. The bytes are the node content.
+pub fn label_runs(node: RenderNode) -> Vec<SpanStyle> {
+    let out: Vec<SpanStyle> = []
+    if node.content.len() == 0u64 { return out }
+    if node.runs.len() > 0u64 {
+        for run in node.runs {
+            let font = merge_font(node.style.font, run.font)
+            let start = std.num.min(run.start, node.content.len())
+            let end = std.num.min(run.end, node.content.len())
+            if end > start { out.push(run_style(font, start, end)) }
+        }
+    } else {
+        out.push(run_style(node.style.font, 0u64, node.content.len()))
+    }
+    out
+}
+
+test "snapshot keeps stable ids, frames, style and inherited font spans" {
+    let tree = bsh.render.Tree.new()
+    let parent_font = bsh.render.Font { size: .Some(18.0), color: .Some(bsh.color.white()) }
+    tree.nodes[1].children.push(2u32)
+    tree.nodes.push(bsh.render.Node {
+        kind: .View
+        parent: 1u32
+        frame: bsh.geometry.bounds(bsh.geometry.point(10.0, 12.0), bsh.geometry.size(80.0, 40.0))
+        style: bsh.render.Style {
+            font: parent_font
+            paint: bsh.render.Paint {
+                background: .Some(bsh.color.hsl(210.0, 20.0, 95.0))
+                radius: bsh.geometry.px(12.0)
+            }
+        }
+        on_press: true
+    })
+    // A live but detached node is not reachable from root and gets no widget.
+    tree.nodes.push(bsh.render.Node { kind: .View })
+    let snapshot = snapshot_tree(tree, bsh.geometry.size(320.0, 200.0))
+    assert snapshot.nodes.len() == 2u64
+    assert snapshot.nodes[1].id == 2u32 && snapshot.nodes[1].parent == 1u32
+    assert snapshot.nodes[1].frame.origin.x == 10.0 && snapshot.nodes[1].frame.size.width == 80.0
+    assert snapshot.nodes[1].style.font.size == .Some(18.0)
+    assert snapshot.nodes[1].style.font.color == .Some(bsh.color.white())
+    let css = snapshot_css(snapshot, "bsh-s1")
+    assert css.contains(".bsh-s1-n2")
+    assert css.contains("background-color:")
+    assert css.contains("border-radius: 12px;")
+}
+
+test "press hit testing picks the innermost pressable view and skips clipping and disabled targets" {
+    let root_children: Vec<u32> = []
+    root_children.push(2u32)
+    let button_children: Vec<u32> = []
+    button_children.push(3u32)
+    let root = RenderNode {
+        id: 1u32
+        kind: .Root
+        parent: 0u32
+        children: move root_children
+        frame: bsh.geometry.bounds(bsh.geometry.point(0.0, 0.0), bsh.geometry.size(200.0, 100.0))
+        style: RenderStyle { display: .Flex, wrap: .NoWrap, font: empty_font(), paint: bsh.render.Paint {} }
+        pointer_events: .Auto
+        on_press: false
+        content: ""
+        runs: []
+        max_lines: 0u32
+    }
+    let button = RenderNode {
+        id: 2u32
+        kind: .View
+        parent: 1u32
+        children: move button_children
+        frame: bsh.geometry.bounds(bsh.geometry.point(10.0, 20.0), bsh.geometry.size(80.0, 40.0))
+        style: RenderStyle { display: .Flex, wrap: .NoWrap, font: empty_font(), paint: bsh.render.Paint {} }
+        pointer_events: .Auto
+        on_press: true
+        content: ""
+        runs: []
+        max_lines: 0u32
+    }
+    let label = RenderNode {
+        id: 3u32
+        kind: .Text
+        parent: 2u32
+        children: []
+        frame: bsh.geometry.bounds(bsh.geometry.point(4.0, 6.0), bsh.geometry.size(40.0, 20.0))
+        style: RenderStyle { display: .Flex, wrap: .NoWrap, font: empty_font(), paint: bsh.render.Paint {} }
+        pointer_events: .Auto
+        on_press: false
+        content: "+1"
+        runs: []
+        max_lines: 0u32
+    }
+    let nodes: Vec<RenderNode> = []
+    nodes.push(root)
+    nodes.push(button)
+    nodes.push(label)
+    let snapshot = Snapshot { nodes: move nodes, root: 1u32, viewport: bsh.geometry.size(200.0, 100.0) }
+    assert hit_test_press(snapshot, 20.0, 30.0) == 2u32
+    assert hit_test_press(snapshot, 190.0, 90.0) == 0u32
+}
+
+test "resolved label runs inherit the node font and override per span" {
+    let base = bsh.render.Font {
+        size: .Some(16.0)
+        weight: .Some(400u32)
+        color: .Some(bsh.color.hsl(0.0, 0.0, 10.0))
+    }
+    let span_font = bsh.render.Font { weight: .Some(700u32), color: .Some(bsh.color.red()) }
+    let runs_in: Vec<RenderRun> = []
+    runs_in.push(RenderRun { start: 6u64, end: 11u64, font: span_font })
+    let node = RenderNode {
+        id: 2u32
+        kind: .Text
+        parent: 1u32
+        children: []
+        frame: bsh.geometry.bounds(bsh.geometry.point(0.0, 0.0), bsh.geometry.size(100.0, 20.0))
+        style: RenderStyle { display: .Flex, wrap: .NoWrap, font: base, paint: bsh.render.Paint {} }
+        pointer_events: .Auto
+        on_press: false
+        content: "hello world"
+        runs: move runs_in
+        max_lines: 0u32
+    }
+    let runs = label_runs(node)
+    assert runs.len() == 1u64
+    assert runs[0].start == 6u32 && runs[0].end == 11u32
+    assert runs[0].size == 16.0 && runs[0].weight == 700u32
+    assert runs[0].color == 0xff00_00ffu32
+}
+
+test "css numbers and colors are stable and escape nothing" {
+    assert css_num(12.0) == "12"
+    assert css_num(0.5) == "0.5"
+    assert css_num(-0.0) == "0"
+    assert pack_hsla(bsh.color.rgba(0x1122_3344u32).to_hsla()) == 0x1122_3344u32
+    assert css_color(bsh.color.rgb(0x010203).to_hsla()) == "rgba(1, 2, 3, 1)"
+}

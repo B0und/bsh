@@ -1,0 +1,19 @@
+Package {
+    name: "bsh.package"
+    caps: []
+    test_caps: []
+    ffi: Ffi {
+        symbols: [
+            "sodium_init",
+            "randombytes_buf",
+            "crypto_sign_seed_keypair",
+            "crypto_sign_detached",
+            "crypto_sign_verify_detached",
+            "crypto_hash_sha256",
+            "crypto_core_ed25519_is_valid_point",
+        ]
+        common: Link {
+            libs: ["sodium"]
+        }
+    }
+}

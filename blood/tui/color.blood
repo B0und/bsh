@@ -1,0 +1,216 @@
+/// Terminal colors, color depths and RGB quantization ported from
+/// `crates/nsh-platform-tui/src/palette.rs` and its `convert` helpers.
+///
+/// The terminal's own colors are `Color::Reset` (the user's theme); app
+/// colors are converted to the terminal's depth. True color keeps RGB, 256
+/// colors picks the nearest xterm cube or gray-ramp entry, 16 colors picks
+/// the nearest of the standard palette, and monochrome resets every color.
+namespace bsh.tui
+
+/// An 8-bit RGB triple.
+@derive(Copy, Eq, Show, std.Default)
+pub struct Rgb {
+    /// Red channel.
+    pub r: u8 = 0
+    /// Green channel.
+    pub g: u8 = 0
+    /// Blue channel.
+    pub b: u8 = 0
+}
+
+/// An RGB triple from its channels.
+pub fn Rgb.new(r: u8, g: u8, b: u8) -> Rgb {
+    Rgb { r: r, g: g, b: b }
+}
+
+/// How many colors a terminal can show.
+@derive(Copy, Eq, Show, std.Default)
+pub enum ColorDepth {
+    /// 24-bit RGB (`COLORTERM=truecolor`).
+    @std.Default(default) TrueColor
+    /// The xterm 256-color palette.
+    Ansi256
+    /// The 16 named standard colors.
+    Ansi16
+    /// No colors (`NO_COLOR`): only attributes carry meaning.
+    Monochrome
+}
+
+/// One terminal cell color: reset, 24-bit RGB, a 256-color index or one of
+/// the 16 named colors.
+@derive(Copy, Eq, Show, std.Default)
+pub enum Color {
+    /// The terminal's default color for this slot.
+    @std.Default(default) Reset
+    /// True color.
+    Rgb { r: u8, g: u8, b: u8 }
+    /// An xterm 256-color palette index.
+    Indexed(u8)
+    /// Standard black.
+    Black
+    /// Standard red.
+    Red
+    /// Standard green.
+    Green
+    /// Standard yellow.
+    Yellow
+    /// Standard blue.
+    Blue
+    /// Standard magenta.
+    Magenta
+    /// Standard cyan.
+    Cyan
+    /// Standard gray (light gray).
+    Gray
+    /// Bright black (dark gray).
+    DarkGray
+    /// Bright red.
+    LightRed
+    /// Bright green.
+    LightGreen
+    /// Bright yellow.
+    LightYellow
+    /// Bright blue.
+    LightBlue
+    /// Bright magenta.
+    LightMagenta
+    /// Bright cyan.
+    LightCyan
+    /// Bright white.
+    White
+}
+
+/// Converts an RGB triple to the closest color `depth` can show, matching
+/// the terminal palette's `convert`.
+pub fn Color.from_rgb(rgb: Rgb, depth: ColorDepth) -> Color {
+    match depth {
+        .Ansi256 => .Indexed(tui_nearest_256(rgb))
+        .Ansi16 => tui_nearest_16(rgb)
+        .Monochrome => .Reset
+        .TrueColor => .Rgb { r: rgb.r, g: rgb.g, b: rgb.b }
+    }
+}
+
+/// Converts a packed `0xRRGGBB` word to an RGB triple.
+pub fn Rgb.from_rgb24(value: u32) -> Rgb {
+    Rgb {
+        r: ((value >> 16u32) & 0xffu32).to_u8(),
+        g: ((value >> 8u32) & 0xffu32).to_u8(),
+        b: (value & 0xffu32).to_u8(),
+    }
+}
+
+/// Converts an `Hsla` (alpha ignored) at the terminal's depth.
+pub fn Color.from_hsla(value: bsh.color.Hsla, depth: ColorDepth) -> Color {
+    Color.from_rgb(Rgb.from_rgb24(value.to_rgb24()), depth)
+}
+
+/// The xterm 6 × 6 × 6 color cube levels.
+priv const TUI_CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255]
+
+/// The xterm default values of the 16 standard colors, in palette order.
+priv const TUI_STANDARD_RGB: [Rgb; 16] = [
+    Rgb { r: 0, g: 0, b: 0 },
+    Rgb { r: 205, g: 0, b: 0 },
+    Rgb { r: 0, g: 205, b: 0 },
+    Rgb { r: 205, g: 205, b: 0 },
+    Rgb { r: 0, g: 0, b: 238 },
+    Rgb { r: 205, g: 0, b: 205 },
+    Rgb { r: 0, g: 205, b: 205 },
+    Rgb { r: 229, g: 229, b: 229 },
+    Rgb { r: 127, g: 127, b: 127 },
+    Rgb { r: 255, g: 0, b: 0 },
+    Rgb { r: 0, g: 255, b: 0 },
+    Rgb { r: 255, g: 255, b: 0 },
+    Rgb { r: 92, g: 92, b: 255 },
+    Rgb { r: 255, g: 0, b: 255 },
+    Rgb { r: 0, g: 255, b: 255 },
+    Rgb { r: 255, g: 255, b: 255 },
+]
+
+/// The named colors matching `TUI_STANDARD_RGB` slot by slot.
+priv const TUI_STANDARD_COLORS: [Color; 16] = [
+    Color.Black,
+    Color.Red,
+    Color.Green,
+    Color.Yellow,
+    Color.Blue,
+    Color.Magenta,
+    Color.Cyan,
+    Color.Gray,
+    Color.DarkGray,
+    Color.LightRed,
+    Color.LightGreen,
+    Color.LightYellow,
+    Color.LightBlue,
+    Color.LightMagenta,
+    Color.LightCyan,
+    Color.White,
+]
+
+/// The nearest cube level for one channel, lower level on a tie.
+priv fn tui_cube_level(channel: u8) -> u8 {
+    if channel <= 47u8 {
+        0u8
+    } else if channel <= 115u8 {
+        1u8
+    } else {
+        ((channel - 116u8) / 40u8) + 2u8
+    }
+}
+
+/// The nearest xterm 256-color palette entry above the 16 themable ones:
+/// the color cube (16–231) or the gray ramp (232–255), matching
+/// `palette::nearest_256`.
+priv fn tui_nearest_256(rgb: Rgb) -> u8 {
+    let r = tui_cube_level(rgb.r)
+    let g = tui_cube_level(rgb.g)
+    let b = tui_cube_level(rgb.b)
+    let cube = Rgb {
+        r: TUI_CUBE[r.to_u64()],
+        g: TUI_CUBE[g.to_u64()],
+        b: TUI_CUBE[b.to_u64()],
+    }
+    let average: u32 = (rgb.r.to_u32() + rgb.g.to_u32() + rgb.b.to_u32()) / 3u32
+    let below: u32 = if average > 3u32 { average - 3u32 } else { 0u32 }
+    let step32: u32 = below / 10u32
+    let step: u32 = if step32 > 23u32 { 23u32 } else { step32 }
+    let gray_value: u8 = (8u32 + 10u32 * step).to_u8()
+    let gray = Rgb { r: gray_value, g: gray_value, b: gray_value }
+    if tui_distance(rgb, gray) < tui_distance(rgb, cube) {
+        (232u32 + step).to_u8()
+    } else {
+        (16u32 + 36u32 * r.to_u32() + 6u32 * g.to_u32() + b.to_u32()).to_u8()
+    }
+}
+
+/// The nearest of the 16 standard colors, keeping the first minimum like
+/// Rust's `min_by_key`.
+priv fn tui_nearest_16(rgb: Rgb) -> Color {
+    let best: Color = .Reset
+    let best_distance: u32 = 0u32
+    let have = false
+    let i = 0u64
+    while i < TUI_STANDARD_RGB.len() {
+        let d = tui_distance(rgb, TUI_STANDARD_RGB[i])
+        if !have || d < best_distance {
+            have = true
+            best_distance = d
+            best = TUI_STANDARD_COLORS[i]
+        }
+        i += 1u64
+    }
+    best
+}
+
+/// The "redmean" weighted squared distance from `palette::distance`.
+priv fn tui_distance(a: Rgb, b: Rgb) -> u32 {
+    let mean: i32 = (a.r.to_i32() + b.r.to_i32()) / 2
+    let dr: i32 = a.r.to_i32() - b.r.to_i32()
+    let dg: i32 = a.g.to_i32() - b.g.to_i32()
+    let db: i32 = a.b.to_i32() - b.b.to_i32()
+    let red: u32 = (((512 + mean) * dr * dr) >> 8).to_u32()
+    let green: u32 = (4 * dg * dg).to_u32()
+    let blue: u32 = (((767 - mean) * db * db) >> 8).to_u32()
+    red + green + blue
+}

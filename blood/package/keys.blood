@@ -1,0 +1,379 @@
+/// Ed25519 keys and the framed SHA-256 signatures used by NSH packages,
+/// certificates and revocation lists (`nsh_package::keys`).
+namespace bsh.package
+
+/// Why a key could not be decoded or created.
+@derive(Copy, Eq, Show)
+pub enum KeyError {
+    /// Input was not canonical padded standard base64.
+    InvalidBase64 { at: u64 }
+    /// Decoded key material was not 32 bytes.
+    WrongLength { found: u64 }
+    /// 32 bytes did not encode a valid Ed25519 public key.
+    InvalidPublicKey
+    /// A libsodium operation failed.
+    NativeFailure { code: i32 }
+}
+
+/// Narrow libsodium Ed25519 and SHA-256 bindings.
+///
+/// Raw operations stay private so callers can only cross the C boundary
+/// through the validated wrappers below. The package must link libsodium and
+/// allow these exact symbols in `ffi.symbols`:
+/// `sodium_init`, `randombytes_buf`, `crypto_sign_seed_keypair`,
+/// `crypto_sign_detached`, `crypto_sign_verify_detached`,
+/// `crypto_hash_sha256`, `crypto_core_ed25519_is_valid_point`.
+pub shareable extern service Sodium {
+    priv fn init() -> i32 = "sodium_init";
+    priv fn random(@ptr mut out: [u8], len: std.ffi.CSize) = "randombytes_buf";
+    priv fn seed_keypair(
+        @ptr mut public_key: [u8],
+        @ptr mut secret_key: [u8],
+        @ptr seed: [u8],
+    ) -> i32 = "crypto_sign_seed_keypair";
+    priv fn sign_detached(
+        @ptr mut signature: [u8],
+        @ptr mut signature_len: [u64],
+        message: [u8],
+        @ptr secret_key: [u8],
+    ) -> i32 = "crypto_sign_detached";
+    priv fn verify_detached(
+        @ptr signature: [u8],
+        message: [u8],
+        @ptr public_key: [u8],
+    ) -> i32 = "crypto_sign_verify_detached";
+    priv fn hash_sha256(@ptr mut out: [u8], message: [u8]) -> i32 = "crypto_hash_sha256";
+    priv fn ed25519_is_valid_point(@ptr public_key: [u8]) -> i32 = "crypto_core_ed25519_is_valid_point";
+}
+
+/// A verifying Ed25519 public key and its derived key id.
+@derive(Copy, Eq)
+pub struct PublicKey {
+    priv bytes: [u8; 32]
+    priv id_bytes: [u8; 8]
+}
+
+/// A signing key (an Ed25519 seed) and its derived public key.
+///
+/// Kept out of `Show` secrets: formatting prints only `SecretKey(<id>)`.
+pub struct SecretKey {
+    priv seed: [u8; 32]
+    priv public_key: PublicKey
+}
+
+impl std.Show for SecretKey {
+    fn show(x: Self, mut s: str) {
+        s.push("SecretKey(")
+        s.push(x.public().id())
+        s.push(")")
+    }
+}
+
+/// Lowercase hex for `bytes`.
+pub fn hex(bytes: [u8]) -> str {
+    std.enc.hex_str(bytes)
+}
+
+/// SHA-256 through libsodium.
+pub fn sha256(bytes: [u8]) -> [u8; 32] needs { Sodium } {
+    let rc = Sodium.init()
+    assert rc >= 0i32
+    let out: [u8; 32] = [0u8; 32]
+    let hash_rc = Sodium.hash_sha256(mut out, bytes)
+    assert hash_rc == 0i32
+    out
+}
+
+priv fn ensure_ready() needs { Sodium } fails { KeyError } {
+    let rc = Sodium.init()
+    if rc < 0i32 {
+        fail KeyError.NativeFailure { code: rc }
+    }
+}
+
+priv fn decode32(b64: str) -> [u8; 32] fails { KeyError } {
+    let trimmed: str = b64.trim()
+    let bytes: Vec<u8> = try {
+        std.enc.base64_decode_vec(trimmed, std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { at } => fail KeyError.InvalidBase64 { at }
+    }
+    defer bytes.zeroize()
+    if bytes.len() != 32u64 {
+        fail KeyError.WrongLength { found: bytes.len() }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        out[i] = bytes[i]
+    }
+    out
+}
+
+priv fn public_from_validated(bytes: [u8; 32]) -> PublicKey needs { Sodium } {
+    let digest: [u8; 32] = sha256(bytes)
+    let id_bytes: [u8; 8] = [0u8; 8]
+    for i in 0..8u64 {
+        id_bytes[i] = digest[i]
+    }
+    PublicKey { bytes, id_bytes }
+}
+
+priv fn derive_from_seed(seed: [u8; 32]) -> PublicKey needs { Sodium } fails { KeyError } {
+    let public_bytes: [u8; 32] = [0u8; 32]
+    let secret_key: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut secret_key)
+    let rc = Sodium.seed_keypair(mut public_bytes, mut secret_key, seed)
+    if rc != 0i32 {
+        fail KeyError.NativeFailure { code: rc }
+    }
+    public_from_validated(public_bytes)
+}
+
+/// `context \0 SHA-256(message)`, from the message's SHA-256: what is actually signed.
+priv fn framed(context: str, digest: [u8; 32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(context.len() + 33u64)
+    out.push_str(context)
+    out.push(0u8)
+    out.push_bytes(digest)
+    out
+}
+
+/// A fresh random Ed25519 key.
+pub fn SecretKey.generate() -> SecretKey needs { Sodium } fails { KeyError } {
+    ensure_ready()?
+    let seed: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut seed)
+    Sodium.random(mut seed, std.ffi.CSize.from_u64(32u64))
+    let public_key: PublicKey = derive_from_seed(seed)?
+    SecretKey { seed, public_key }
+}
+
+/// Reads the base64 form written by [[SecretKey.to_base64]].
+pub fn SecretKey.from_base64(b64: str) -> SecretKey needs { Sodium } fails { KeyError } {
+    ensure_ready()?
+    let seed: [u8; 32] = decode32(b64)?
+    defer std.mem.volatile_zero(mut seed)
+    let public_key: PublicKey = derive_from_seed(seed)?
+    SecretKey { seed, public_key }
+}
+
+/// The seed as base64.
+pub fn SecretKey.to_base64(key: SecretKey) -> str {
+    std.enc.base64_str(key.seed, std.enc.Base64.Standard)
+}
+
+/// Its public key.
+pub fn SecretKey.public(key: SecretKey) -> PublicKey {
+    key.public_key
+}
+
+/// Signs `message` in `context` (each kind of signed data has its own,
+/// so a signature over one is never valid as another).
+pub fn SecretKey.sign(key: SecretKey, context: str, message: [u8]) -> [u8; 64] needs { Sodium } {
+    key.sign_digest(context, sha256(message))
+}
+
+/// [[SecretKey.sign]] of a message whose SHA-256 is `digest`.
+pub fn SecretKey.sign_digest(key: SecretKey, context: str, digest: [u8; 32]) -> [u8; 64] needs { Sodium } {
+    let init_rc = Sodium.init()
+    assert init_rc >= 0i32
+    let seed: [u8; 32] = key.seed
+    defer std.mem.volatile_zero(mut seed)
+    let public_bytes: [u8; 32] = [0u8; 32]
+    let secret_key: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut secret_key)
+    let key_rc = Sodium.seed_keypair(mut public_bytes, mut secret_key, seed)
+    assert key_rc == 0i32
+    let message = framed(context, digest)
+    let signature: [u8; 64] = [0u8; 64]
+    let signature_len: [u64; 1] = [0u64; 1]
+    let sign_rc = Sodium.sign_detached(mut signature, mut signature_len, message.view_of(), secret_key)
+    assert sign_rc == 0i32
+    assert signature_len[0] == 64u64
+    signature
+}
+
+/// Reads the base64 form written by [[PublicKey.to_base64]] and checks
+/// that it is a valid Ed25519 public key.
+pub fn PublicKey.from_base64(b64: str) -> PublicKey needs { Sodium } fails { KeyError } {
+    ensure_ready()?
+    let bytes: [u8; 32] = decode32(b64)?
+    if Sodium.ed25519_is_valid_point(bytes) != 1i32 {
+        fail KeyError.InvalidPublicKey
+    }
+    public_from_validated(bytes)
+}
+
+/// The key as base64.
+pub fn PublicKey.to_base64(key: PublicKey) -> str {
+    std.enc.base64_str(key.bytes, std.enc.Base64.Standard)
+}
+
+/// Its id: the first 8 bytes of its SHA-256, in hex. Derived, so ids
+/// cannot collide by mistake or be misattributed.
+pub fn PublicKey.id(key: PublicKey) -> str {
+    hex(key.id_bytes)
+}
+
+/// Verifies `signature` over `message` in `context`.
+pub fn PublicKey.verify(key: PublicKey, context: str, message: [u8], signature: [u8]) -> bool needs { Sodium } {
+    key.verify_digest(context, sha256(message), signature)
+}
+
+/// [[PublicKey.verify]] of a message whose SHA-256 is `digest`: a
+/// message hashed in parts, which is never in memory as one slice.
+pub fn PublicKey.verify_digest(
+    key: PublicKey,
+    context: str,
+    digest: [u8; 32],
+    signature: [u8],
+) -> bool needs { Sodium } {
+    if signature.len() != 64u64 {
+        return false
+    }
+    let rc = Sodium.init()
+    if rc < 0i32 {
+        return false
+    }
+    let message = framed(context, digest)
+    let public_bytes: [u8; 32] = key.bytes
+    Sodium.verify_detached(signature, message.view_of(), public_bytes) == 0i32
+}
+
+priv const RFC8032_SEED_B64: str = "nWGxne/9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A="
+priv const RFC8032_PUBLIC_B64: str = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
+priv const FIXTURE_ROOT_B64: str = "gVHdradyitRHnmkHO7nw46Me9nU6zdN9C+ZD6a31OQg="
+
+priv fn secret_error(b64: str) -> KeyError needs { Sodium } {
+    try {
+        let _ = SecretKey.from_base64(b64)?
+        KeyError.NativeFailure { code: 0 }
+    } catch {
+        e => e
+    }
+}
+
+priv fn public_error(b64: str) -> KeyError needs { Sodium } {
+    try {
+        let _ = PublicKey.from_base64(b64)?
+        KeyError.NativeFailure { code: 0 }
+    } catch {
+        e => e
+    }
+}
+
+test "sha256 and hex match FIPS vectors through libsodium" {
+    provide { Sodium } {
+        assert hex(sha256(b"")) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        assert hex(sha256(b"abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert hex(sha256(b"hello")) == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        let all: Vec<u8> = Vec.with_capacity(256u64)
+        for i in 0..256u64 {
+            all.push(i.to_u8())
+        }
+        assert hex(sha256(all)) == "40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880"
+        assert hex(b"") == ""
+        assert hex(b"\x00\x0a\x10\xff") == "000a10ff"
+    }
+}
+
+test "key base64 round-trips, derived ids match Rust, and Show hides secret bytes" {
+    provide { Sodium } {
+        let key = SecretKey.from_base64(RFC8032_SEED_B64)?
+        assert key.to_base64() == RFC8032_SEED_B64
+        assert key.public().to_base64() == RFC8032_PUBLIC_B64
+        assert key.public().id() == "21fe31dfa154a261"
+        let public = PublicKey.from_base64(RFC8032_PUBLIC_B64)?
+        assert public == key.public()
+        assert public.to_base64() == RFC8032_PUBLIC_B64
+        assert public.id() == key.public().id()
+
+        // ASCII whitespace around the base64 is trimmed like Rust's str::trim.
+        let spaced = SecretKey.from_base64("\n  nWGxne/9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A= \r\n")?
+        assert spaced.public() == key.public()
+        let spaced_public = PublicKey.from_base64("\t11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=\n")?
+        assert spaced_public == public
+
+        // A root key written by an older Rust release still parses and derives the same id.
+        let fixture = PublicKey.from_base64(FIXTURE_ROOT_B64)?
+        assert fixture.id() == "471d2efc0d9666d6"
+        assert fixture.to_base64() == FIXTURE_ROOT_B64
+
+        let cloned = key.clone()
+        assert cloned.public() == key.public()
+        let shown: str = std.text.show(key)
+        assert shown == "SecretKey(21fe31dfa154a261)"
+        assert !shown.contains("nWGxne")
+
+        let generated = SecretKey.generate()?
+        assert generated.public().id().len() == 16u64
+        let parsed = SecretKey.from_base64(generated.to_base64())?
+        assert parsed.public() == generated.public()
+        let sig = generated.sign("test-context", b"payload")
+        assert generated.public().verify("test-context", b"payload", sig)
+        assert !generated.public().verify("other-context", b"payload", sig)
+    }
+}
+
+test "signatures match framed Ed25519 vectors and reject cross-context reuse" {
+    provide { Sodium } {
+        let key = SecretKey.from_base64(RFC8032_SEED_B64)?
+        let public = key.public()
+        let digest = sha256(b"hello")
+        assert hex(digest) == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+
+        let cert_sig = key.sign("nsh-certificate-v1", b"hello")
+        assert hex(cert_sig) == "8d1202ce7da19d31bc7d6567e29d829856d5bfb38c834a39ce78d1fc35c722679e8914d28bf2033c04bd67a49556ffcd171c19e8273c49a718774648a65cb80f"
+        assert key.sign_digest("nsh-certificate-v1", digest) == cert_sig
+        assert public.verify("nsh-certificate-v1", b"hello", cert_sig)
+        assert public.verify_digest("nsh-certificate-v1", digest, cert_sig)
+        assert !public.verify("nsh-package-v2", b"hello", cert_sig)
+        assert !public.verify_digest("nsh-package-v2", digest, cert_sig)
+        assert !public.verify("nsh-certificate-v1", b"hellp", cert_sig)
+
+        let pkg_sig = key.sign("nsh-package-v2", b"")
+        assert hex(pkg_sig) == "202767d741791c21a816ac3af5200b1c1a5e5ea2d6dfba8e42e1b4362e2d2d1a2722e730b7ecc8b5aa5c9f394384595511c90e5f12edddcbec6eb0b3bcb19705"
+        assert key.sign_digest("nsh-package-v2", sha256(b"")) == pkg_sig
+        assert public.verify("nsh-package-v2", b"", pkg_sig)
+        assert public.verify_digest("nsh-package-v2", sha256(b""), pkg_sig)
+
+        let context_sig = key.sign_digest("context", sha256(b"abc"))
+        assert hex(context_sig) == "1c649e856cc42a89f9594cc4ec910d06dbe9bf03d28bdf5a5c070ab1f195f6db2abb942aa84d939acb183e1e51599d98d60afb6e00dfa41fd9a00b6c82984607"
+        assert public.verify_digest("context", sha256(b"abc"), context_sig)
+
+        let bad_sig: [u8; 64] = cert_sig
+        bad_sig[0] = bad_sig[0] ^ 1u8
+        assert !public.verify_digest("nsh-certificate-v1", digest, bad_sig)
+
+        let other_key = SecretKey.generate()?
+        assert !other_key.public().verify("nsh-certificate-v1", b"hello", cert_sig)
+    }
+}
+
+test "malformed keys and signatures fail recoverably without trapping" {
+    provide { Sodium } {
+        assert secret_error("not base64!") is .InvalidBase64 { .. }
+        assert public_error("not base64!") is .InvalidBase64 { .. }
+        assert secret_error("YWJj") is .WrongLength { found: 3 }
+        assert public_error("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA") is .WrongLength { found: 33 }
+        assert secret_error("nWGxne/9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2B=") is .InvalidBase64 { .. }
+
+        // Valid base64 of 32 bytes that is not a valid Ed25519 point.
+        assert public_error("AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=") is .InvalidPublicKey
+        assert public_error("//////////////////////////////////////////8=") is .InvalidPublicKey
+
+        // Inputs still work after earlier malformed decodes.
+        let key = SecretKey.from_base64(RFC8032_SEED_B64)?
+        let public = key.public()
+        let sig = key.sign("nsh-package-v2", b"")
+        assert public.verify("nsh-package-v2", b"", sig)
+
+        // 63/65/0-byte signatures are rejected before crossing the C ABI.
+        let short_sig: [u8; 63] = [0u8; 63]
+        let long_sig: [u8; 65] = [0u8; 65]
+        assert !public.verify_digest("nsh-package-v2", sha256(b""), short_sig)
+        assert !public.verify_digest("nsh-package-v2", sha256(b""), long_sig)
+        assert !public.verify_digest("nsh-package-v2", sha256(b""), b"")
+        assert public.verify_digest("nsh-package-v2", sha256(b""), sig)
+    }
+}

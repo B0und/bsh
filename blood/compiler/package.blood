@@ -1,0 +1,17 @@
+Package {
+    name: "bsh.compiler"
+    caps: [.Process]
+    test_caps: [.Process, .Fs, .Env]
+    ffi: Ffi {
+        symbols: ["bsh_parse_*"]
+        common: Link {
+            c_sources: [
+                "parser.c",
+                ".nsh/tree-sitter-0.25.10/src/lib.c",
+                ".nsh/tree-sitter-javascript-0.25.0/src/parser.c",
+                ".nsh/tree-sitter-javascript-0.25.0/src/scanner.c"
+            ]
+            include_dirs: [".nsh/tree-sitter-0.25.10/include", ".nsh/tree-sitter-0.25.10/src"]
+        }
+    }
+}

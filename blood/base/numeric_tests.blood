@@ -1,0 +1,953 @@
+/// Behavioral tests for `bsh.base.numeric`, based on the Rust cases in
+/// `crates/nsh-base/src/numeric.rs` and the base control tests.
+namespace bsh.base.numeric_tests
+
+priv fn linear(min: f64, max: f64, step: f64) -> bsh.base.numeric.Range {
+    bsh.base.numeric.Range.new(min, max, step, bsh.base.numeric.Scale.Linear)
+}
+
+priv fn log_range(min: f64, max: f64, step: f64) -> bsh.base.numeric.Range {
+    bsh.base.numeric.Range.new(min, max, step, bsh.base.numeric.Scale.Logarithmic)
+}
+
+priv fn near(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) < 1e-9
+}
+
+priv fn step_up(text: str, step: f64, min: Option<f64>, max: Option<f64>) -> Option<str> {
+    bsh.base.numeric.step_text(text, true, step, min, max)
+}
+
+priv fn step_down(text: str, step: f64, min: Option<f64>, max: Option<f64>) -> Option<str> {
+    bsh.base.numeric.step_text(text, false, step, min, max)
+}
+
+priv fn single(v: f64) -> bsh.base.numeric.SliderValue {
+    bsh.base.numeric.SliderValue.Single(v)
+}
+
+priv fn range(a: f64, b: f64) -> bsh.base.numeric.SliderValue {
+    bsh.base.numeric.SliderValue.Range(a, b)
+}
+
+priv fn change(v: bsh.base.numeric.SliderValue) -> bsh.base.numeric.SliderEvent {
+    bsh.base.numeric.SliderEvent.Change(v)
+}
+
+priv fn change_end(v: bsh.base.numeric.SliderValue) -> bsh.base.numeric.SliderEvent {
+    bsh.base.numeric.SliderEvent.ChangeEnd(v)
+}
+
+priv fn start_thumb() -> bsh.base.numeric.SliderThumb {
+    bsh.base.numeric.SliderThumb.Start
+}
+
+priv fn end_thumb() -> bsh.base.numeric.SliderThumb {
+    bsh.base.numeric.SliderThumb.End
+}
+
+priv fn ni_change(v: Option<f64>) -> bsh.base.numeric.NumberInputEvent {
+    bsh.base.numeric.NumberInputEvent.Change(v)
+}
+
+priv fn ni_submit(v: Option<f64>) -> bsh.base.numeric.NumberInputEvent {
+    bsh.base.numeric.NumberInputEvent.Submit(v)
+}
+
+priv fn ni_focus() -> bsh.base.numeric.NumberInputEvent {
+    bsh.base.numeric.NumberInputEvent.Focus
+}
+
+priv fn ni_blur() -> bsh.base.numeric.NumberInputEvent {
+    bsh.base.numeric.NumberInputEvent.Blur
+}
+
+priv fn number_input(
+    value: Option<f64>,
+    default_value: Option<f64>,
+    min: Option<f64>,
+    max: Option<f64>,
+    step: f64,
+) -> bsh.base.numeric.NumberInput {
+    bsh.base.numeric.NumberInput.new(bsh.base.numeric.NumberInputOptions {
+        value: value,
+        default_value: default_value,
+        min: min,
+        max: max,
+        step: step,
+    })
+}
+
+priv fn rail(width: f64, height: f64) -> bsh.base.numeric.SliderRail {
+    bsh.base.numeric.SliderRail { x: 0.0, y: 0.0, width: width, height: height }
+}
+
+test "numeric ranges snap from min, keep decimals, and reach max" {
+    let r = linear(0.0, 100.0, 1.0)
+    assert r.snap(49.4) == 49.0
+    assert r.snap(49.5) == 50.0
+
+    // Steps count from `min`, not from 0: 1, 3, 5, ...
+    let odd = linear(1.0, 9.0, 2.0)
+    assert odd.snap(2.2) == 3.0
+    assert odd.snap(1.9) == 1.0
+    assert odd.snap(8.9) == 9.0
+
+    // Decimals of the step only.
+    let tenths = linear(0.0, 1.0, 0.1)
+    assert tenths.snap(0.1 + 0.2) == 0.3
+    assert tenths.snap(0.74) == 0.7
+
+    // `max` stays reachable when the last step is shorter.
+    let step3 = linear(0.0, 10.0, 3.0)
+    assert step3.snap(8.0) == 9.0
+    assert step3.snap(9.4) == 9.0
+    assert step3.snap(9.6) == 10.0
+    assert step3.snap(12.0) == 10.0
+
+    let frac = linear(0.0, 10.4, 1.0)
+    assert frac.snap(5.3) == 5.0
+    assert frac.snap(10.1) == 10.0
+    assert frac.snap(10.3) == 10.4
+    assert frac.snap(10.4) == 10.4
+    assert frac.step_by(10.0, 1.0) == 10.4
+    assert frac.step_by(10.4, -1.0) == 10.0
+    assert frac.step_by(10.0, -1.0) == 9.0
+    assert frac.step_by(10.3, -1.0) == 10.0
+    assert frac.step_by(10.3, 1.0) == 10.4
+    assert frac.step_by(9.4, 1.0) == 10.0
+    assert step3.step_by(10.0, -1.0) == 9.0
+    assert step3.step_by(9.8, -1.0) == 9.0
+    assert step3.step_by(9.5, -1.0) == 9.0
+    assert step3.step_by(9.2, -1.0) == 9.0
+    assert step3.step_by(9.8, 1.0) == 10.0
+    assert step3.step_by(9.2, 1.0) == 10.0
+    assert step3.step_by(9.8, -2.0) == 6.0
+    assert step3.step_by(6.5, 1.0) == 9.0
+    assert step3.step_by(7.0, 1.0) == 9.0
+    assert step3.step_by(7.4, 1.0) == 9.0
+    assert step3.step_by(7.6, 1.0) == 9.0
+    assert step3.step_by(7.0, -1.0) == 6.0
+    assert linear(0.0, 0.3, 0.1).step_by(0.3, -1.0) == 0.2
+    assert linear(0.0, 1.0, 0.1).step_by(0.1 + 0.2, -1.0) == 0.2
+    assert linear(0.0, 1.0, 0.1).step_by(0.1 + 0.2, 1.0) == 0.4
+
+    // Off-grid values in a short tail step to the adjacent valid value.
+    assert step3.step_by(8.0, 1.0) == 9.0
+}
+
+test "range stepping never skips valid values across a short last step" {
+    let r = linear(0.0, 10.0, 3.0)
+    let up: Vec<f64> = []
+    let cur = r.min()
+    up.push(cur)
+    for _i in 0..4 {
+        cur = r.step_by(cur, 1.0)
+        up.push(cur)
+    }
+    assert up == [0.0, 3.0, 6.0, 9.0, 10.0]
+    assert r.step_by(r.max(), 1.0) == r.max()
+
+    let r2 = linear(0.0, 10.4, 1.0)
+    assert r2.step_by(r2.min(), 1.0) == 1.0
+    assert r2.step_by(1.0, 1.0) == 2.0
+    assert r2.step_by(9.0, 1.0) == 10.0
+    assert r2.step_by(10.0, 1.0) == 10.4
+    assert r2.step_by(10.4, 1.0) == 10.4
+    assert r2.step_by(10.4, -1.0) == 10.0
+    assert r2.step_by(10.0, -1.0) == 9.0
+
+    let third = linear(0.0, 1.0, 0.3)
+    assert third.step_by(0.0, 1.0) == 0.3
+    assert third.step_by(0.3, 1.0) == 0.6
+    assert third.step_by(0.6, 1.0) == 0.9
+    assert third.step_by(0.9, 1.0) == 1.0
+    assert third.step_by(1.0, -1.0) == 0.9
+    assert third.step_by(0.9, -1.0) == 0.6
+    assert third.step_by(0.6, -1.0) == 0.3
+    assert third.step_by(0.3, -1.0) == 0.0
+
+    let neg = linear(-10.0, 0.0, 3.0)
+    assert neg.step_by(-10.0, 1.0) == -7.0
+    assert neg.step_by(-7.0, 1.0) == -4.0
+    assert neg.step_by(-4.0, 1.0) == -1.0
+    assert neg.step_by(-1.0, 1.0) == 0.0
+    assert neg.step_by(-1.0, -1.0) == -4.0
+
+    // A step down from an off-grid tail value lands on the adjacent grid value.
+    assert r.step_by(9.8, -1.0) == 9.0
+    assert r.step_by(9.4, -1.0) == 9.0
+    assert r.step_by(9.2, -1.0) == 9.0
+    assert r.step_by(9.8, 1.0) == 10.0
+}
+
+test "ranges clamp invalid inputs and map scales" {
+    let r = linear(-5.0, 5.0, 1.0)
+    assert r.snap(-50.0) == -5.0
+    let nan: f64 = 0.0 / 0.0
+    assert r.snap(nan) == -5.0
+    assert r.clamp(7.0) == 5.0
+    assert r.clamp(nan) == -5.0
+
+    let flat = linear(3.0, 1.0, 1.0)
+    assert flat.min() == 3.0 && flat.max() == 3.0
+    assert flat.fraction(3.0) == 0.0
+
+    let free = linear(0.0, 1.0, 0.0)
+    assert free.snap(0.123) == 0.123
+    assert free.step() == 0.0
+    assert near(free.step_by(0.5, 1.0), 0.51)
+
+    let line = linear(0.0, 200.0, 1.0)
+    assert line.fraction(50.0) == 0.25
+    assert line.value_at(0.75) == 150.0
+    assert line.value_at(2.0) == 200.0
+
+    let log = log_range(1.0, 1000.0, 0.0)
+    assert log.scale() == bsh.base.numeric.Scale.Logarithmic
+    assert near(log.fraction(10.0), 1.0 / 3.0)
+    assert near(log.value_at(2.0 / 3.0), 100.0)
+    assert log.value_at(0.0) == 1.0
+    assert log.value_at(1.0) == 1000.0
+
+    // Without a positive min a logarithmic scale is linear.
+    let zero = log_range(0.0, 100.0, 1.0)
+    assert zero.scale() == bsh.base.numeric.Scale.Linear
+    assert zero.fraction(50.0) == 0.5
+    let same = log_range(5.0, 5.0, 0.0)
+    assert same.scale() == bsh.base.numeric.Scale.Linear
+
+    // Non-finite min/max and step sanitization.
+    let weird = bsh.base.numeric.Range.new(nan, 5.0, nan, bsh.base.numeric.Scale.Linear)
+    assert weird.min() == 0.0 && weird.max() == 5.0 && weird.step() == 0.0
+}
+
+test "range steps, pages, decimals and display text" {
+    let r = linear(0.0, 100.0, 1.0)
+    assert r.step_by(40.0, 1.0) == 41.0
+    assert r.step_by(0.0, -1.0) == 0.0
+    assert r.page(40.0, 1.0) == 50.0
+    assert r.page(95.0, 1.0) == 100.0
+    assert r.page(40.0, -1.0) == 30.0
+
+    let fives = linear(0.0, 100.0, 5.0)
+    assert fives.step_by(42.0, 1.0) == 45.0
+    assert fives.step_by(42.0, -1.0) == 40.0
+
+    let coarse = linear(0.0, 10.0, 5.0)
+    assert coarse.page(0.0, 1.0) == 5.0
+
+    let log = log_range(1.0, 1000.0, 1.0)
+    assert log.page(10.0, 1.0) == 20.0
+
+    assert linear(0.0, 10.0, 0.5).format(2.5) == "2.5"
+    assert linear(0.0, 10.0, 0.5).format(3.0) == "3"
+    assert linear(0.0, 100.0, 1.0).format(40.0) == "40"
+    assert linear(0.0, 1.0, 0.01).format(0.3) == "0.3"
+    assert linear(-1.0, 1.0, 1.0).format(-0.0) == "0"
+    assert linear(0.0, 10.4, 1.0).format(10.4) == "10.4"
+    assert linear(0.0, 10.4, 1.0).format(10.0) == "10"
+    assert linear(0.0, 10.4, 1.0).format(5.0) == "5"
+    assert linear(0.0, 1.0, 0.0).format(0.35) == "0.35"
+    assert linear(0.0, 1.0, 0.0).format(0.3) == "0.3"
+    assert linear(0.0, 1.0, 0.0).format(0.0) == "0"
+
+    let tiny = linear(0.0, 1e-8, 1e-10)
+    assert tiny.step_by(0.0, 1.0) == 1e-10
+    assert tiny.snap(2.1e-10) == 2e-10
+    assert tiny.format(1e-10) == "0.0000000001"
+    assert bsh.base.numeric.steps(1e-9, 1.0) == 1e-9
+    assert bsh.base.numeric.steps(1e-9, 10.0) == 1e-8
+    assert bsh.base.numeric.steps(0.3, 10.0) == 3.0
+    assert bsh.base.numeric.steps(0.01, 10.0) == 0.1
+    assert bsh.base.numeric.steps(5.0, 10.0) == 50.0
+
+    let free = linear(36.5, 37.8, 0.0)
+    assert free.decimals() == 3
+    assert free.format(36.93381) == "36.934"
+    assert bsh.base.numeric.decimals(1_700_000_000.123) == 3
+    assert bsh.base.numeric.decimals(1_700_000_000.001) == 3
+    assert bsh.base.numeric.decimals(0.0 / 0.0) == 0
+
+    let big = linear(1_700_000_000.25, 1_700_000_005.25, 1.0)
+    assert big.step_by(big.min(), 1.0) == 1_700_000_001.25
+    assert big.format(big.min()) == "1700000000.25"
+    assert big.snap(big.max()) == big.max()
+}
+
+test "numeric text accepts the way to a number and normalizes keyboards" {
+    for ok in [
+        "",
+        "-",
+        "+",
+        ".",
+        "-.",
+        "1.",
+        "-1.",
+        ".5",
+        "-.5",
+        "+1234567.89",
+        "007",
+    ] {
+        assert bsh.base.numeric.is_number_text(ok)
+    }
+    for bad in [
+        "+-",
+        "-+",
+        "+-1",
+        "12-3",
+        "1.2.3",
+        "1..",
+        "+1.-",
+        "1e5",
+        "abc",
+        "1 2",
+        "1,5",
+    ] {
+        assert !bsh.base.numeric.is_number_text(bad)
+    }
+
+    assert bsh.base.numeric.parse_number("1.") == .Some(1.0)
+    assert bsh.base.numeric.parse_number(".5") == .Some(0.5)
+    assert bsh.base.numeric.parse_number("+3") == .Some(3.0)
+    assert bsh.base.numeric.parse_number("2,5") == .None
+    assert bsh.base.numeric.parse_number("-") == .None
+    assert bsh.base.numeric.parse_number(".") == .None
+    assert bsh.base.numeric.parse_number("") == .None
+    assert bsh.base.numeric.parse_number("inf") == .None
+    assert bsh.base.numeric.parse_number("NaN") == .None
+    assert bsh.base.numeric.parse_number("  1.5  ") == .Some(1.5)
+
+    assert bsh.base.numeric.normalize_number_text("０１２３４５６７８９") == "0123456789"
+    assert bsh.base.numeric.normalize_number_text("＋1．5") == "+1.5"
+    assert bsh.base.numeric.normalize_number_text("−1.5") == "-1.5"
+    assert bsh.base.numeric.normalize_number_text("12。5") == "12.5"
+    assert bsh.base.numeric.normalize_number_text("ab 中 1") == "ab 中 1"
+    assert bsh.base.numeric.normalize_number_text("1,5") == "1.5"
+    assert bsh.base.numeric.normalize_number_text("－1，5") == "-1.5"
+    assert bsh.base.numeric.normalize_number_text("1,234.5") == "1,234.5"
+    assert bsh.base.numeric.normalize_number_text("1,2,3") == "1,2,3"
+    assert bsh.base.numeric.ascii_number_text("－1，5") == "-1,5"
+    assert bsh.base.numeric.has_decimal_comma("1,5")
+    assert !bsh.base.numeric.has_decimal_comma("1,234.5")
+    assert !bsh.base.numeric.has_decimal_comma("1,2,3")
+
+    assert bsh.base.numeric.with_separator_of("2.5", "1,5") == "2,5"
+    assert bsh.base.numeric.with_separator_of("2.5", "1.5") == "2.5"
+    assert bsh.base.numeric.with_separator_of("3", "1,5") == "3"
+
+    assert bsh.base.numeric.number_text(0.3) == "0.3"
+    assert bsh.base.numeric.number_text(12.0) == "12"
+    assert bsh.base.numeric.number_text(-0.0) == "0"
+    assert bsh.base.numeric.number_text(-2.5) == "-2.5"
+    assert bsh.base.numeric.number_text(1.5e-7) == "0.00000015"
+    assert bsh.base.numeric.number_text(1e20) == "100000000000000000000"
+    assert bsh.base.numeric.clamp_to(5.0, .Some(10.0), .None) == 10.0
+    assert bsh.base.numeric.clamp_to(500.0, .None, .Some(100.0)) == 100.0
+    assert bsh.base.numeric.clamp_to(50.0, .None, .None) == 50.0
+}
+
+test "step text keeps decimals, bounds and sign, and can_step agrees" {
+    // From an empty text, or one on the way to a number: from 0.
+    assert step_up("", 1.0, .None, .None) == .Some("1")
+    assert step_down("", 1.0, .None, .None) == .Some("-1")
+    assert step_up("-", 1.0, .None, .None) == .Some("1")
+    assert step_up("1", 1.0, .None, .None) == .Some("2")
+    assert step_up("-2", 1.0, .None, .None) == .Some("-1")
+    // No float noise: 0.1 + 0.2 is 0.3.
+    assert step_up("0.1", 0.2, .None, .None) == .Some("0.3")
+    assert step_down("0.3", 0.1, .None, .None) == .Some("0.2")
+    // The text's decimals stay.
+    assert step_up("1.25", 1.0, .None, .None) == .Some("2.25")
+    // From empty, into the range both ways.
+    assert step_up("", 1.0, .Some(10.0), .None) == .Some("10")
+    assert step_down("", 1.0, .Some(10.0), .None) == .Some("10")
+    // Held to the bounds, with the decimals of the text or the bound.
+    assert step_up("99.5", 1.0, .None, .Some(100.0)) == .Some("100.0")
+    assert step_down("1000", 1.0, .None, .Some(100.0)) == .Some("100")
+    assert step_down("1", 1.0, .Some(0.25), .None) == .Some("0.25")
+    assert step_down("5", 10.0, .Some(0.0), .None) == .Some("0")
+    // Nothing at a bound, nor against the way pressed.
+    assert step_down("10", 1.0, .Some(10.0), .None) == .None
+    assert step_up("100", 1.0, .None, .Some(100.0)) == .None
+    assert step_down("5", 1.0, .Some(10.0), .None) == .None
+    assert step_up("1000", 1.0, .None, .Some(100.0)) == .None
+    // No sign on zero.
+    assert step_up("-0.5", 0.5, .None, .None) == .Some("0.0")
+    assert step_down("0.3", 0.3, .None, .None) == .Some("0.0")
+
+    let texts: [str; 9] = ["", "-", "0", "0.5", "-3", "9.99", "10", "100", "1e"]
+    let bounds: [Option<f64>; 4] = [.None, .Some(0.0), .Some(10.0), .Some(-5.0)]
+    let steps: [f64; 3] = [1.0, 0.25, 20.0]
+    for text in texts {
+        for up in [true, false] {
+            for step in steps {
+                for min in bounds {
+                    for max in bounds {
+                        let can = bsh.base.numeric.can_step_text(text, up, step, min, max)
+                        let moved = bsh.base.numeric.step_text(text, up, step, min, max).is_some()
+                        assert can == moved
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "number input edits, steps and keeps decimal commas" {
+    let input = number_input(.None, .None, .None, .None, 1.0)
+    let events = input.edit("-")
+    assert events.is_empty()
+    assert input.text() == "-"
+    let events = input.edit("-1.")
+    assert events == [ni_change(.Some(-1.0))]
+    assert input.text() == "-1."
+    let events = input.edit("-1.5")
+    assert events == [ni_change(.Some(-1.5))]
+    let events = input.edit("x")
+    assert events.is_empty()
+    assert input.text() == "-1.5"
+    let events = input.edit("")
+    assert events == [ni_change(.None)]
+    assert input.text() == ""
+    let events = input.edit("－１２")
+    assert events == [ni_change(.Some(-12.0))]
+    assert input.text() == "-12"
+    let events = input.edit("3,25")
+    assert events == [ni_change(.Some(3.25))]
+    assert input.text() == "3,25"
+
+    // Comma stays through a step.
+    let input = number_input(.None, .Some(2.5), .None, .None, 1.0)
+    assert input.text() == "2.5"
+    let events = input.edit("2,5")
+    assert events.is_empty()
+    assert input.text() == "2,5"
+    let events = input.nudge(bsh.base.numeric.NumberInputNudge.Up)
+    assert events == [ni_change(.Some(3.5))]
+    assert input.text() == "3,5"
+
+    // A controlled input asks the app and waits for follow.
+    let input = number_input(.Some(99.5), .None, .Some(99.0), .Some(100.0), 1.0)
+    let events = input.focus()
+    assert events == [ni_focus()]
+    let events = input.key("up")
+    assert events == [ni_change(.Some(100.0))]
+    assert input.text() == "99.5"
+    assert input.pending() == .Some(100.0)
+    input.follow(.Some(100.0))
+    assert input.text() == "100.0"
+    let events = input.key("up")
+    assert events.is_empty()
+    assert !input.can_step(bsh.base.numeric.NumberInputNudge.Up)
+    let events = input.key("pagedown")
+    assert events == [ni_change(.Some(99.0))]
+    input.follow(.Some(99.0))
+    assert input.text() == "99.0"
+    assert input.held() == .Some(99.0)
+    assert input.focused()
+
+    // Keys do nothing before focus, and an unknown/home key stays the field's.
+    let input = number_input(.Some(5.0), .None, .None, .None, 1.0)
+    assert input.key("up").is_empty()
+    let events = input.focus()
+    assert events == [ni_focus()]
+    assert input.key("home").is_empty()
+    let events = input.key("pageup")
+    assert events == [ni_change(.Some(15.0))]
+}
+
+test "number input holds values on commit, blur and submit" {
+    let input = number_input(.None, .Some(5.0), .Some(0.0), .Some(100.0), 1.0)
+    let events = input.edit("250")
+    assert events == [ni_change(.Some(250.0))]
+    assert input.text() == "250"
+    let commit = input.commit()
+    assert commit.value == .Some(100.0)
+    assert commit.events == [ni_change(.Some(100.0))]
+    assert input.text() == "100"
+
+    // A controlled input returns the held value but shows the app's value.
+    let input = number_input(.Some(2.0), .None, .Some(0.0), .Some(10.0), 1.0)
+    let events = input.edit("250")
+    assert events == [ni_change(.Some(250.0))]
+    let commit = input.commit()
+    assert commit.value == .Some(10.0)
+    assert commit.events == [ni_change(.Some(10.0))]
+    assert input.text() == "2"
+    assert input.held() == .Some(2.0)
+
+    // A following app keeps the text the user typed for the same number.
+    let input = number_input(.Some(2.0), .None, .None, .None, 1.0)
+    let events = input.edit("2.")
+    assert events.is_empty()
+    assert input.text() == "2."
+    input.follow(.Some(2.0))
+    assert input.text() == "2."
+    let events = input.edit("2.50")
+    assert events == [ni_change(.Some(2.5))]
+    input.follow(.Some(2.5))
+    assert input.text() == "2.50"
+
+    // Leaving a field typed out of range holds it to bounds.
+    let input = number_input(.None, .None, .Some(10.0), .Some(100.0), 1.0)
+    let events = input.edit("1000")
+    assert events == [ni_change(.Some(1000.0))]
+    let events = input.focus()
+    assert events == [ni_focus()]
+    let events = input.blur()
+    assert events == [ni_change(.Some(100.0)), ni_blur()]
+    assert input.text() == "100"
+    assert !input.focused()
+
+    // A text that reads as no number stays, and submit reports none.
+    let input = number_input(.None, .None, .Some(0.0), .None, 1.0)
+    let events = input.edit("-")
+    assert events.is_empty()
+    let events = input.focus()
+    assert events == [ni_focus()]
+    let events = input.blur()
+    assert events == [ni_blur()]
+    assert input.text() == "-"
+    let events = input.submit()
+    assert events == [ni_submit(.None)]
+
+    // Typed below min commits to the bound keeping the comma.
+    let input = number_input(.None, .Some(0.0), .Some(0.25), .None, 1.0)
+    let _ = input.edit("-1,5")
+    let commit = input.commit()
+    assert commit.value == .Some(0.25)
+    assert commit.events == [ni_change(.Some(0.25))]
+    assert input.text() == "0,25"
+
+    // A controlled follow to a new value replaces typed text.
+    let input = number_input(.Some(5.0), .None, .None, .None, 1.0)
+    let _ = input.edit("7")
+    assert input.text() == "7"
+    input.follow(.Some(42.0))
+    assert input.text() == "42"
+    input.follow(.None)
+    assert input.text() == ""
+    assert input.held() == .None
+    input.follow(.Some(12.0))
+    assert input.text() == "12"
+}
+
+test "number input disables, read-only, submit and accessibility" {
+    let input = number_input(.Some(50.0), .None, .None, .Some(10.0), 1.0)
+    input.set_readonly(true)
+    let events = input.edit("99")
+    assert events.is_empty()
+    assert input.text() == "50"
+    let events = input.focus()
+    assert events == [ni_focus()]
+    let events = input.key("up")
+    assert events.is_empty()
+    assert !input.can_step(bsh.base.numeric.NumberInputNudge.Up)
+    assert input.nudge(bsh.base.numeric.NumberInputNudge.Up).is_empty()
+    let events = input.blur()
+    assert events == [ni_blur()]
+    assert input.text() == "50"
+    assert input.held() == .Some(50.0)
+    let events = input.submit()
+    assert events == [ni_submit(.Some(50.0))]
+    let commit = input.commit()
+    assert commit.value == .Some(50.0)
+    assert commit.events.is_empty()
+
+    let input = number_input(.Some(5.0), .None, .Some(0.0), .None, 1.0)
+    let events = input.focus()
+    assert events == [ni_focus()]
+    let events = input.set_disabled(true)
+    assert events == [ni_blur()]
+    assert !input.focused()
+    assert input.focus().is_empty()
+    assert input.edit("9").is_empty()
+    assert input.key("up").is_empty()
+    assert input.nudge(bsh.base.numeric.NumberInputNudge.Up).is_empty()
+    assert input.submit().is_empty()
+    let commit = input.commit()
+    assert commit.value == .Some(5.0)
+    assert commit.events.is_empty()
+    assert input.text() == "5"
+
+    let input = number_input(.None, .None, .None, .Some(10.0), 1.0)
+    assert input.keyboard_type() == bsh.base.numeric.KeyboardType.NumbersAndPunctuation
+    let _ = input.edit("1,5")
+    let a = input.accessibility_value()
+    assert a.min.is_none()
+    assert a.max == .Some(10.0)
+    assert a.now == .Some(1.5)
+    let text = a.text.clone()
+    match text {
+        .Some(t) => assert t == "1,5"
+        .None => assert false
+    }
+
+    let input = number_input(.None, .None, .Some(0.0), .Some(10.0), 1.0)
+    assert input.keyboard_type() == bsh.base.numeric.KeyboardType.Decimal
+    let input = number_input(.None, .None, .Some(-1.0), .Some(10.0), 1.0)
+    assert input.keyboard_type() == bsh.base.numeric.KeyboardType.NumbersAndPunctuation
+    let input = number_input(.None, .None, .Some(3.0), .Some(1.0), 1.0)
+    let (min, max) = input.bounds()
+    assert min == .Some(3.0) && max == .Some(3.0)
+    assert number_input(.None, .None, .None, .None, -2.0).step_size() == 1.0
+    assert number_input(.None, .None, .None, .None, 0.0).step_size() == 1.0
+}
+
+test "slider values hold, order and never cross" {
+    let r = linear(0.0, 100.0, 5.0)
+    let v = range(80.0, 20.0)
+    assert v.held(r) == range(20.0, 80.0)
+    assert single(1e9).held(r) == single(100.0)
+    let quiet = range(20.0, 60.0)
+    assert quiet.start() == 20.0 && quiet.end() == 60.0
+    assert quiet.is_range() && !single(1.0).is_range()
+    assert quiet.of(start_thumb()) == 20.0 && quiet.of(end_thumb()) == 60.0
+    assert single(7.0).of(start_thumb()) == 7.0
+    assert quiet.with(start_thumb(), 80.0) == range(60.0, 60.0)
+    assert quiet.with(end_thumb(), 10.0) == range(20.0, 20.0)
+    assert single(40.0).with(start_thumb(), 90.0) == single(90.0)
+}
+
+test "slider keys, pages, home/end and key release" {
+    let s = bsh.base.numeric.Slider.new(bsh.base.numeric.SliderOptions {
+        default_value: range(20.0, 60.0),
+        step: 5.0,
+    })
+    let events = s.focus(.None)
+    assert events.is_empty()
+    assert s.focused() == .Some(start_thumb())
+    let events = s.key("right")
+    assert events == [change(range(25.0, 60.0))]
+    assert s.key_end() == .Some(range(25.0, 60.0))
+    let events = s.key("up")
+    assert events == [change(range(30.0, 60.0))]
+    assert s.key_end() == .Some(range(30.0, 60.0))
+    let events = s.key_up()
+    assert events == [change_end(range(30.0, 60.0))]
+    assert s.key_end().is_none()
+    let events = s.key("pageup")
+    assert events == [change(range(40.0, 60.0))]
+    let events = s.key("pagedown")
+    assert events == [change(range(30.0, 60.0))]
+    let events = s.key("end")
+    assert events == [change(range(60.0, 60.0))]
+    let events = s.key("home")
+    assert events == [change(range(0.0, 60.0))]
+    let _ = s.key_up()
+
+    // The ref focuses either endpoint, even when they coincide.
+    let events = s.focus(.Some(end_thumb()))
+    assert events.is_empty()
+    assert s.focused() == .Some(end_thumb())
+    let events = s.key("end")
+    assert events == [change(range(0.0, 100.0))]
+    let events = s.key("right")
+    assert events.is_empty()
+    let events = s.key("home")
+    assert events == [change(range(0.0, 0.0))]
+    let _ = s.key_up()
+
+    // A single slider always focuses its only thumb.
+    let s = bsh.base.numeric.Slider.new(bsh.base.numeric.SliderOptions {
+        default_value: single(40.0),
+        step: 5.0,
+    })
+    let _ = s.focus(.Some(start_thumb()))
+    assert s.focused() == .Some(end_thumb())
+    let events = s.key("right")
+    assert events == [change(single(45.0))]
+    let events = s.key_up()
+    assert events == [change_end(single(45.0))]
+}
+
+test "slider mirrored and vertical keys and drag offsets" {
+    let s = bsh.base.numeric.Slider.new(bsh.base.numeric.SliderOptions {
+        default_value: single(40.0),
+        step: 5.0,
+        mirrored: true,
+    })
+    let _ = s.focus(.None)
+    let events = s.key("left")
+    assert events == [change(single(45.0))]
+    let events = s.key("right")
+    assert events == [change(single(40.0))]
+    let events = s.key("up")
+    assert events == [change(single(45.0))]
+    let events = s.key("down")
+    assert events == [change(single(40.0))]
+    let _ = s.key_up()
+    s.set_rail(rail(200.0, 20.0))
+    assert s.offset(10.0, 0.0) == -10.0
+    assert s.along(0.0, 0.0) == 200.0
+    assert s.along(40.0, 0.0) == 160.0
+
+    let s = bsh.base.numeric.Slider.new(bsh.base.numeric.SliderOptions {
+        default_value: single(40.0),
+        step: 5.0,
+        axis: bsh.base.numeric.Axis.Vertical,
+        mirrored: true,
+    })
+    s.set_rail(rail(20.0, 200.0))
+    let _ = s.focus(.None)
+    let events = s.key("right")
+    assert events == [change(single(45.0))]
+    let events = s.key("left")
+    assert events == [change(single(40.0))]
+    let _ = s.key_up()
+    assert s.offset(0.0, -40.0) == 40.0
+    assert s.along(0.0, 0.0) == 200.0
+    assert s.along(0.0, 200.0) == 0.0
+    let _ = s.press_thumb(end_thumb())
+    let events = s.drag_to(s.offset(0.0, -40.0))
+    assert events == [change(single(60.0))]
+    let events = s.release()
+    assert events == [change_end(single(60.0))]
+}
+
+test "slider drags report changes and hold a pending value until answered" {
+    let s = bsh.base.numeric.Slider.new(bsh.base.numeric.SliderOptions {
+        value: .Some(single(40.0)),
+        step: 5.0,
+    })
+    s.set_rail(rail(200.0, 20.0))
+    let events = s.press_thumb(end_thumb())
+    assert events.is_empty()
+    assert s.dragging() == .Some(end_thumb())
+    let events = s.drag_to(40.0)
+    assert events == [change(single(60.0))]
+    assert s.pending() == .Some(single(60.0))
+    assert s.shown() == single(60.0)
+    assert s.own_value() == single(0.0)
+    // A move inside the same step reports nothing but still moved.
+    let events = s.drag_to(42.0)
+    assert events.is_empty()
+    let events = s.release()
+    assert events == [change_end(single(60.0))]
+    assert s.dragging().is_none()
+    assert s.pending() == .Some(single(60.0))
+    let events = s.after_answer()
+    assert events.is_empty()
+    assert s.pending().is_none()
+    // The app refused 60, so the slider goes back to its 40.
+    assert s.shown() == single(40.0)
+
+    // Uncontrolled drags keep their own value.
+    let s = bsh.base.numeric.Slider.new(bsh.base.numeric.SliderOptions {
+        default_value: single(40.0),
+        step: 5.0,
+    })
+    s.set_rail(rail(200.0, 20.0))
+    let _ = s.press_thumb(end_thumb())
+    let events = s.drag_to(40.0)
+    assert events == [change(single(60.0))]
+    let events = s.release()
+    assert events == [change_end(single(60.0))]
+    let _ = s.after_answer()
+    assert s.shown() == single(60.0)
+    assert s.own_value() == single(60.0)
+
+    // Pressing the track jumps to the pointer value and reports its end.
+    let s = bsh.base.numeric.Slider.new(bsh.base.numeric.SliderOptions {
+        default_value: single(40.0),
+        step: 5.0,
+    })
+    s.set_rail(rail(200.0, 20.0))
+    let events = s.press_track(40.0, 0.0)
+    assert events == [change(single(20.0))]
+    assert s.dragging() == .Some(end_thumb())
+    let events = s.release()
+    assert events == [change_end(single(20.0))]
+
+    // Pressing at the current value moves but changes nothing; release ends it.
+    let s = bsh.base.numeric.Slider.new(bsh.base.numeric.SliderOptions {
+        default_value: single(40.0),
+        step: 5.0,
+    })
+    s.set_rail(rail(200.0, 20.0))
+    let events = s.press_track(80.0, 0.0)
+    assert events.is_empty()
+    let events = s.release()
+    assert events == [change_end(single(40.0))]
+}
+
+test "range sliders choose thumbs, never cross and part at one value" {
+    let s = bsh.base.numeric.Slider.new(bsh.base.numeric.SliderOptions {
+        default_value: range(20.0, 60.0),
+        step: 5.0,
+    })
+    s.set_rail(rail(200.0, 20.0))
+    let _ = s.press_thumb(start_thumb())
+    let events = s.drag_to(100.0)
+    assert events == [change(range(60.0, 60.0))]
+    let events = s.release()
+    assert events == [change_end(range(60.0, 60.0))]
+    let _ = s.after_answer()
+
+    // Two thumbs at one value: the first move picks the one that can go there
+    // and keeps it for the rest of the drag.
+    let s = bsh.base.numeric.Slider.new(bsh.base.numeric.SliderOptions {
+        default_value: range(60.0, 60.0),
+        step: 5.0,
+    })
+    s.set_rail(rail(200.0, 20.0))
+    let _ = s.press_thumb(end_thumb())
+    let events = s.drag_to(-40.0)
+    assert events == [change(range(40.0, 60.0))]
+    assert s.dragging() == .Some(start_thumb())
+    let events = s.drag_to(40.0)
+    assert events == [change(range(60.0, 60.0))]
+    let events = s.release()
+    assert events == [change_end(range(60.0, 60.0))]
+
+    // A press before the thumbs' middle picks the start, after it the end.
+    let s = bsh.base.numeric.Slider.new(bsh.base.numeric.SliderOptions {
+        default_value: range(20.0, 60.0),
+        step: 5.0,
+    })
+    s.set_rail(rail(200.0, 20.0))
+    let events = s.press_track(20.0, 0.0)
+    assert events == [change(range(10.0, 60.0))]
+    assert s.dragging() == .Some(start_thumb())
+    let _ = s.release()
+    let _ = s.after_answer()
+    // Track from 0..100, step 5: 180 points is 90%.
+    let events = s.press_track(180.0, 0.0)
+    assert events == [change(range(10.0, 90.0))]
+    assert s.dragging() == .Some(end_thumb())
+    let _ = s.release()
+    let _ = s.after_answer()
+    // Pressing near the start picks the start thumb under the pointer.
+    let _ = s.press_track(40.0, 0.0)
+
+    // A press on a thumb with no move releases without an end.
+    let s = bsh.base.numeric.Slider.new(bsh.base.numeric.SliderOptions {
+        default_value: range(20.0, 60.0),
+        step: 5.0,
+    })
+    s.set_rail(rail(200.0, 20.0))
+    let _ = s.press_thumb(end_thumb())
+    let events = s.release()
+    assert events.is_empty()
+}
+
+test "slider screen reader steps, accessibility values and terminal keys" {
+    let s = bsh.base.numeric.Slider.new(bsh.base.numeric.SliderOptions {
+        default_value: range(20.0, 60.0),
+        step: 5.0,
+        terminal: true,
+    })
+    let events = s.nudge(start_thumb(), bsh.base.numeric.SliderNudge.Up)
+    assert events == [change(range(25.0, 60.0)), change_end(range(25.0, 60.0))]
+    let _ = s.focus(.Some(start_thumb()))
+    let events = s.key("right")
+    assert events == [change(range(30.0, 60.0)), change_end(range(30.0, 60.0))]
+    assert s.key_end().is_none()
+    let events = s.accessibility_action(end_thumb(), "decrement")
+    assert events == [change(range(30.0, 55.0)), change_end(range(30.0, 55.0))]
+
+    let a = s.accessibility_value(start_thumb())
+    assert a.min == .Some(0.0)
+    assert a.max == .Some(55.0)
+    assert a.now == .Some(30.0)
+    assert a.text == .Some("30")
+    let a = s.accessibility_value(end_thumb())
+    assert a.min == .Some(30.0)
+    assert a.max == .Some(100.0)
+    assert a.now == .Some(55.0)
+    assert a.text == .Some("55")
+
+    // Disabling ends a held key change and drops focus; drags and keys stop.
+    let s = bsh.base.numeric.Slider.new(bsh.base.numeric.SliderOptions {
+        default_value: range(20.0, 60.0),
+        step: 5.0,
+    })
+    let _ = s.focus(.None)
+    let _ = s.key("right")
+    assert s.key_end() == .Some(range(25.0, 60.0))
+    let events = s.set_disabled(true)
+    assert events == [change_end(range(25.0, 60.0))]
+    assert s.focused().is_none()
+    assert s.key("right").is_empty()
+    assert s.focus(.None).is_empty()
+
+    let s = bsh.base.numeric.Slider.new(bsh.base.numeric.SliderOptions {
+        value: .Some(single(40.0)),
+        step: 5.0,
+    })
+    s.set_rail(rail(200.0, 20.0))
+    let _ = s.press_thumb(end_thumb())
+    let events = s.drag_to(40.0)
+    assert events == [change(single(60.0))]
+    assert s.pending() == .Some(single(60.0))
+    let events = s.set_disabled(true)
+    assert events.is_empty()
+    assert s.dragging().is_none()
+    assert s.pending().is_none()
+    assert s.shown() == single(40.0)
+    assert s.drag_to(40.0).is_empty()
+    assert s.press_thumb(end_thumb()).is_empty()
+    assert s.release().is_empty()
+}
+
+test "slider range-to-single updates drop the start thumb's focus and drag" {
+    let s = bsh.base.numeric.Slider.new(bsh.base.numeric.SliderOptions {
+        value: .Some(range(20.0, 60.0)),
+        step: 5.0,
+    })
+    let _ = s.focus(.None)
+    let _ = s.key("right")
+    assert s.key_end() == .Some(range(25.0, 60.0))
+    let events = s.set_value(.Some(single(30.0)))
+    assert events == [change_end(range(25.0, 60.0))]
+    assert s.focused().is_none()
+    assert s.shown() == single(30.0)
+
+    let s = bsh.base.numeric.Slider.new(bsh.base.numeric.SliderOptions {
+        value: .Some(range(20.0, 60.0)),
+        step: 5.0,
+    })
+    s.set_rail(rail(200.0, 20.0))
+    let _ = s.press_thumb(start_thumb())
+    let events = s.drag_to(0.0)
+    assert events.is_empty()
+    assert s.dragging() == .Some(start_thumb())
+    let events = s.set_value(.Some(single(30.0)))
+    assert events.is_empty()
+    assert s.dragging().is_none()
+    assert s.shown() == single(30.0)
+}
+
+test "progress clamps values and reports no value while indeterminate" {
+    let p = bsh.base.numeric.Progress.new(bsh.base.numeric.ProgressOptions { value: 40.0 })
+    assert p.value() == 40.0
+    assert p.clamped() == 40.0
+    assert std.f32.abs(p.fraction() - 0.4) < 0.000001
+    let a = p.accessibility_value()
+    assert a.min == .Some(0.0)
+    assert a.max == .Some(100.0)
+    assert a.now == .Some(40.0)
+
+    p.set_value(-5.0)
+    assert p.clamped() == 0.0
+    p.set_value(150.0)
+    assert p.clamped() == 100.0
+    let nan: f32 = 0.0 / 0.0
+    p.set_value(nan)
+    assert p.clamped() == 0.0
+    assert p.accessibility_value().now == .Some(0.0)
+
+    p.set_value(50.0)
+    p.set_indeterminate(true)
+    assert p.indeterminate()
+    assert p.accessibility_value().now.is_none()
+    assert p.clamped() == 50.0
+    p.set_indeterminate(false)
+    assert !p.indeterminate()
+    assert p.accessibility_value().now == .Some(50.0)
+
+    let p = bsh.base.numeric.Progress.new(bsh.base.numeric.ProgressOptions {})
+    assert p.clamped() == 0.0
+    assert !p.indeterminate()
+}

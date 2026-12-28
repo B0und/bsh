@@ -1,0 +1,666 @@
+/// Behavioral tests for the terminal adapter, using known cell layouts,
+/// known ANSI output and the host's input/reply fixtures.
+namespace bsh.tui
+
+priv fn tuitest_frame(x: f32, y: f32, w: f32, h: f32) -> bsh.geometry.Bounds {
+    bsh.geometry.bounds(bsh.geometry.point(x, y), bsh.geometry.size(w, h))
+}
+
+priv fn tuitest_add_node(
+    mut tree: bsh.render.Tree,
+    parent: u32,
+    kind: bsh.render.Kind,
+    frame: bsh.geometry.Bounds,
+    style: bsh.render.Style,
+    content: str,
+    spans: Vec<bsh.render.Span>,
+) -> u32 {
+    let id = tree.nodes.len().to_u32()
+    tree.nodes.push(bsh.render.Node {
+        kind: kind
+        parent: parent
+        frame: frame
+        style: style.clone()
+        content: content.clone()
+        spans: spans.clone()
+        live: true
+    })
+    tree.nodes[parent.to_u64()].children.push(id)
+    id
+}
+
+priv fn tuitest_bg_style(hex: u32, clip: bool) -> bsh.render.Style {
+    bsh.render.Style {
+        paint: bsh.render.Paint {
+            background: .Some(bsh.color.rgb(hex).to_hsla())
+            clip: clip
+        }
+    }
+}
+
+priv fn tuitest_text_style(clip: bool) -> bsh.render.Style {
+    bsh.render.Style { paint: bsh.render.Paint { clip: clip } }
+}
+
+priv fn tuitest_font(
+    color: bsh.color.Hsla,
+    weight: u32,
+    italic: bool,
+) -> bsh.render.Font {
+    bsh.render.Font {
+        color: .Some(color)
+        weight: .Some(weight)
+        italic: .Some(italic)
+    }
+}
+
+priv fn tuitest_span(text: str, font: bsh.render.Font) -> bsh.render.Span {
+    bsh.render.Span { text: text.clone(), font: font }
+}
+
+priv fn tuitest_expect_key(events: Vec<Input>, key: str, modifiers: KeyModifiers) {
+    assert events.len() == 1u64
+    assert events[0] == Input.Key {
+        key: key.clone()
+        modifiers: modifiers
+        release: false
+    }
+}
+
+test "terminal colors quantize at each depth like palette convert" {
+    let red = Rgb.new(255, 0, 0)
+    assert Color.from_rgb(red, .TrueColor) == Color.Rgb { r: 255, g: 0, b: 0 }
+    assert Color.from_rgb(red, .Ansi256) == Color.Indexed(196)
+    assert Color.from_rgb(Rgb.new(128, 128, 128), .Ansi256) == Color.Indexed(244)
+    assert Color.from_rgb(Rgb.new(0x3b, 0x82, 0xf6), .Ansi256) == Color.Indexed(69)
+    assert Color.from_rgb(Rgb.new(0xef, 0x44, 0x44), .Ansi16) == Color.LightRed
+    assert Color.from_rgb(Rgb.new(0x22, 0xc5, 0x5e), .Ansi16) == Color.Green
+    assert Color.from_rgb(red, .Monochrome) == Color.Reset
+    assert Color.from_hsla(bsh.color.rgb(0x123456).to_hsla(), .TrueColor) == Color.Rgb { r: 0x12, g: 0x34, b: 0x56 }
+}
+
+test "cell dimensions accept only finite positive values" {
+    let size = CellSize.new(10.0, 20.0) ?? CellSize {}
+    assert size.width == 10.0 && size.height == 20.0
+    assert CellSize.new(0.0, 16.0) == .None
+    assert CellSize.new(8.0, -1.0) == .None
+    assert CellSize.new(0.0 / 0.0, 16.0) == .None
+    let parsed = CellSize.parse("8x16") ?? CellSize {}
+    assert parsed.width == 8.0 && parsed.height == 16.0
+    assert CellSize.parse("8") == .None
+}
+
+test "grapheme widths count terminal cells" {
+    assert grapheme_width("A") == 1u8
+    assert grapheme_width("界") == 2u8
+    assert grapheme_width("e\u{301}") == 1u8
+    assert grapheme_width("👩‍💻") == 2u8
+    assert text_width("A界e\u{301}👩‍💻") == 6u64
+    assert text_width("hi\n") == 2u64
+}
+
+test "buffer places wide glyphs whole and overwrites halves safely" {
+    let buffer = Buffer.new(5u64, 2u64)
+    let style = CellStyle { fg: .Red }
+    assert buffer.write_glyph(0u64, 0u64, "中", 2u8, style)
+    let head = buffer.cell(0u64, 0u64) ?? Cell.blank()
+    let tail = buffer.cell(1u64, 0u64) ?? Cell.blank()
+    assert head.symbol == "中" && head.width == 2u8
+    assert tail.symbol == "" && tail.width == 0u8
+    assert buffer.row_text(0u64) == "中   "
+    // Writing over the continuation clears the whole wide glyph first.
+    assert buffer.write_glyph(1u64, 0u64, "x", 1u8, CellStyle {})
+    let cleared = buffer.cell(0u64, 0u64) ?? Cell.blank()
+    let replacement = buffer.cell(1u64, 0u64) ?? Cell.blank()
+    assert cleared.symbol == " " && cleared.width == 1u8
+    assert replacement.symbol == "x" && replacement.width == 1u8
+    // A wide glyph that would split at the right edge is rejected.
+    assert !buffer.write_glyph(4u64, 0u64, "中", 2u8, style)
+}
+
+test "buffer fill clips to bounds and clears wide halves" {
+    let buffer = Buffer.new(4u64, 1u64)
+    assert buffer.write_glyph(1u64, 0u64, "中", 2u8, CellStyle {})
+    buffer.fill(Rect.new(0, 0, 2, 1), CellStyle { bg: .Blue })
+    let filled = buffer.cell(1u64, 0u64) ?? Cell.blank()
+    let outside = buffer.cell(2u64, 0u64) ?? Cell.blank()
+    assert filled.symbol == " " && filled.style.bg == .Blue
+    // The wide glyph spanned x=1 and x=2; clearing its head clears the tail too.
+    assert outside.symbol == " " && outside.width == 1u8
+    assert outside.style.bg == .Reset
+    let overlap = Rect.intersect(Rect.new(0, 0, 3, 2), Rect.new(2, 1, 5, 5))
+    assert overlap == Rect.new(2, 1, 1, 1)
+}
+
+test "buffer write_text respects newlines, clipping and wide cells" {
+    let buffer = Buffer.new(5u64, 2u64)
+    let drawn = buffer.write_text(
+        0u64,
+        0u64,
+        "A中\n界x",
+        CellStyle { fg: .Green },
+        Rect.new(0, 0, 4, 2),
+    )
+    assert drawn == 4u64
+    assert buffer.row_text(0u64) == "A中  "
+    assert buffer.row_text(1u64) == "界x  "
+    let wide = buffer.cell(1u64, 0u64) ?? Cell.blank()
+    assert wide.symbol == "中" && wide.style.fg == .Green
+}
+
+test "painter accumulates relative coordinates, clips children and styles spans" {
+    let tree = bsh.render.Tree.new()
+    let view = tuitest_add_node(
+        mut tree,
+        1u32,
+        .View,
+        tuitest_frame(8.0, 16.0, 80.0, 32.0),
+        tuitest_bg_style(0x112233, true),
+        "",
+        [],
+    )
+    let inner = tuitest_add_node(
+        mut tree,
+        view,
+        .View,
+        tuitest_frame(8.0, 0.0, 48.0, 16.0),
+        tuitest_bg_style(0x445566, true),
+        "",
+        [],
+    )
+    let spans: Vec<bsh.render.Span> = [
+        tuitest_span(
+            "ab",
+            tuitest_font(bsh.color.rgb(0xef4444).to_hsla(), 700u32, true),
+        ),
+        tuitest_span(
+            "中x",
+            tuitest_font(bsh.color.rgb(0x3b82f6).to_hsla(), 400u32, false),
+        ),
+    ]
+    let _ = tuitest_add_node(
+        mut tree,
+        inner,
+        .Text,
+        tuitest_frame(0.0, 0.0, 48.0, 16.0),
+        tuitest_text_style(false),
+        "",
+        spans,
+    )
+    let buffer = Buffer.new(12u64, 4u64)
+    let report = buffer.paint_tree(tree, Rect.new(0, 0, 12, 4), PaintOptions {})
+    assert report.nodes_painted == 4u64
+    assert report.glyphs_painted == 4u64
+    assert report.cells_filled == 26u64
+    assert report.clipped_glyphs == 0u64
+
+    // Parent fill starts at x=1,y=1 (8,16 points) and is 10×2 cells.
+    let parent_cell = buffer.cell(1u64, 1u64) ?? Cell.blank()
+    assert parent_cell.symbol == " "
+    assert parent_cell.style.bg == Color.Rgb { r: 0x11, g: 0x22, b: 0x33 }
+    let outside = buffer.cell(0u64, 1u64) ?? Cell.blank()
+    assert outside.style.bg == .Reset
+
+    // Child view at +8 points shifts to x=2 and paints its own fill.
+    let a = buffer.cell(2u64, 1u64) ?? Cell.blank()
+    assert a.symbol == "a"
+    assert a.style.fg == Color.Rgb { r: 0xef, g: 0x44, b: 0x44 }
+    assert a.style.bg == Color.Rgb { r: 0x44, g: 0x55, b: 0x66 }
+    assert a.style.bold && a.style.italic
+    let b = buffer.cell(3u64, 1u64) ?? Cell.blank()
+    assert b.symbol == "b"
+    let wide = buffer.cell(4u64, 1u64) ?? Cell.blank()
+    let continuation = buffer.cell(5u64, 1u64) ?? Cell.blank()
+    assert wide.symbol == "中" && wide.width == 2u8
+    assert wide.style.fg == Color.Rgb { r: 0x3b, g: 0x82, b: 0xf6 }
+    assert !wide.style.bold && !wide.style.italic
+    assert wide.style.bg == Color.Rgb { r: 0x44, g: 0x55, b: 0x66 }
+    assert continuation.width == 0u8 && continuation.symbol == ""
+    let x = buffer.cell(6u64, 1u64) ?? Cell.blank()
+    assert x.symbol == "x"
+    let trailing = buffer.cell(8u64, 1u64) ?? Cell.blank()
+    assert trailing.style.bg == Color.Rgb { r: 0x11, g: 0x22, b: 0x33 }
+    assert buffer.row_text(0u64).trim() == ""
+    assert buffer.row_text(2u64).trim() == ""
+}
+
+test "painter clips to the surface area and leaves split wide glyphs whole" {
+    let tree = bsh.render.Tree.new()
+    let view = tuitest_add_node(
+        mut tree,
+        1u32,
+        .View,
+        tuitest_frame(0.0, 0.0, 24.0, 16.0),
+        tuitest_bg_style(0x123456, true),
+        "",
+        [],
+    )
+    let _ = tuitest_add_node(
+        mut tree,
+        view,
+        .Text,
+        tuitest_frame(0.0, 0.0, 24.0, 16.0),
+        tuitest_text_style(false),
+        "中中",
+        [],
+    )
+    let buffer = Buffer.new(5u64, 2u64)
+    // Surface area starts at cell x=1 and only two cells wide.
+    let report = buffer.paint_tree(tree, Rect.new(1, 0, 2, 1), PaintOptions {})
+    assert report.glyphs_painted == 1u64
+    assert report.clipped_glyphs == 1u64
+    let first = buffer.cell(1u64, 0u64) ?? Cell.blank()
+    let second = buffer.cell(2u64, 0u64) ?? Cell.blank()
+    assert first.symbol == "中" && first.width == 2u8
+    assert second.width == 0u8
+    let untouched_left = buffer.cell(0u64, 0u64) ?? Cell.blank()
+    assert untouched_left.symbol == " " && untouched_left.style.bg == .Reset
+    let outside = buffer.cell(3u64, 0u64) ?? Cell.blank()
+    assert outside.symbol == " " && outside.style.bg == .Reset
+    assert buffer.row_text(0u64) == " 中  "
+}
+
+test "painter clips overflowing children to a clipping parent" {
+    let tree = bsh.render.Tree.new()
+    let parent = tuitest_add_node(
+        mut tree,
+        1u32,
+        .View,
+        tuitest_frame(0.0, 0.0, 24.0, 16.0),
+        tuitest_bg_style(0x0000ff, true),
+        "",
+        [],
+    )
+    let _ = tuitest_add_node(
+        mut tree,
+        parent,
+        .View,
+        tuitest_frame(0.0, 0.0, 80.0, 16.0),
+        tuitest_bg_style(0xff0000, false),
+        "",
+        [],
+    )
+    let buffer = Buffer.new(10u64, 2u64)
+    let report = buffer.paint_tree(tree, Rect.new(0, 0, 10, 2), PaintOptions {})
+    assert report.cells_filled == 6u64
+    let clipped = buffer.cell(4u64, 0u64) ?? Cell.blank()
+    assert clipped.symbol == " " && clipped.style.bg == .Reset
+    let inside = buffer.cell(2u64, 0u64) ?? Cell.blank()
+    assert inside.style.bg == Color.Rgb { r: 0xff, g: 0x00, b: 0x00 }
+}
+
+test "painter reports unsupported features and skips invisible nodes" {
+    let tree = bsh.render.Tree.new()
+    let hidden = bsh.render.Style {
+        paint: bsh.render.Paint { opacity: 0.0 }
+    }
+    let _ = tuitest_add_node(
+        mut tree,
+        1u32,
+        .View,
+        tuitest_frame(0.0, 0.0, 40.0, 16.0),
+        hidden,
+        "",
+        [],
+    )
+    let style = bsh.render.Style {
+        paint: bsh.render.Paint {
+            border_width: bsh.geometry.px(1.0)
+            radius: bsh.geometry.px(2.0)
+            z_index: 2
+        }
+        font: bsh.render.Font { align: .Some(bsh.render.TextAlign.Right) }
+    }
+    let _ = tuitest_add_node(
+        mut tree,
+        1u32,
+        .Text,
+        tuitest_frame(0.0, 0.0, 80.0, 48.0),
+        style,
+        "A",
+        [],
+    )
+    let buffer = Buffer.new(12u64, 3u64)
+    let report = buffer.paint_tree(tree, Rect.new(0, 0, 12, 3), PaintOptions { depth: .Monochrome })
+    assert report.skipped_invisible == 1u64
+    assert report.ignored_borders == 1u64
+    assert report.ignored_radii == 1u64
+    assert report.ignored_z_index == 1u64
+    assert report.ignored_alignment == 1u64
+    assert report.nodes_painted == 2u64
+    let cell = buffer.cell(1u64, 1u64) ?? Cell.blank()
+    assert cell.symbol == "A" && cell.style.fg == .Reset
+}
+
+test "adapter distinguishes supported and missing capabilities" {
+    let supported = supported_features()
+    let missing = missing_features()
+    assert supported.contains(.CellBuffer)
+    assert supported.contains(.ClippedTreePainting)
+    assert supported.contains(.WideCharacters)
+    assert supported.contains(.DiffedAnsi)
+    assert supported.contains(.InputKeys)
+    assert supported.contains(.InputMouse)
+    assert missing.contains(.Borders)
+    assert missing.contains(.TerminalLookPalette)
+    assert !supported.contains(.EngineRuntime)
+}
+
+test "diffed ansi emits only changed cells with cursor moves" {
+    let prev = Buffer.new(4u64, 2u64)
+    let curr = Buffer.new(4u64, 2u64)
+    curr.write_glyph(0u64, 0u64, "h", 1u8, CellStyle {})
+    curr.write_glyph(1u64, 0u64, "i", 1u8, CellStyle {})
+    let out = diff_ansi(prev, curr, .TrueColor)
+    assert out == "\u{1b}[1;1Hhi"
+    assert diff_ansi(curr, curr, .TrueColor) == ""
+    let next = curr.clone()
+    next.write_glyph(2u64, 1u64, "!", 1u8, CellStyle {})
+    let out2 = diff_ansi(curr, next, .TrueColor)
+    assert out2 == "\u{1b}[2;3H!"
+}
+
+test "diffed ansi sets and resets sgr for styled cells" {
+    let prev = Buffer.new(2u64, 1u64)
+    let curr = Buffer.new(2u64, 1u64)
+    let style = CellStyle {
+        fg: .Rgb { r: 255, g: 0, b: 0 }
+        bold: true
+    }
+    curr.write_glyph(0u64, 0u64, "h", 1u8, style)
+    curr.write_glyph(1u64, 0u64, "i", 1u8, style)
+    let out = diff_ansi(prev, curr, .TrueColor)
+    assert out == "\u{1b}[1;1H\u{1b}[0m\u{1b}[1;38;2;255;0;0mhi\u{1b}[0m"
+
+    let prev2 = Buffer.new(2u64, 1u64)
+    let curr2 = Buffer.new(2u64, 1u64)
+    let indexed = CellStyle { fg: .Indexed(196) }
+    curr2.write_glyph(0u64, 0u64, "x", 1u8, indexed)
+    let out2 = diff_ansi(prev2, curr2, .Ansi256)
+    assert out2 == "\u{1b}[1;1H\u{1b}[0m\u{1b}[38;5;196mx\u{1b}[0m"
+
+    let prev3 = Buffer.new(1u64, 1u64)
+    let curr3 = Buffer.new(1u64, 1u64)
+    let named = CellStyle { fg: .LightRed, bg: .Blue, underline: true }
+    curr3.write_glyph(0u64, 0u64, "y", 1u8, named)
+    let out3 = diff_ansi(prev3, curr3, .Ansi16)
+    assert out3 == "\u{1b}[1;1H\u{1b}[0m\u{1b}[4;91;44my\u{1b}[0m"
+}
+
+test "diffed ansi rewrites both halves when a wide glyph changes" {
+    let first = Buffer.new(4u64, 1u64)
+    first.write_glyph(0u64, 0u64, "中", 2u8, CellStyle {})
+    let second = first.clone()
+    second.write_glyph(1u64, 0u64, "x", 1u8, CellStyle {})
+    let out = diff_ansi(first, second, .TrueColor)
+    assert out == "\u{1b}[1;1H x"
+}
+
+test "ansi terminal wraps changed frames and writes nothing unchanged" {
+    let term = AnsiTerminal.new(4u64, 1u64, AnsiOptions {
+        depth: .TrueColor
+        synchronized: true
+    })
+    let frame = Buffer.new(4u64, 1u64)
+    frame.write_glyph(0u64, 0u64, "a", 1u8, CellStyle {})
+    let first = term.present(frame)
+    assert first == "\u{1b}[?2026h\u{1b}[1;1Ha\u{1b}[?2026l"
+    assert term.present(frame) == ""
+    frame.write_glyph(0u64, 0u64, "b", 1u8, CellStyle {})
+    assert term.present(frame) == "\u{1b}[?2026h\u{1b}[1;1Hb\u{1b}[?2026l"
+}
+
+test "decoder handles control keys, named keys, modifiers and splits" {
+    let decoder = Decoder.new()
+    tuitest_expect_key(decoder.feed(b"\x0e"), "n", KeyModifiers { ctrl: true })
+    tuitest_expect_key(decoder.feed(b"\r"), "Enter", KeyModifiers {})
+    tuitest_expect_key(decoder.feed(b"\x1b[A"), "ArrowUp", KeyModifiers {})
+    tuitest_expect_key(
+        decoder.feed(b"\x1b[1;5C"),
+        "ArrowRight",
+        KeyModifiers { ctrl: true },
+    )
+    tuitest_expect_key(decoder.feed(b"\x1b[Z"), "Tab", KeyModifiers { shift: true })
+    tuitest_expect_key(decoder.feed(b"\x1b[15~"), "F5", KeyModifiers {})
+    tuitest_expect_key(decoder.feed(b"\x1bv"), "v", KeyModifiers { alt: true })
+    tuitest_expect_key(decoder.feed(b"\x1b<"), "<", KeyModifiers { alt: true })
+
+    // UTF-8 split across two feeds stays pending until complete.
+    assert decoder.feed(b"\xc3").len() == 0u64
+    assert decoder.pending() == 1u64
+    tuitest_expect_key(decoder.feed(b"\xa9"), "é", KeyModifiers {})
+
+    // Lone Escape resolves on flush.
+    assert decoder.feed(b"\x1b").len() == 0u64
+    assert decoder.pending() == 1u64
+    tuitest_expect_key(decoder.flush(), "Escape", KeyModifiers {})
+}
+
+test "decoder handles kitty keyboard events, paste and focus" {
+    let decoder = Decoder.new()
+    let release = decoder.feed(b"\x1b[13;1:3u")
+    assert release.len() == 1u64
+    assert release[0] == Input.Key {
+        key: "Enter"
+        modifiers: KeyModifiers {}
+        release: true
+    }
+    let repeat = decoder.feed(b"\x1b[97;1:2u")
+    assert repeat.len() == 1u64
+    assert repeat[0] == Input.KeyRepeat { key: "a", modifiers: KeyModifiers {} }
+    let up = decoder.feed(b"\x1b[57352;1u")
+    assert up.len() == 1u64
+    assert up[0] == Input.Key { key: "ArrowUp", modifiers: KeyModifiers {}, release: false }
+
+    let focus_on = decoder.feed(b"\x1b[I")
+    assert focus_on.len() == 1u64 && focus_on[0] == Input.Focus(true)
+    let focus_off = decoder.feed(b"\x1b[O")
+    assert focus_off.len() == 1u64 && focus_off[0] == Input.Focus(false)
+
+    // Bracketed paste beginning and body split across reads.
+    assert decoder.feed(b"\x1b[200~he").len() == 0u64
+    assert decoder.in_paste()
+    let pasted = decoder.feed(b"llo\x1b[201~")
+    assert pasted.len() == 1u64 && pasted[0] == Input.Paste("hello")
+    assert !decoder.in_paste()
+}
+
+test "decoder handles SGR and X10 mouse events with absolute cells" {
+    let decoder = Decoder.new()
+    let down = decoder.feed(b"\x1b[<0;18;10M")
+    assert down.len() == 1u64
+    assert down[0] == Input.Mouse(MouseInput {
+        kind: .Down(.Left)
+        column: 17
+        row: 9
+        modifiers: KeyModifiers {}
+    })
+
+    let right = decoder.feed(b"\x1b[<2;5;6M")
+    assert right.len() == 1u64
+    assert right[0] == Input.Mouse(MouseInput {
+        kind: .Down(.Right)
+        column: 4
+        row: 5
+        modifiers: KeyModifiers {}
+    })
+
+    let released = decoder.feed(b"\x1b[<0;18;10m")
+    assert released.len() == 1u64
+    assert released[0] == Input.Mouse(MouseInput {
+        kind: .Up(.Left)
+        column: 17
+        row: 9
+        modifiers: KeyModifiers {}
+    })
+
+    let wheel_up = decoder.feed(b"\x1b[<64;5;6M")
+    assert wheel_up[0] == Input.Mouse(MouseInput {
+        kind: .Wheel { x: 0, y: -1 }
+        column: 4
+        row: 5
+        modifiers: KeyModifiers {}
+    })
+    let wheel_right = decoder.feed(b"\x1b[<67;5;6M")
+    assert wheel_right[0] == Input.Mouse(MouseInput {
+        kind: .Wheel { x: 1, y: 0 }
+        column: 4
+        row: 5
+        modifiers: KeyModifiers {}
+    })
+
+    let modified = decoder.feed(b"\x1b[<28;5;6M")
+    assert modified[0] == Input.Mouse(MouseInput {
+        kind: .Down(.Left)
+        column: 4
+        row: 5
+        modifiers: KeyModifiers { ctrl: true, alt: true, shift: true }
+    })
+
+    let motion = decoder.feed(b"\x1b[<32;2;3M")
+    assert motion[0] == Input.Mouse(MouseInput {
+        kind: .Move
+        column: 1
+        row: 2
+        modifiers: KeyModifiers {}
+    })
+
+    // Legacy X10 mouse: ESC [ M cb cx cy, bytes offset by 32.
+    let x10 = decoder.feed(b"\x1b[M\x20\x21\x22")
+    assert x10.len() == 1u64
+    assert x10[0] == Input.Mouse(MouseInput {
+        kind: .Down(.Left)
+        column: 0
+        row: 1
+        modifiers: KeyModifiers {}
+    })
+}
+
+test "startup replies parse colors, keyboard, graphics, cell pixels and sync" {
+    let replies = parse_replies(
+        b"\x1b]10;rgb:ffff/ffff/ffff\x1b\x5c\x1b]11;rgb:1e1e/2020/3030\x07\x1b[?1u\x1b[?62;22c",
+    )
+    assert replies.foreground == .Some(Rgb.new(255, 255, 255))
+    assert replies.background == .Some(Rgb.new(30, 32, 48))
+    assert replies.keyboard && replies.complete
+    assert parse_color("rgb:f/8/0") == .Some(Rgb.new(255, 136, 0))
+    let only_da1 = parse_replies(b"\x1b[?1;2c")
+    let expected = Replies {}
+    expected.complete = true
+    assert only_da1 == expected
+    assert !parse_replies(b"\x1b]11;rgb:00").complete
+
+    let graphics = parse_replies(
+        b"\x1b_Gi=31;OK\x1b\x5c\x1b[6;22;10t\x1b[?62;22c",
+    )
+    assert graphics.graphics && graphics.complete
+    assert graphics.cell_pixels == .Some((10u16, 22u16))
+    let ghostty = capabilities(graphics, Environment.new().with("TERM", "xterm-ghostty"))
+    assert ghostty.graphics == .KittyPlaceholders
+    assert ghostty.cell_pixels == .Some((10u16, 22u16))
+    let wezterm = capabilities(
+        graphics,
+        Environment.new().with("TERM_PROGRAM", "WezTerm"),
+    )
+    assert wezterm.graphics == .Blocks
+    let refused = parse_replies(b"\x1b_Gi=31;ENOTSUPPORTED:no\x1b\x5c\x1b[?62c")
+    assert !refused.graphics
+    let kitty = capabilities(
+        parse_replies(b"\x1b[?62c"),
+        Environment.new().with("TERM", "xterm-kitty"),
+    )
+    assert kitty.graphics == .Blocks
+}
+
+test "capability detection follows background and environment" {
+    let light = Replies {}
+    light.background = .Some(Rgb.new(0xfd, 0xf6, 0xe3))
+    let found = capabilities(light, Environment.new().with("COLORTERM", "truecolor"))
+    assert found.background == .Light
+    assert found.background_color == .Some(Rgb.new(0xfd, 0xf6, 0xe3))
+    assert found.colors == .TrueColor
+    let dark = capabilities(
+        Replies {},
+        Environment.new().with("TERM", "xterm-256color"),
+    )
+    assert dark.background == .Dark
+    assert dark.colors == .Ansi256
+    assert dark.hyperlinks
+    assert !capabilities(Replies {}, Environment.new().with("TERM", "linux")).hyperlinks
+    assert capabilities(Replies {}, Environment.new().with("TERM", "xterm")).colors == .Ansi16
+    assert capabilities(
+        Replies {},
+        Environment.new().with("COLORTERM", "truecolor").with("NSH_TUI_COLORS", "16"),
+    ).colors == .Ansi16
+    assert capabilities(
+        Replies {},
+        Environment.new().with("COLORTERM", "truecolor").with("NO_COLOR", "1"),
+    ).colors == .Monochrome
+    assert capabilities(
+        Replies {},
+        Environment.new().with("NO_COLOR", "1").with("NSH_TUI_COLORS", "256"),
+    ).colors == .Ansi256
+    assert capabilities(
+        Replies {},
+        Environment.new().with("NO_COLOR", "").with("TERM", "xterm"),
+    ).colors == .Ansi16
+
+    assert capabilities(
+        Replies {},
+        Environment.new().with("TERM_PROGRAM", "ghostty").with("TERM", "xterm-256color"),
+    ).colors == .TrueColor
+    assert capabilities(
+        Replies {},
+        Environment.new().with("KITTY_WINDOW_ID", "1").with("TERM", "tmux-256color"),
+    ).colors == .TrueColor
+    assert capabilities(
+        Replies {},
+        Environment.new().with("TERM", "xterm-kitty"),
+    ).colors == .TrueColor
+    assert capabilities(
+        Replies {},
+        Environment.new().with("WT_SESSION", "abc"),
+    ).colors == .TrueColor
+    assert capabilities(
+        Replies {},
+        Environment.new().with("TERM_PROGRAM", "Apple_Terminal"),
+    ).colors == .Ansi16
+}
+
+test "keyboard protocol and synchronized output follow host decisions" {
+    let answered = Replies {}
+    answered.keyboard = true
+    assert keyboard_protocol(answered, Environment.new().with("TERM_PROGRAM", "kitty"))
+    assert !keyboard_protocol(Replies {}, Environment.new())
+    assert !keyboard_protocol(
+        answered,
+        Environment.new().with("TERM_PROGRAM", "Apple_Terminal"),
+    )
+    assert !keyboard_protocol(answered, Environment.new().with("TERM_PROGRAM", "vscode"))
+    assert !keyboard_protocol(answered, Environment.new().with("VTE_VERSION", "7600"))
+    assert !keyboard_protocol(
+        answered,
+        Environment.new()
+            .with("TERM_PROGRAM", "tmux")
+            .with("TERM_PROGRAM_VERSION", "3.2a"),
+    )
+    assert keyboard_protocol(
+        answered,
+        Environment.new()
+            .with("TERM_PROGRAM", "tmux")
+            .with("TERM_PROGRAM_VERSION", "3.4"),
+    )
+
+    assert synchronized_output(Replies {}, Environment.new())
+    assert !synchronized_output(
+        Replies {},
+        Environment.new().with("TMUX", "/tmp/tmux-1/default,1,0"),
+    )
+    let mode = parse_replies(b"\x1b[?2026;2$y\x1b[?1;2c")
+    assert mode.synchronized && mode.complete
+    assert synchronized_output(
+        mode,
+        Environment.new().with("TMUX", "/tmp/tmux-1/default,1,0"),
+    )
+    assert !parse_replies(b"\x1b[?2026;0$y").synchronized
+}

@@ -1,0 +1,2174 @@
+/// Native Shell test target and test-file discovery, plus suite filtering rules.
+///
+/// This ports the path selection and discovery in `crates/nsh-cli/src/test.rs`
+/// and the suite filtering in `crates/nsh-testing/src/run.rs` and
+/// `crates/nsh-testing/src/module.rs`. It builds a typed plan for callers; it
+/// does not generate entries, run tests, or write result files.
+///
+/// Discovery follows the Rust implementation:
+/// - an app entry is the path named by `nsh.json` `"entry"`, else a
+///   case-insensitive `App.tsx` beside it, else a `"root"` Rust app's
+///   `nsh.json`;
+/// - `nsh test` accepts test files (`*.test.tsx`, `*.test.ts`), directories
+///   whose tests are searched under the entry's directory, or a single other
+///   file as an app-entry steps target;
+/// - directory walks skip hidden directories (except the searched root),
+///   `node_modules`, `target`, and paths ignored by git when a `.git` exists;
+/// - test files that import another test runner (`bun:test`, `node:test`,
+///   `vitest`, `@jest/globals`, `@playwright/test`) and not `nsh/test` are
+///   listed as excluded, unless `nsh.json` aliases that runner;
+/// - filters are literal case-sensitive substrings (any pattern matches), and
+///   `--only-failed` narrows files and exact full test names through
+///   `.nsh/test/last-failed.json`.
+namespace bsh.testing
+
+/// The app's configuration file.
+pub const CONFIG_FILE: str = "nsh.json"
+/// The entry module an app directory uses when `nsh.json` names none.
+pub const ENTRY_FILE: str = "App.tsx"
+/// The `--only-failed` record under `.nsh/test`.
+pub const LAST_FAILED_FILE: str = "last-failed.json"
+/// The only `last-failed.json` format version this module reads.
+pub const LAST_FAILED_VERSION: u32 = 1
+/// Test file suffixes, in the order the CLI documents them.
+pub const TEST_SUFFIXES: [str; 2] = [".test.tsx", ".test.ts"]
+/// Directory names never searched below the explicitly selected root.
+pub const IGNORED_DIRECTORIES: [str; 2] = ["node_modules", "target"]
+/// Test runner modules whose files are left out unless aliased in `nsh.json`.
+pub const OTHER_RUNNERS: [str; 5] = [
+    "bun:test",
+    "node:test",
+    "vitest",
+    "@jest/globals",
+    "@playwright/test",
+]
+
+/// Why a discovery step failed.
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    AtLeastOnePath,
+    CannotMixEntry,
+    NoAppAround,
+    EntryDoesNotExist,
+    EntryNamedMissing,
+    InvalidEntry,
+    ConfigRead,
+    NoAppEntry,
+    DifferentApps,
+    NoTestFiles,
+    OnlyFailedSteps,
+    PathResolve,
+    LastFailedRead,
+    LastFailedParse,
+}
+
+/// A stable diagnostic. `message` is the Rust command's text.
+@derive(Eq)
+pub struct Error {
+    pub kind: Error.Kind
+    pub path: str = ""
+    pub message: str
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        s.push(x.message)
+    }
+}
+
+priv fn make_error(kind: Error.Kind, path: str, message: str) -> Error {
+    Error { kind: kind, path: path.clone(), message: message.clone() }
+}
+
+/// Whether `plan` selected an app-entry steps run or test files.
+@derive(Copy, Eq, Show)
+pub enum PlanMode {
+    /// One non-test, non-directory path: the CLI would drive that app entry.
+    AppSteps
+    /// Test files and/or directories (or a single test file).
+    TestFiles
+}
+
+/// Whether a plan has files to run or stopped because of `--only-failed`.
+@derive(Copy, Eq, Show)
+pub enum Status {
+    /// Run `files` (which may be empty only for a crate-only plan).
+    Ready
+    /// `--only-failed` found no recorded failures.
+    NoFailedRecorded
+    /// `--only-failed` had records but none matched the selected files.
+    NoFailedMatched
+}
+
+/// The kind of one explicit command-line path.
+@derive(Copy, Eq, Show)
+pub enum Selection.Kind {
+    AppEntry
+    TestFile
+    Directory
+}
+
+/// One explicit path and what it selected.
+@derive(Eq, Show)
+pub struct Selection {
+    pub kind: Selection.Kind
+    pub path: str
+    /// For a directory, where tests were searched (`test_root`); otherwise
+    /// the path itself.
+    pub test_root: str
+    /// Files this input selected, sorted and deduplicated.
+    pub files: Vec<str>
+}
+
+/// A test file written for another runner, excluded from discovery.
+@derive(Eq, Show)
+pub struct OtherFile {
+    pub path: str
+    pub runner: str
+}
+
+/// Exact full test names selected for one file by `--only-failed`.
+/// An empty `tests` in [`FailedFile`] means the whole file.
+@derive(Eq, Show)
+pub struct FileTests {
+    pub file: str
+    pub names: Vec<str>
+}
+
+/// The include/exclude rules a plan used.
+@derive(Eq, Show)
+pub struct Rules {
+    pub suffixes: Vec<str> = [".test.tsx", ".test.ts"]
+    pub ignored_directories: Vec<str> = ["node_modules", "target"]
+    pub skip_hidden_directories: bool = true
+    pub respect_git_ignore: bool = true
+    /// Other runner modules still active after `nsh.json` aliases.
+    pub other_runners: Vec<str> = []
+}
+
+/// Options for [`plan`], with the defaults an ordinary `nsh test PATH`
+/// invocation uses.
+pub struct PlanOptions {
+    pub filters: Vec<str> = []
+    pub only_failed: bool = false
+    /// Whether the app has Rust crates whose tests `nsh test` also runs.
+    pub has_crates: bool = false
+    /// Whether `--target` was given (Rust crate tests do not run there).
+    pub targeted: bool = false
+    /// Canonicalize input paths before resolving the app, as the CLI does.
+    pub canonicalize: bool = true
+}
+
+/// Literal substring patterns for matching test names.
+///
+/// An empty pattern list matches every test; multiple patterns match when any
+/// one is a case-sensitive literal substring of the full name.
+@derive(Eq, Show)
+pub struct TestFilter {
+    pub patterns: Vec<str> = []
+}
+
+/// A fully resolved discovery plan.
+@derive(Eq, Show)
+pub struct Plan {
+    pub entry: str
+    pub app_dir: str
+    pub work_dir: str
+    pub mode: PlanMode
+    /// Test files to run, sorted and deduplicated (empty when `status` is
+    /// not `Ready` or when only crate tests ran).
+    pub files: Vec<str>
+    pub selections: Vec<Selection>
+    pub excluded: Vec<OtherFile>
+    pub rules: Rules
+    pub filters: TestFilter
+    pub only_tests: Vec<FileTests>
+    /// The note for excluded other-runner files, or empty when none.
+    pub others_note: str = ""
+    /// The `--only-failed` note when `status` is not `Ready`, else empty.
+    pub note: str = ""
+    pub status: Status = Status.Ready
+}
+
+/// Result of walking one directory for tests.
+@derive(Eq, Show)
+pub struct DirectoryTests {
+    pub files: Vec<str>
+    pub excluded: Vec<OtherFile>
+}
+
+/// A test or `describe` block's declaration mode.
+@derive(Copy, Eq, Show)
+pub enum TestMode {
+    Run
+    Skip
+    Only
+    Todo
+}
+
+/// What suite filtering decides for one test.
+@derive(Copy, Eq, Show)
+pub enum TestDecision {
+    Run
+    Skipped
+    Todo
+    Filtered
+}
+
+/// A declared test case.
+pub struct TestCase {
+    pub name: str
+    pub mode: TestMode = TestMode.Run
+    pub expected_failure: bool = false
+}
+
+/// An item of a suite: a test or a nested suite.
+pub enum TestItem {
+    Test(TestCase)
+    Suite(TestSuite)
+}
+
+/// A declared `describe` block, or the file's root suite (empty name).
+pub struct TestSuite {
+    pub name: str = ""
+    pub mode: TestMode = TestMode.Run
+    pub items: Vec<TestItem> = []
+}
+
+/// Per-file test selection: `--filter` patterns plus an optional exact
+/// full-name allowlist (`--only-failed`).
+pub struct TestSelection {
+    pub filter: TestFilter = TestFilter {}
+    pub only_tests: Option<Vec<str>> = .None
+}
+
+/// A flattened test with its selection decision.
+@derive(Eq, Show)
+pub struct PlannedTest {
+    pub name: str
+    pub decision: TestDecision
+}
+
+/// One failure entry of `last-failed.json`.
+@derive(Eq, Show)
+pub struct FailedTest {
+    pub file: str
+    pub test_name: Option<str> = .None
+}
+
+/// The `last-failed.json` document.
+@derive(Eq, Show)
+pub struct LastFailed {
+    pub version: u32 = 1
+    pub failures: Vec<FailedTest> = []
+}
+
+/// A recorded failure resolved back to an existing canonical file.
+/// `tests` is empty when the whole file failed to load.
+@derive(Eq, Show)
+pub struct FailedFile {
+    pub path: str
+    pub tests: Vec<str>
+}
+
+// ---------------------------------------------------------------------------
+// Test file names and other-runner rules
+// ---------------------------------------------------------------------------
+
+/// Whether `path`'s file name ends with `.test.tsx` or `.test.ts`.
+pub fn is_test_filename(path: str) -> bool {
+    let name: str = match file_name_opt(path) {
+        .Some(value) => value,
+        .None => path.clone(),
+    }
+    name.ends_with(".test.tsx") || name.ends_with(".test.ts")
+}
+
+/// Whether `path` is a file (following symbolic links) with a test suffix.
+pub fn is_test_file(path: str) -> bool needs { std.sys.Fs } {
+    is_file_path(path) && is_test_filename(path)
+}
+
+/// Whether `text` has a run-time import of `module` (not `import type`, not
+/// inside a comment, and the module literal quoted with `"` or `'`).
+pub fn imports_module(text: str, module: str) -> bool {
+    imports_with_quote(text, module, "\"") || imports_with_quote(text, module, "'")
+}
+
+priv fn imports_with_quote(text: str, module: str, quote: str) -> bool {
+    let needle: str = "${quote}${module}${quote}"
+    let from: u64 = 0
+    while true {
+        let at: u64 = match std.text.find_sub_in(text, from, text.len(), needle) {
+            .Some(value) => value,
+            .None => return false,
+        }
+        if imports_before(text, at) {
+            return true
+        }
+        from = at + needle.len()
+    }
+    false
+}
+
+priv fn imports_before(text: str, at: u64) -> bool {
+    let before: str = std.text.trim_end(text[0..at])
+    let search_end: u64 = before.len()
+    while true {
+        let start: u64 = match rfind_sub(before, "import", search_end) {
+            .Some(value) => value,
+            .None => return false,
+        }
+        // The word must begin its line after whitespace.
+        let line_start: u64 = last_newline_before(before, start)
+        let line: str = before[line_start..start]
+        if std.text.trim(line).len() == 0 {
+            let names: str = std.text.trim_start(before[start + 6u64..before.len()])
+            if names.len() == 0 {
+                return true
+            }
+            return names.ends_with("from")
+                && !names.starts_with("type ")
+                && !names.contains("\"")
+                && !names.contains("'")
+        }
+        if start == 0 {
+            return false
+        }
+        search_end = start
+    }
+    false
+}
+
+priv fn rfind_sub(text: str, needle: str, end: u64) -> Option<u64> {
+    let from: u64 = 0
+    let found: Option<u64> = .None
+    while from <= end {
+        let hit: Option<u64> = std.text.find_sub_in(text, from, end, needle)
+        match hit {
+            .Some(at) => {
+                found = .Some(at)
+                from = at + 1u64
+            },
+            .None => break,
+        }
+    }
+    found
+}
+
+priv fn last_newline_before(text: str, end: u64) -> u64 {
+    if end == 0 {
+        return 0
+    }
+    let i: u64 = end
+    while i > 0 {
+        if text.byte(i - 1u64) == '\n' {
+            return i
+        }
+        i -= 1u64
+    }
+    0
+}
+
+/// The runner module `text` imports, when it is written for another runner
+/// and does not import `nsh/test`.
+pub fn other_runner(text: str, runners: [str]) -> Option<str> {
+    if imports_module(text, "nsh/test") {
+        return .None
+    }
+    for module in runners {
+        if imports_module(text, module) {
+            return .Some(module.clone())
+        }
+    }
+    .None
+}
+
+/// The other-runner modules active for an app: the built-in list minus those
+/// `nsh.json` aliases under `resolve.alias` to a non-null value.
+pub fn other_runners(app_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let config: std.json.Value = match read_utf8_text(path_join(app_dir, CONFIG_FILE)) {
+        .Text { text } => parse_json(text) ?? std.json.Value.Null,
+        .Missing => std.json.Value.Null,
+        .Failed { .. } => std.json.Value.Null,
+    }
+    let active: Vec<str> = []
+    for module in OTHER_RUNNERS {
+        if !alias_is_non_null(config, module) {
+            active.push(module.clone())
+        }
+    }
+    active
+}
+
+priv fn alias_is_non_null(config: std.json.Value, module: str) -> bool {
+    let resolve = match config.get_view("resolve") {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let alias = match resolve.get_view("alias") {
+        .Some(value) => value,
+        .None => return false,
+    }
+    match alias.get_view(module) {
+        .Some(value) => !value.is_null(),
+        .None => false,
+    }
+}
+
+/// The message for files left out as written for another runner.
+pub fn others_line(others: [OtherFile]) -> str {
+    let names: Vec<str> = []
+    for file in others {
+        names.push(file.runner.clone())
+    }
+    names.sort()
+    names.dedup()
+    let runners: str = ""
+    for i in 0..names.len() {
+        if i > 0 {
+            runners.push(", ")
+        }
+        runners.push(names[i])
+    }
+    let count: u64 = others.len()
+    let files: str = if count == 1 { "file" } else { "files" }
+    "left out ${count} test ${files} written for another runner (${runners})"
+}
+
+// ---------------------------------------------------------------------------
+// Suite filtering (nsh-testing run.rs / module.rs)
+// ---------------------------------------------------------------------------
+
+/// A literal substring filter; empty matches everything.
+pub fn TestFilter.new(patterns: [str]) -> TestFilter {
+    let out: Vec<str> = []
+    for pattern in patterns {
+        out.push(pattern.clone())
+    }
+    TestFilter { patterns: out }
+}
+
+/// Whether `name` matches this filter.
+pub fn TestFilter.matches(filter: TestFilter, name: str) -> bool {
+    if filter.patterns.len() == 0 {
+        return true
+    }
+    for pattern in filter.patterns {
+        if name.contains(pattern) {
+            return true
+        }
+    }
+    false
+}
+
+/// A selection with substring filters and no exact allowlist.
+pub fn TestSelection.new(filters: [str]) -> TestSelection {
+    TestSelection { filter: TestFilter.new(filters), only_tests: .None }
+}
+
+/// The same selection with an exact full-name allowlist (`--only-failed`).
+pub fn TestSelection.with_only_tests(selection: TestSelection, names: [str]) -> TestSelection {
+    let out: Vec<str> = []
+    for name in names {
+        out.push(name.clone())
+    }
+    TestSelection { filter: selection.filter.clone(), only_tests: .Some(out) }
+}
+
+/// Whether `name` passes both the exact allowlist (when present) and the
+/// substring filter.
+pub fn TestSelection.wants(selection: TestSelection, name: str) -> bool {
+    if !selection.filter.matches(name) {
+        return false
+    }
+    match selection.only_tests.clone() {
+        .Some(names) => names.contains(name),
+        .None => true,
+    }
+}
+
+/// The full test name: non-empty suite names outer to inner, then the test
+/// name, joined with ` › `.
+pub fn test_name(parents: [str], name: str) -> str {
+    let out: str = ""
+    for parent in parents {
+        if parent.len() > 0 {
+            if out.len() > 0 {
+                out.push(" › ")
+            }
+            out.push(parent)
+        }
+    }
+    if name.len() > 0 {
+        if out.len() > 0 {
+            out.push(" › ")
+        }
+        out.push(name)
+    }
+    out
+}
+
+priv fn join_name(prefix: str, part: str) -> str {
+    if part.len() == 0 {
+        return prefix.clone()
+    }
+    if prefix.len() == 0 {
+        return part.clone()
+    }
+    "${prefix} › ${part}"
+}
+
+/// `"<suite> › <what>"`, or `what` for a suite without a name.
+pub fn TestSuite.display_name(suite: TestSuite, what: str) -> str {
+    if suite.name.len() == 0 {
+        what.clone()
+    } else {
+        "${suite.name} › ${what}"
+    }
+}
+
+/// Whether this suite or anything under it is `.only`.
+pub fn TestSuite.has_only(suite: TestSuite) -> bool {
+    for i in 0..suite.items.len() {
+        let item: TestItem = suite.items[i].clone()
+        match item {
+            .Test(case) => {
+                if case.mode == TestMode.Only {
+                    return true
+                }
+            },
+            .Suite(child) => {
+                if child.mode == TestMode.Only || child.has_only() {
+                    return true
+                }
+            },
+        }
+    }
+    false
+}
+
+/// Decide one test exactly as `Run.runs` and the skip/todo reporting branches
+/// do. `full_name` is the test's full ` › `-joined name.
+pub fn TestSelection.decide(
+    selection: TestSelection,
+    suite_only: bool,
+    in_skipped_suite: bool,
+    in_focused_suite: bool,
+    mode: TestMode,
+    full_name: str,
+) -> TestDecision {
+    let wanted: bool = selection.wants(full_name)
+    let runs: bool = !in_skipped_suite
+        && (mode is .Run | .Only)
+        && (!suite_only || in_focused_suite || mode == TestMode.Only)
+        && wanted
+    if runs {
+        return TestDecision.Run
+    }
+    if mode == TestMode.Todo && wanted {
+        return TestDecision.Todo
+    }
+    if wanted {
+        return TestDecision.Skipped
+    }
+    TestDecision.Filtered
+}
+
+/// Flatten a suite into every declared test with its decision, in order.
+pub fn TestSelection.select_tests(selection: TestSelection, suite: TestSuite) -> Vec<PlannedTest> {
+    let out: Vec<PlannedTest> = []
+    let suite_only: bool = suite.has_only()
+    select_walk(selection, suite, suite_only, false, false, "", mut out)
+    out
+}
+
+priv fn select_walk(
+    selection: TestSelection,
+    suite: TestSuite,
+    suite_only: bool,
+    skipped: bool,
+    focused: bool,
+    prefix: str,
+    mut out: Vec<PlannedTest>,
+) {
+    let child_skipped: bool = skipped || suite.mode == TestMode.Skip
+    let child_focused: bool = focused || suite.mode == TestMode.Only
+    let here: str = join_name(prefix, suite.name)
+    for i in 0..suite.items.len() {
+        let item: TestItem = suite.items[i].clone()
+        match item {
+            .Test(case) => {
+                let name: str = join_name(here, case.name)
+                let decision: TestDecision = selection.decide(
+                    suite_only,
+                    child_skipped,
+                    child_focused,
+                    case.mode,
+                    name,
+                )
+                out.push(PlannedTest { name: name, decision: decision })
+            },
+            .Suite(child) => select_walk(
+                selection,
+                child,
+                suite_only,
+                child_skipped,
+                child_focused,
+                here,
+                mut out,
+            ),
+        }
+    }
+}
+
+/// Whether any test of `suite` runs under `selection` (`Run.any_runs`).
+pub fn TestSelection.any_runs(selection: TestSelection, suite: TestSuite) -> bool {
+    let suite_only: bool = suite.has_only()
+    let skipped: bool = suite.mode == TestMode.Skip
+    let focused: bool = suite.mode == TestMode.Only
+    let prefix: str = join_name("", suite.name)
+    any_runs_items(selection, suite.items, suite_only, skipped, focused, prefix)
+}
+
+priv fn any_runs_items(
+    selection: TestSelection,
+    items: [TestItem],
+    suite_only: bool,
+    skipped: bool,
+    focused: bool,
+    prefix: str,
+) -> bool {
+    for i in 0..items.len() {
+        let item: TestItem = items[i].clone()
+        match item {
+            .Test(case) => {
+                let name: str = join_name(prefix, case.name)
+                if selection.decide(suite_only, skipped, focused, case.mode, name) == TestDecision.Run {
+                    return true
+                }
+            },
+            .Suite(child) => {
+                let child_skipped: bool = skipped || child.mode == TestMode.Skip
+                let child_focused: bool = focused || child.mode == TestMode.Only
+                let here: str = join_name(prefix, child.name)
+                if any_runs_items(
+                    selection,
+                    child.items,
+                    suite_only,
+                    child_skipped,
+                    child_focused,
+                    here,
+                ) {
+                    return true
+                }
+            },
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Path helpers and app resolution (entry.rs / app_dir.rs)
+// ---------------------------------------------------------------------------
+
+priv fn path_join(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+priv fn parent_opt(path: str) -> Option<str> {
+    try {
+        .Some(std.path.parent_in(std.path.host_flavor(), path)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn file_name_opt(path: str) -> Option<str> {
+    try {
+        .Some(std.path.file_name_in(std.path.host_flavor(), path)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+/// Whether `path` lies under `base`, or equals it.
+priv fn starts_with_path(path: str, base: str) -> bool {
+    if path == base {
+        return true
+    }
+    if base.len() == 0 {
+        return true
+    }
+    std.path.is_under_in(std.path.host_flavor(), path, base)
+}
+
+/// Lexical `Path::strip_prefix`: `None` when `path` is not under `base`.
+priv fn strip_prefix_path(path: str, base: str) -> Option<str> {
+    if path == base {
+        return .Some("")
+    }
+    if base.len() == 0 {
+        return .Some(path.clone())
+    }
+    if std.path.is_under_in(std.path.host_flavor(), path, base) {
+        return .Some(std.path.relative_in(std.path.host_flavor(), base, path))
+    }
+    .None
+}
+
+priv fn follow_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let os_path: std.path.OsPath = std.path.OsPath.from_str(path)
+    try {
+        .Some(std.sys.Fs.stat_follow_os(os_path)?.kind)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    follow_kind(path) is .Some(_)
+}
+
+priv fn is_dir_path(path: str) -> bool needs { std.sys.Fs } {
+    match follow_kind(path) {
+        .Some(kind) => kind is std.sys.FileKind.Dir,
+        .None => false,
+    }
+}
+
+priv fn is_file_path(path: str) -> bool needs { std.sys.Fs } {
+    match follow_kind(path) {
+        .Some(kind) => kind is std.sys.FileKind.File,
+        .None => false,
+    }
+}
+
+/// Canonicalize an existing path, returning the original on failure (the
+/// `dunce::canonicalize(..).unwrap_or_else(..)` pattern used throughout the
+/// Rust code).
+priv fn canonical_or(path: str) -> str needs { std.sys.Fs } {
+    if !path_exists(path) {
+        return path.clone()
+    }
+    try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { .. } => path.clone(),
+    }
+}
+
+/// Canonicalize a required CLI path, failing with the path and OS message.
+pub fn canonicalize_path(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let os_path: std.path.OsPath = std.path.OsPath.from_str(path)
+    let kind: std.sys.FileKind = try {
+        std.sys.Fs.stat_follow_os(os_path)?.kind
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let message: str = "${path}: ${kind.message()}"
+            fail make_error(Error.Kind.PathResolve, path.clone(), message)
+        },
+    }
+    let _ = kind
+    try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let message: str = "${path}: ${kind.message()}"
+            fail make_error(Error.Kind.PathResolve, path.clone(), message)
+        },
+    }
+}
+
+priv enum ConfigRead {
+    Missing
+    Text { text: str }
+    Failed { reason: str }
+}
+
+/// Read a file as UTF-8 or UTF-16 (BOM or NUL-heuristic), as
+/// `nsh_bundler::app_dir::read_optional` does.
+priv fn read_optional_text(path: str) -> ConfigRead needs { std.sys.Fs } {
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                return ConfigRead.Missing
+            }
+            return ConfigRead.Failed { reason: kind.message() }
+        },
+    }
+    decode_config_bytes(bytes)
+}
+
+priv fn read_utf8_text(path: str) -> ConfigRead needs { std.sys.Fs } {
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                return ConfigRead.Missing
+            }
+            return ConfigRead.Failed { reason: kind.message() }
+        },
+    }
+    decode_utf8_bytes(bytes.view_of())
+}
+
+priv fn decode_config_bytes(bytes: [u8]) -> ConfigRead {
+    let n: u64 = bytes.len()
+    if n >= 3u64 && bytes[0] == 0xEFu8 && bytes[1] == 0xBBu8 && bytes[2] == 0xBFu8 {
+        return decode_utf8_bytes(bytes[3u64..n])
+    }
+    if n >= 2u64 && bytes[0] == 0xFFu8 && bytes[1] == 0xFEu8 {
+        return decode_utf16_bytes(bytes[2u64..n], true)
+    }
+    if n >= 2u64 && bytes[0] == 0xFEu8 && bytes[1] == 0xFFu8 {
+        return decode_utf16_bytes(bytes[2u64..n], false)
+    }
+    if n >= 2u64 && bytes[1] == 0u8 {
+        return decode_utf16_bytes(bytes, true)
+    }
+    if n >= 2u64 && bytes[0] == 0u8 {
+        return decode_utf16_bytes(bytes, false)
+    }
+    decode_utf8_bytes(bytes)
+}
+
+priv fn decode_utf8_bytes(bytes: [u8]) -> ConfigRead {
+    let text: str = try {
+        std.bytes.to_str(bytes)?
+    } catch {
+        std.Malformed { .. } => return ConfigRead.Failed { reason: "invalid utf-8" },
+    }
+    ConfigRead.Text { text: text }
+}
+
+priv fn decode_utf16_bytes(bytes: [u8], little: bool) -> ConfigRead {
+    if bytes.len() % 2u64 != 0u64 {
+        return ConfigRead.Failed { reason: "odd number of bytes for UTF-16" }
+    }
+    let count: u64 = bytes.len() / 2u64
+    let units: Vec<u16> = Vec.with_capacity(count)
+    for i in 0..count {
+        let b0: u8 = bytes[i * 2u64]
+        let b1: u8 = bytes[i * 2u64 + 1u64]
+        let unit: u16 = if little {
+            b0.to_u16() | (b1.to_u16() << 8u16)
+        } else {
+            (b0.to_u16() << 8u16) | b1.to_u16()
+        }
+        units.push(unit)
+    }
+    let text: str = try {
+        std.utf16.utf16_to_utf8_strict(units.view_of())?
+    } catch {
+        std.Malformed { .. } => return ConfigRead.Failed { reason: "invalid utf-16" },
+    }
+    ConfigRead.Text { text: text }
+}
+
+priv fn parse_json(text: str) -> Option<std.json.Value> {
+    try {
+        let value: std.json.Value = std.json.Value.parse(text)?
+        Option.Some(value)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+}
+
+/// Whether an `"entry"` value is a non-empty relative path with no `..`.
+priv fn entry_path_inside(entry: str) -> bool {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    if entry.len() == 0 || std.path.is_abs_in(flavor, entry) {
+        return false
+    }
+    if (flavor is std.path.PathFlavor.Windows) && std.path.has_win_prefix(entry) {
+        return false
+    }
+    let n: u64 = entry.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_path_sep(flavor, entry.byte(i)) {
+            i += 1u64
+        }
+        let start: u64 = i
+        while i < n && !is_path_sep(flavor, entry.byte(i)) {
+            i += 1u64
+        }
+        if i > start && i - start == 2u64 && entry.byte(start) == '.' && entry.byte(start + 1u64) == '.' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_path_sep(flavor: std.path.PathFlavor, b: u8) -> bool {
+    if b == '/' {
+        return true
+    }
+    (flavor is std.path.PathFlavor.Windows) && b == '\\'
+}
+
+/// The entry named by `dir/nsh.json`'s `"entry"`, relative to `dir`.
+/// Returns `None` when the config is absent, unparsable, or names no entry.
+pub fn config_entry(dir: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let config: str = path_join(dir, CONFIG_FILE)
+    let text: str = match read_optional_text(config.clone()) {
+        .Missing => return .None,
+        .Failed { reason } => {
+            let message: str = "nsh.json: cannot be read: ${reason}"
+            fail make_error(Error.Kind.ConfigRead, config.clone(), message)
+        },
+        .Text { text } => text,
+    }
+    let root: std.json.Value = match parse_json(text) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let entry_value = match root.get_view("entry") {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let entry: str = match entry_value.as_str() {
+        .Some(value) => value,
+        .None => {
+            let message: str = "\"entry\" must be a path relative to nsh.json, e.g. \"app/App.tsx\""
+            fail make_error(Error.Kind.InvalidEntry, dir.clone(), message)
+        },
+    }
+    if !entry_path_inside(entry) {
+        let quoted: str = std.json.encode(entry)
+        let message: str = "\"entry\": ${quoted} must be a path inside nsh.json's directory, e.g. \"app/App.tsx\""
+        fail make_error(Error.Kind.InvalidEntry, dir.clone(), message)
+    }
+    .Some(path_join(dir, entry))
+}
+
+/// Resolve `path` to an app entry, as `entry::resolve` does: a file is itself;
+/// a directory is its `"root"` Rust app's `nsh.json`, its `"entry"` module, or
+/// a case-insensitive `App.tsx`.
+pub fn resolve_entry(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    if !is_dir_path(path) {
+        if path_exists(path) {
+            return path.clone()
+        }
+        let message: str = "${path} does not exist"
+        fail make_error(Error.Kind.EntryDoesNotExist, path.clone(), message)
+    }
+    let config: str = path_join(path, CONFIG_FILE)
+    match read_optional_text(config.clone()) {
+        .Missing => (),
+        .Failed { reason } => {
+            let message: str = "read ${config}: ${reason}"
+            fail make_error(Error.Kind.ConfigRead, config.clone(), message)
+        },
+        .Text { text } => {
+            match parse_json(text) {
+                .Some(root) => {
+                    if root.get_view("root") is .Some(_) {
+                        return config.clone()
+                    }
+                },
+                .None => (),
+            }
+        },
+    }
+    let named: Option<str> = try {
+        config_entry(path)?
+    } catch {
+        Error { kind, message, .. } => {
+            let wrapped: str = "${config}: ${message}"
+            fail make_error(kind, config.clone(), wrapped)
+        },
+    }
+    match named {
+        .Some(entry) => {
+            if is_file_path(entry) {
+                return entry
+            }
+            let message: str = "${config}: \"entry\" names ${entry}, which does not exist"
+            fail make_error(Error.Kind.EntryNamedMissing, config.clone(), message)
+        },
+        .None => (),
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let message: str = "${path}: ${kind.message()}"
+            fail make_error(Error.Kind.NoAppEntry, path.clone(), message)
+        },
+    }
+    for item in entries {
+        if std.text.eq_ignore_ascii_case(item.name, ENTRY_FILE) {
+            let candidate: str = path_join(path, item.name)
+            if is_file_path(candidate) {
+                return candidate
+            }
+        }
+    }
+    let message: str = "no ${ENTRY_FILE} in ${path}: add one, or pass the entry module"
+    fail make_error(Error.Kind.NoAppEntry, path.clone(), message)
+}
+
+priv fn has_config(dir: str) -> bool needs { std.sys.Fs } {
+    path_exists(path_join(dir, CONFIG_FILE))
+}
+
+priv fn has_entry(dir: str) -> bool needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    for item in entries {
+        if std.text.eq_ignore_ascii_case(item.name, ENTRY_FILE) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn nearest_ancestor_with_config(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let current: Option<str> = parent_opt(dir)
+    while true {
+        match current {
+            .None => return .None,
+            .Some(d) => {
+                if has_config(d.clone()) {
+                    return .Some(d)
+                }
+                current = parent_opt(d)
+            },
+        }
+    }
+    .None
+}
+
+priv fn nearest_ancestor_with_entry(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let current: Option<str> = parent_opt(dir)
+    while true {
+        match current {
+            .None => return .None,
+            .Some(d) => {
+                if has_entry(d.clone()) {
+                    return .Some(d)
+                }
+                current = parent_opt(d)
+            },
+        }
+    }
+    .None
+}
+
+/// The app directory around `dir` (`app_dir::app_dir`).
+pub fn app_dir(dir: str) -> str needs { std.sys.Fs } {
+    if has_config(dir) {
+        return dir.clone()
+    }
+    let nearest_config: Option<str> = nearest_ancestor_with_config(dir)
+    match nearest_config {
+        .Some(root) => {
+            match read_optional_text(path_join(root.clone(), CONFIG_FILE)) {
+                .Failed { .. } => return root.clone(),
+                .Missing => (),
+                .Text { .. } => (),
+            }
+            let named: Option<str> = try {
+                config_entry(root.clone())?
+            } catch {
+                Error { .. } => Option.None,
+            }
+            match named {
+                .Some(entry) => {
+                    match parent_opt(entry) {
+                        .Some(entry_dir) => {
+                            if starts_with_path(canonical_or(dir.clone()), canonical_or(entry_dir)) {
+                                return root.clone()
+                            }
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    if has_entry(dir) {
+        return dir.clone()
+    }
+    match nearest_config {
+        .Some(root) => return root.clone(),
+        .None => (),
+    }
+    match nearest_ancestor_with_entry(dir) {
+        .Some(root) => root,
+        .None => dir.clone(),
+    }
+}
+
+/// The app directory of an entry (`app_dir::app_dir_of`).
+pub fn app_dir_of(entry: str) -> str needs { std.sys.Fs } {
+    let dir: str = match parent_opt(entry) {
+        .Some(parent) => if parent.len() == 0 { "." } else { parent },
+        .None => ".",
+    }
+    app_dir(dir)
+}
+
+/// The app entry a directory or test file belongs to, or the given file itself
+/// for another file (`test::app_entry`).
+pub fn app_entry(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let start: Option<str> = .None
+    if is_dir_path(path) {
+        start = .Some(path.clone())
+    } else if is_test_file(path) {
+        start = parent_opt(path)
+    } else {
+        return path.clone()
+    }
+    let current: Option<str> = start
+    while true {
+        match current {
+            .None => break,
+            .Some(d) => {
+                if path_exists(path_join(d.clone(), CONFIG_FILE)) {
+                    return resolve_entry(d)?
+                }
+                let found: Option<str> = try {
+                    Option.Some(resolve_entry(d.clone())?)
+                } catch {
+                    Error { .. } => Option.None,
+                }
+                match found {
+                    .Some(entry) => return entry,
+                    .None => current = parent_opt(d),
+                }
+            },
+        }
+    }
+    let message: str = "${path}: no app around it (an App.tsx or nsh.json)"
+    fail make_error(Error.Kind.NoAppAround, path.clone(), message)
+}
+
+/// The shared app entry for one or more CLI paths
+/// (`test::app_entry_for_paths`).
+pub fn app_entry_for_paths(paths: [str]) -> str needs { std.sys.Fs } fails { Error } {
+    if paths.len() == 0 {
+        fail make_error(Error.Kind.AtLeastOnePath, "", "at least one path is required")
+    }
+    if paths.len() == 1 {
+        return app_entry(paths[0])?
+    }
+    for path in paths {
+        if !is_dir_path(path) && !is_test_file(path) {
+            let message: str = "${path}: cannot mix an app entry with multiple paths; pass test files or directories, or a single app entry"
+            fail make_error(Error.Kind.CannotMixEntry, path.clone(), message)
+        }
+    }
+    let first_entry: str = app_entry(paths[0])?
+    let first_dir: str = app_dir_of(first_entry.clone())
+    for i in 1..paths.len() {
+        let other_entry: str = app_entry(paths[i])?
+        let other_dir: str = app_dir_of(other_entry)
+        if other_dir != first_dir {
+            let message: str = "all paths passed to `nsh test` must belong to the same app (${first_dir} vs ${other_dir})"
+            fail make_error(Error.Kind.DifferentApps, paths[i].clone(), message)
+        }
+    }
+    first_entry
+}
+
+/// Where the test files of directory `path` start: the parent of the entry
+/// `nsh.json` names, else `path` itself (`test::test_root`).
+pub fn test_root(path: str) -> str needs { std.sys.Fs } {
+    let named: Option<str> = try {
+        config_entry(path)?
+    } catch {
+        Error { .. } => Option.None,
+    }
+    match named {
+        .Some(entry) => match parent_opt(entry) {
+            .Some(parent) => parent,
+            .None => path.clone(),
+        },
+        .None => path.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gitignore rules (the subset of the `ignore` walker's behavior used here)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum IgnoreMatchKind {
+    Ignore
+    Unignore
+    None
+}
+
+priv struct IgnoreRule {
+    pattern: str
+    negated: bool
+    dir_only: bool
+    has_slash: bool
+    anchored: bool
+}
+
+priv struct IgnoreSet {
+    base: str
+    rules: Vec<IgnoreRule>
+}
+
+priv struct IgnoreState {
+    enabled: bool
+    git_sets: Vec<IgnoreSet>
+    exclude: Option<IgnoreSet>
+}
+
+priv fn empty_ignore_state() -> IgnoreState {
+    IgnoreState { enabled: false, git_sets: [], exclude: .None }
+}
+
+priv fn normalize_release_relative(rel: str) -> str {
+    if std.path.host_flavor() is std.path.PathFlavor.Windows {
+        rel.replace_ascii_byte('\\', '/')
+    } else {
+        rel.clone()
+    }
+}
+
+/// `path` relative to `base`, using `/` separators, when strictly inside it.
+priv fn relative_under(path: str, base: str) -> Option<str> {
+    if base.len() == 0 || path == base {
+        return .None
+    }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    if !std.path.is_under_in(flavor, path, base) {
+        return .None
+    }
+    let rel: str = std.path.relative_in(flavor, base, path)
+    Option.Some(normalize_release_relative(rel))
+}
+
+priv fn parse_ignore_set(content: str, base: str) -> IgnoreSet {
+    let rules: Vec<IgnoreRule> = []
+    let first_line: bool = true
+    for raw in std.text.lines(content) {
+        let line: str = raw.clone()
+        if first_line {
+            first_line = false
+            if line.starts_with("\u{feff}") {
+                line = line[3u64..line.len()].clone()
+            }
+        }
+        if line.starts_with("#") {
+            continue
+        }
+        if !line.ends_with("\\ ") {
+            line = std.text.trim_end(line)
+        }
+        if line.len() == 0 {
+            continue
+        }
+        let pattern: str = line.clone()
+        let negated: bool = false
+        let anchored: bool = false
+        if pattern.starts_with("\\!") || pattern.starts_with("\\#") {
+            pattern = pattern[1u64..pattern.len()].clone()
+            if pattern.starts_with("/") {
+                anchored = true
+                pattern = pattern[1u64..pattern.len()].clone()
+            }
+        } else {
+            if pattern.starts_with("!") {
+                negated = true
+                pattern = pattern[1u64..pattern.len()].clone()
+            }
+            if pattern.starts_with("/") {
+                anchored = true
+                pattern = pattern[1u64..pattern.len()].clone()
+            }
+        }
+        let dir_only: bool = false
+        if pattern.ends_with("/") {
+            dir_only = true
+            pattern = pattern[0..pattern.len() - 1u64].clone()
+            if pattern.ends_with("\\") {
+                pattern = pattern[0..pattern.len() - 1u64].clone()
+            }
+        }
+        if pattern.len() == 0 {
+            continue
+        }
+        let has_slash: bool = anchored || pattern.contains("/")
+        rules.push(IgnoreRule {
+            pattern: pattern,
+            negated: negated,
+            dir_only: dir_only,
+            has_slash: has_slash,
+            anchored: anchored,
+        })
+    }
+    IgnoreSet { base: base.clone(), rules: rules }
+}
+
+priv fn load_ignore_set(path: str, base: str) -> Option<IgnoreSet> needs { std.sys.Fs } {
+    match read_utf8_text(path) {
+        .Text { text } => {
+            let set: IgnoreSet = parse_ignore_set(text, base)
+            if set.rules.len() == 0 { .None } else { .Some(set) }
+        },
+        .Missing => .None,
+        .Failed { .. } => .None,
+    }
+}
+
+priv fn load_dir_gitignore(dir: str) -> Option<IgnoreSet> needs { std.sys.Fs } {
+    load_ignore_set(path_join(dir.clone(), ".gitignore"), dir)
+}
+
+priv fn match_ignore_set(set: IgnoreSet, path: str, is_dir: bool) -> IgnoreMatchKind {
+    let rel: str = match relative_under(path, set.base) {
+        .Some(value) => value,
+        .None => return IgnoreMatchKind.None,
+    }
+    let leaf: str = match file_name_opt(rel) {
+        .Some(value) => value,
+        .None => rel.clone(),
+    }
+    let i: u64 = set.rules.len()
+    while i > 0 {
+        i -= 1u64
+        let rule: IgnoreRule = set.rules[i].clone()
+        if rule.dir_only && !is_dir {
+            continue
+        }
+        let matched: bool = if rule.has_slash {
+            match_components(rule.pattern, rel)
+        } else {
+            glob_component(rule.pattern, leaf)
+        }
+        if matched {
+            if rule.negated {
+                return IgnoreMatchKind.Unignore
+            }
+            return IgnoreMatchKind.Ignore
+        }
+    }
+    IgnoreMatchKind.None
+}
+
+priv fn is_ignored(state: IgnoreState, path: str, is_dir: bool) -> bool {
+    if !state.enabled {
+        return false
+    }
+    let i: u64 = state.git_sets.len()
+    while i > 0 {
+        i -= 1u64
+        let set: IgnoreSet = state.git_sets[i].clone()
+        match match_ignore_set(set, path, is_dir) {
+            .Ignore => return true,
+            .Unignore => return false,
+            .None => (),
+        }
+    }
+    match state.exclude.clone() {
+        .Some(set) => match match_ignore_set(set, path, is_dir) {
+            .Ignore => return true,
+            .Unignore => return false,
+            .None => (),
+        },
+        .None => (),
+    }
+    false
+}
+
+priv fn match_components(pattern: str, rel: str) -> bool {
+    let pats: Vec<str> = std.text.split(pattern, "/")
+    let parts: Vec<str> = std.text.split(rel, "/")
+    match_components_here(pats, 0, parts, 0)
+}
+
+priv fn match_components_here(pats: [str], pi: u64, parts: [str], ti: u64) -> bool {
+    if pi == pats.len() {
+        return ti == parts.len()
+    }
+    let pat: str = pats[pi].clone()
+    if pat == "**" {
+        if pi + 1u64 == pats.len() {
+            // Trailing `/**` matches everything inside, not the directory.
+            return ti < parts.len()
+        }
+        let k: u64 = ti
+        while k <= parts.len() {
+            if match_components_here(pats, pi + 1u64, parts, k) {
+                return true
+            }
+            k += 1u64
+        }
+        return false
+    }
+    if ti == parts.len() {
+        return false
+    }
+    glob_component(pat, parts[ti].clone()) && match_components_here(pats, pi + 1u64, parts, ti + 1u64)
+}
+
+priv fn glob_component(pattern: str, name: str) -> bool {
+    glob_here(pattern, 0, name, 0)
+}
+
+priv fn glob_here(p: str, pi: u64, t: str, ti: u64) -> bool {
+    if pi == p.len() {
+        return ti == t.len()
+    }
+    let c: u8 = p.byte(pi)
+    if c == '*' {
+        let next: u64 = pi + 1u64
+        while next < p.len() && p.byte(next) == '*' {
+            next += 1u64
+        }
+        let k: u64 = ti
+        while k <= t.len() {
+            if glob_here(p, next, t, k) {
+                return true
+            }
+            k += 1u64
+        }
+        return false
+    }
+    if c == '?' {
+        if ti < t.len() {
+            return glob_here(p, pi + 1u64, t, ti + 1u64)
+        }
+        return false
+    }
+    if c == '[' {
+        let k: u64 = pi + 1u64
+        let negate: bool = false
+        if k < p.len() && (p.byte(k) == '!' || p.byte(k) == '^') {
+            negate = true
+            k += 1u64
+        }
+        let class_start: u64 = k
+        let closed: bool = false
+        let end: u64 = k
+        while k < p.len() {
+            if p.byte(k) == ']' && k > class_start {
+                closed = true
+                end = k
+                k += 1u64
+                break
+            }
+            k += 1u64
+        }
+        if closed {
+            if ti >= t.len() {
+                return false
+            }
+            let tc: u8 = t.byte(ti)
+            let hit: bool = false
+            let m: u64 = class_start
+            while m < end {
+                let lo: u8 = p.byte(m)
+                if lo == '\\' && m + 1u64 < end {
+                    m += 1u64
+                    lo = p.byte(m)
+                }
+                if m + 2u64 < end && p.byte(m + 1u64) == '-' {
+                    let hi: u8 = p.byte(m + 2u64)
+                    let advance: u64 = 3u64
+                    if hi == '\\' && m + 3u64 < end {
+                        hi = p.byte(m + 3u64)
+                        advance = 4u64
+                    }
+                    if tc >= lo && tc <= hi {
+                        hit = true
+                    }
+                    m += advance
+                } else {
+                    if tc == lo {
+                        hit = true
+                    }
+                    m += 1u64
+                }
+            }
+            if hit != negate {
+                return glob_here(p, k, t, ti + 1u64)
+            }
+            return false
+        }
+        // An unclosed class is a literal `[`.
+    }
+    if c == '\\' && pi + 1u64 < p.len() {
+        if ti < t.len() && t.byte(ti) == p.byte(pi + 1u64) {
+            return glob_here(p, pi + 2u64, t, ti + 1u64)
+        }
+        return false
+    }
+    if ti < t.len() && t.byte(ti) == c {
+        return glob_here(p, pi + 1u64, t, ti + 1u64)
+    }
+    false
+}
+
+priv fn is_skipped_directory_name(name: str) -> bool {
+    if name.len() > 0 && name.byte(0) == '.' {
+        return true
+    }
+    for ignored in IGNORED_DIRECTORIES {
+        if name == ignored {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_git_root(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let current: Option<str> = .Some(dir.clone())
+    while true {
+        match current {
+            .None => return .None,
+            .Some(d) => {
+                if path_exists(path_join(d.clone(), ".git")) {
+                    return .Some(d)
+                }
+                current = parent_opt(d)
+            },
+        }
+    }
+    .None
+}
+
+priv fn git_exclude_file(repo_root: str) -> Option<str> needs { std.sys.Fs } {
+    let dotgit: str = path_join(repo_root.clone(), ".git")
+    if is_dir_path(dotgit.clone()) {
+        return .Some(path_join(path_join(dotgit, "info"), "exclude"))
+    }
+    let text: str = match read_utf8_text(dotgit) {
+        .Text { text } => text,
+        .Missing => return .None,
+        .Failed { .. } => return .None,
+    }
+    let lines: Vec<str> = std.text.lines(text)
+    if lines.len() == 0 {
+        return .None
+    }
+    let first: str = lines[0].clone()
+    if !first.starts_with("gitdir: ") {
+        return .None
+    }
+    let git_dir: str = std.text.trim(first[8u64..first.len()].clone())
+    if !std.path.is_abs_in(std.path.host_flavor(), git_dir) {
+        git_dir = path_join(repo_root.clone(), git_dir)
+    }
+    let common: str = git_dir.clone()
+    match read_utf8_text(path_join(git_dir.clone(), "commondir")) {
+        .Text { text } => {
+            let lines: Vec<str> = std.text.lines(text)
+            if lines.len() > 0 {
+                let line: str = std.text.trim(lines[0].clone())
+                if line.len() > 0 {
+                    if line.starts_with(".") {
+                        common = path_join(git_dir, line)
+                    } else {
+                        common = line
+                    }
+                }
+            }
+        },
+        .Missing => (),
+        .Failed { .. } => (),
+    }
+    Option.Some(path_join(path_join(common, "info"), "exclude"))
+}
+
+priv fn repo_state(repo_root: str) -> IgnoreState needs { std.sys.Fs } {
+    let state: IgnoreState = IgnoreState {
+        enabled: true,
+        git_sets: [],
+        exclude: .None,
+    }
+    match git_exclude_file(repo_root) {
+        .Some(path) => {
+            state.exclude = load_ignore_set(path, repo_root)
+        },
+        .None => (),
+    }
+    state
+}
+
+/// Gitignore/exclude state applying from outside `root` down to `root`'s
+/// parent (and `root`'s own `.gitignore` gets added when the walk enters it).
+priv fn initial_ignore_state(root: str) -> IgnoreState needs { std.sys.Fs } {
+    let git_root: str = match find_git_root(root.clone()) {
+        .Some(value) => value,
+        .None => return empty_ignore_state(),
+    }
+    let state: IgnoreState = repo_state(git_root.clone())
+    if root != git_root {
+        let dirs: Vec<str> = []
+        let current: Option<str> = parent_opt(root.clone())
+        while true {
+            match current {
+                .None => break,
+                .Some(d) => {
+                    dirs.push(d.clone())
+                    if d == git_root {
+                        break
+                    }
+                    current = parent_opt(d)
+                },
+            }
+        }
+        dirs.reverse()
+        for d in dirs {
+            match load_dir_gitignore(d.clone()) {
+                .Some(set) => state.git_sets.push(set),
+                .None => (),
+            }
+        }
+    }
+    state
+}
+
+// ---------------------------------------------------------------------------
+// Directory walk and test file classification
+// ---------------------------------------------------------------------------
+
+/// Walk `dir` for test files, skipping hidden directories (never the root),
+/// `node_modules`, `target`, and git-ignored paths. Returns unsorted discovered
+/// paths and sorted excluded other-runner paths.
+pub fn find_tests(dir: str, runners: [str]) -> DirectoryTests needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    let others: Map<str, str> = Map.new<str, str>()
+    let state: IgnoreState = initial_ignore_state(dir.clone())
+    let ancestors: Vec<str> = []
+    walk_tests(dir, runners, state, mut ancestors, mut files, mut others)
+    files.sort()
+    files.dedup()
+    let excluded: Vec<OtherFile> = []
+    let keys: [str] = others.keys_view()
+    let vals: [str] = others.values_view()
+    for i in 0..others.len() {
+        excluded.push(OtherFile { path: keys[i].clone(), runner: vals[i].clone() })
+    }
+    excluded.sort_by(|a: OtherFile, b: OtherFile| -> std.Ordering { a.path.cmp(b.path) })
+    DirectoryTests { files: files, excluded: excluded }
+}
+
+priv fn walk_tests(
+    dir: str,
+    runners: [str],
+    state: IgnoreState,
+    mut ancestors: Vec<str>,
+    mut files: Vec<str>,
+    mut others: Map<str, str>,
+) needs { std.sys.Fs } {
+    let canonical: str = canonical_or(dir.clone())
+    if ancestors.contains(canonical) {
+        return
+    }
+    ancestors.push(canonical)
+    defer ancestors.truncate(ancestors.len() - 1u64)
+    let local: IgnoreState = state.clone()
+    if path_exists(path_join(dir.clone(), ".git")) {
+        local = repo_state(dir.clone())
+    }
+    if local.enabled {
+        match load_dir_gitignore(dir.clone()) {
+            .Some(set) => local.git_sets.push(set),
+            .None => (),
+        }
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir.clone())?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    for i in 0..entries.len() {
+        let name: str = entries[i].name.clone()
+        let child: str = path_join(dir, name)
+        let kind: std.sys.FileKind = follow_kind(child) ?? std.sys.FileKind.Other
+        if kind is std.sys.FileKind.Other {
+            continue
+        }
+        if kind is std.sys.FileKind.Dir {
+            if is_skipped_directory_name(name) {
+                continue
+            }
+            if is_ignored(local, child, true) {
+                continue
+            }
+            walk_tests(
+                child,
+                runners,
+                local,
+                mut ancestors,
+                mut files,
+                mut others,
+            )
+        } else if kind is std.sys.FileKind.File {
+            if !is_test_filename(child) {
+                continue
+            }
+            if is_ignored(local, child, false) {
+                continue
+            }
+            let runner: Option<str> = match read_utf8_text(child) {
+                .Text { text } => other_runner(text, runners),
+                .Missing => .None,
+                .Failed { .. } => .None,
+            }
+            match runner {
+                .Some(value) => {
+                    others.insert(child, value)
+                },
+                .None => files.push(child),
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Last-failed state (failed.rs)
+// ---------------------------------------------------------------------------
+
+/// The path of `last-failed.json` under `work_dir`.
+pub fn last_failed_path(work_dir: str) -> str {
+    path_join(work_dir, LAST_FAILED_FILE)
+}
+
+/// The portable key stored for `file` in `last-failed.json`: relative to
+/// `app_dir` when inside it, else absolute, with `/` separators.
+pub fn file_key(app_dir: str, file: str) -> str {
+    let shown: str = match strip_prefix_path(file, app_dir) {
+        .Some(rel) => rel,
+        .None => file.clone(),
+    }
+    shown.replace_ascii_byte('\\', '/')
+}
+
+priv fn parse_last_failed(text: str, path: str) -> LastFailed fails { Error } {
+    let root: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            let message: str = "parse ${path}: malformed JSON"
+            fail make_error(Error.Kind.LastFailedParse, path.clone(), message)
+        },
+    }
+    let version: u32 = match root.get_view("version") {
+        .Some(value) => match value.as_u64() {
+            .Some(n) => if n <= 4294967295u64 {
+                n.to_u32()
+            } else {
+                let message: str = "parse ${path}: version is out of range"
+                fail make_error(Error.Kind.LastFailedParse, path.clone(), message)
+            },
+            .None => {
+                let message: str = "parse ${path}: version must be an unsigned integer"
+                fail make_error(Error.Kind.LastFailedParse, path.clone(), message)
+            },
+        },
+        .None => {
+            let message: str = "parse ${path}: missing field version"
+            fail make_error(Error.Kind.LastFailedParse, path.clone(), message)
+        },
+    }
+    let failures_value = match root.get_view("failures") {
+        .Some(value) => value,
+        .None => {
+            let message: str = "parse ${path}: missing field failures"
+            fail make_error(Error.Kind.LastFailedParse, path.clone(), message)
+        },
+    }
+    if !(failures_value.kind() is .Array) {
+        let message: str = "parse ${path}: failures must be an array"
+        fail make_error(Error.Kind.LastFailedParse, path.clone(), message)
+    }
+    let count: u64 = failures_value.len()
+    let failures: Vec<FailedTest> = []
+    for i in 0..count {
+        let item = match failures_value.at_view(i) {
+            .Some(value) => value,
+            .None => {
+                let message: str = "parse ${path}: failures entry is missing"
+                fail make_error(Error.Kind.LastFailedParse, path.clone(), message)
+            },
+        }
+        if !(item.kind() is .Object) {
+            let message: str = "parse ${path}: failure entry must be an object"
+            fail make_error(Error.Kind.LastFailedParse, path.clone(), message)
+        }
+        let file: str = match item.get_view("file") {
+            .Some(value) => match value.as_str() {
+                .Some(text) => text,
+                .None => {
+                    let message: str = "parse ${path}: failure file must be a string"
+                    fail make_error(Error.Kind.LastFailedParse, path.clone(), message)
+                },
+            },
+            .None => {
+                let message: str = "parse ${path}: failure is missing file"
+                fail make_error(Error.Kind.LastFailedParse, path.clone(), message)
+            },
+        }
+        let test_name: Option<str> = match item.get_view("test") {
+            .None => Option.None,
+            .Some(value) => {
+                if value.is_null() {
+                    Option.None
+                } else {
+                    match value.as_str() {
+                        .Some(text) => Option.Some(text),
+                        .None => {
+                            let message: str = "parse ${path}: failure test must be a string or null"
+                            fail make_error(Error.Kind.LastFailedParse, path.clone(), message)
+                        },
+                    }
+                }
+            },
+        }
+        failures.push(FailedTest { file: file, test_name: test_name })
+    }
+    LastFailed { version: version, failures: failures }
+}
+
+priv struct FailedMerge {
+    path: str
+    whole: bool
+    names: Vec<str>
+}
+
+/// Load `.nsh/test/last-failed.json` and resolve recorded files under
+/// `app_dir`. Returns `None` when there is no usable record.
+pub fn load_last_failed(
+    work_dir: str,
+    app_dir: str,
+) -> Option<Vec<FailedFile>> needs { std.sys.Fs } fails { Error } {
+    let path: str = last_failed_path(work_dir)
+    let text: str = match read_utf8_text(path.clone()) {
+        .Missing => return .None,
+        .Failed { reason } => {
+            let message: str = "read ${path}: ${reason}"
+            fail make_error(Error.Kind.LastFailedRead, path.clone(), message)
+        },
+        .Text { text } => text,
+    }
+    let state: LastFailed = parse_last_failed(text, path)?
+    if state.version != LAST_FAILED_VERSION || state.failures.len() == 0 {
+        return .None
+    }
+    let merged: Vec<FailedMerge> = []
+    for i in 0..state.failures.len() {
+        let failure: FailedTest = state.failures[i].clone()
+        let FailedTest { file: raw, test_name } = failure
+        let candidate: str = if std.path.is_abs_in(std.path.host_flavor(), raw) {
+            raw
+        } else {
+            path_join(app_dir, raw)
+        }
+        let resolved: str = match canonical_existing(candidate) {
+            .Some(value) => value,
+            .None => continue,
+        }
+        let existing: Option<u64> = find_merge(merged, resolved)
+        match test_name {
+            .None => match existing {
+                .Some(at) => {
+                    merged[at].whole = true
+                    merged[at].names.clear()
+                },
+                .None => {
+                    merged.push(FailedMerge { path: resolved, whole: true, names: [] })
+                },
+            },
+            .Some(name) => match existing {
+                .Some(at) => {
+                    if !merged[at].whole && !merged[at].names.contains(name) {
+                        merged[at].names.push(name.clone())
+                    }
+                },
+                .None => {
+                    let names: Vec<str> = [name]
+                    merged.push(FailedMerge { path: resolved, whole: false, names: names })
+                },
+            },
+        }
+    }
+    if merged.len() == 0 {
+        return .None
+    }
+    let out: Vec<FailedFile> = []
+    for entry in move merged {
+        let tests: Vec<str> = if entry.whole { [] } else { entry.names }
+        out.push(FailedFile { path: entry.path, tests: tests })
+    }
+    out.sort_by(|a: FailedFile, b: FailedFile| -> std.Ordering { a.path.cmp(b.path) })
+    Option.Some(out)
+}
+
+priv fn canonical_existing(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !path_exists(path) {
+        return .None
+    }
+    try {
+        Option.Some(std.sys.Fs.resolve(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+}
+
+priv fn find_merge(items: [FailedMerge], path: str) -> Option<u64> {
+    for i in 0..items.len() {
+        if items[i].path == path {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Plan assembly
+// ---------------------------------------------------------------------------
+
+/// Resolve paths and build the test plan the CLI would run.
+///
+/// With `canonicalize: true` (default), input paths are canonicalized like
+/// the CLI does, and an empty path list defaults to `"."` like `nsh test`.
+pub fn plan(
+    paths: [str],
+    options: PlanOptions,
+) -> Plan needs { std.sys.Fs } fails { Error } {
+    let input: Vec<str> = []
+    if paths.len() == 0 {
+        input.push(".")
+    } else {
+        for path in paths {
+            input.push(path.clone())
+        }
+    }
+    let resolved: Vec<str> = []
+    for i in 0..input.len() {
+        let path: str = input[i].clone()
+        if options.canonicalize {
+            resolved.push(canonicalize_path(path)?)
+        } else {
+            resolved.push(path)
+        }
+    }
+    let entry: str = app_entry_for_paths(resolved)?
+    let app_dir: str = app_dir_of(entry.clone())
+    let work_dir: str = path_join(app_dir.clone(), ".nsh/test")
+    let active_runners: Vec<str> = other_runners(app_dir.clone())
+    let rules: Rules = Rules {
+        suffixes: [TEST_SUFFIXES[0].clone(), TEST_SUFFIXES[1].clone()],
+        ignored_directories: [
+            IGNORED_DIRECTORIES[0].clone(),
+            IGNORED_DIRECTORIES[1].clone(),
+        ],
+        skip_hidden_directories: true,
+        respect_git_ignore: true,
+        other_runners: active_runners.clone(),
+    }
+    let steps_mode: bool = resolved.len() == 1
+        && !is_test_file(resolved[0])
+        && !is_dir_path(resolved[0])
+    if steps_mode {
+        if options.only_failed {
+            fail make_error(
+                Error.Kind.OnlyFailedSteps,
+                resolved[0].clone(),
+                "--only-failed applies to test files, not an app entry or --attach",
+            )
+        }
+        let selections: Vec<Selection> = [Selection {
+            kind: Selection.Kind.AppEntry,
+            path: resolved[0].clone(),
+            test_root: resolved[0].clone(),
+            files: [],
+        }]
+        return Plan {
+            entry: entry,
+            app_dir: app_dir,
+            work_dir: work_dir,
+            mode: PlanMode.AppSteps,
+            files: [],
+            selections: selections,
+            excluded: [],
+            rules: rules,
+            filters: TestFilter.new(options.filters),
+            only_tests: [],
+            others_note: "",
+            note: "",
+            status: Status.Ready,
+        }
+    }
+    let files: Vec<str> = []
+    let selections: Vec<Selection> = []
+    let others: Map<str, str> = Map.new<str, str>()
+    for i in 0..resolved.len() {
+        let path: str = resolved[i].clone()
+        if is_test_file(path.clone()) {
+            let own: Vec<str> = [path.clone()]
+            selections.push(Selection {
+                kind: Selection.Kind.TestFile,
+                path: path.clone(),
+                test_root: path.clone(),
+                files: own,
+            })
+            files.push(path)
+        } else if is_dir_path(path.clone()) {
+            let root: str = test_root(path.clone())
+            let found: DirectoryTests = find_tests(root.clone(), active_runners)
+            selections.push(Selection {
+                kind: Selection.Kind.Directory,
+                path: path.clone(),
+                test_root: root,
+                files: found.files.clone(),
+            })
+            for j in 0..found.files.len() {
+                files.push(found.files[j].clone())
+            }
+            for j in 0..found.excluded.len() {
+                let excluded: OtherFile = found.excluded[j].clone()
+                let excluded_path: str = excluded.path.clone()
+                let excluded_runner: str = excluded.runner.clone()
+                others.insert(excluded_path, excluded_runner)
+            }
+        } else {
+            let message: str = "${path}: cannot mix an app entry with multiple paths; pass test files or directories, or a single app entry"
+            fail make_error(Error.Kind.CannotMixEntry, path.clone(), message)
+        }
+    }
+    files.sort()
+    files.dedup()
+    // Explicit test files run even if written for another runner.
+    let remaining: Vec<OtherFile> = []
+    let keys: [str] = others.keys_view()
+    let vals: [str] = others.values_view()
+    for i in 0..others.len() {
+        let other_path: str = keys[i].clone()
+        if !contains_sorted(files, other_path.clone()) {
+            remaining.push(OtherFile { path: other_path, runner: vals[i].clone() })
+        }
+    }
+    remaining.sort_by(|a: OtherFile, b: OtherFile| -> std.Ordering { a.path.cmp(b.path) })
+    let others_note: str = if remaining.len() == 0 { "" } else { others_line(remaining) }
+    if files.len() == 0 && !(options.has_crates && !options.targeted) {
+        let listed: str = ""
+        for i in 0..resolved.len() {
+            if i > 0 {
+                listed.push(", ")
+            }
+            listed.push(resolved[i].clone())
+        }
+        let crates_note: str = if options.has_crates {
+            ", and the crates' Rust tests run without --target"
+        } else {
+            ""
+        }
+        let message: str = "no test files in ${listed}: tests are `*.test.tsx` / `*.test.ts` files importing nsh/test${crates_note}"
+        fail make_error(Error.Kind.NoTestFiles, "", message)
+    }
+    let status: Status = Status.Ready
+    let note: str = ""
+    let only_tests: Vec<FileTests> = []
+    if options.only_failed {
+        match load_last_failed(work_dir.clone(), app_dir.clone())? {
+            .None => {
+                status = Status.NoFailedRecorded
+                note = "no failed tests recorded from the previous run"
+                files = []
+            },
+            .Some(records) => {
+                let kept: Vec<str> = []
+                let selected: Vec<FileTests> = []
+                for i in 0..files.len() {
+                    let file: str = files[i].clone()
+                    let key: str = canonical_or(file.clone())
+                    match find_failed_file(records, key) {
+                        .Some(index) => {
+                            kept.push(file.clone())
+                            if records[index].tests.len() > 0 {
+                                selected.push(FileTests {
+                                    file: file,
+                                    names: records[index].tests.clone(),
+                                })
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+                if kept.len() == 0 {
+                    status = Status.NoFailedMatched
+                    note = "no previously failed tests matched the given paths"
+                    files = []
+                    only_tests = []
+                } else {
+                    files = kept
+                    only_tests = selected
+                }
+            },
+        }
+    }
+    Plan {
+        entry: entry,
+        app_dir: app_dir,
+        work_dir: work_dir,
+        mode: PlanMode.TestFiles,
+        files: files,
+        selections: selections,
+        excluded: remaining,
+        rules: rules,
+        filters: TestFilter.new(options.filters),
+        only_tests: only_tests,
+        others_note: others_note,
+        note: note,
+        status: status,
+    }
+}
+
+priv fn contains_sorted(items: [str], wanted: str) -> bool {
+    let low: u64 = 0
+    let high: u64 = items.len()
+    while low < high {
+        let mid: u64 = low + (high - low) / 2u64
+        let order: std.Ordering = items[mid].cmp(wanted)
+        if order is std.Ordering.Equal {
+            return true
+        }
+        if order is std.Ordering.Less {
+            low = mid + 1u64
+        } else {
+            high = mid
+        }
+    }
+    false
+}
+
+priv fn find_failed_file(records: [FailedFile], path: str) -> Option<u64> {
+    for i in 0..records.len() {
+        if records[i].path == path {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The filter and exact allowlist for `file` in a plan.
+pub fn Plan.test_selection(plan: Plan, file: str) -> TestSelection {
+    let selection: TestSelection = TestSelection { filter: plan.filters.clone(), only_tests: .None }
+    for i in 0..plan.only_tests.len() {
+        if plan.only_tests[i].file == file {
+            let names: Vec<str> = plan.only_tests[i].names.clone()
+            return selection.with_only_tests(names)
+        }
+    }
+    selection
+}

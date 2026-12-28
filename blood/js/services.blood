@@ -1,0 +1,810 @@
+/// Browser-style service globals for one QuickJS surface: console,
+/// performance, timers, animation frames and microtasks. All state lives on
+/// the private per-surface `STATE` object; native callbacks dispatch through
+/// operations 250..299. No JavaScript source is injected.
+namespace bsh.js
+
+const SVC_OP_SET_TIMEOUT: u32 = 250
+const SVC_OP_SET_INTERVAL: u32 = 251
+const SVC_OP_CLEAR_TIMER: u32 = 252
+const SVC_OP_REQUEST_FRAME: u32 = 253
+const SVC_OP_CANCEL_FRAME: u32 = 254
+const SVC_OP_CONSOLE: u32 = 255
+const SVC_OP_PERFORMANCE_NOW: u32 = 256
+const SVC_OP_QUEUE_MICROTASK: u32 = 257
+const SVC_OP_MICROTASK_RUN: u32 = 258
+
+const SVC_KIND_EMPTY: u32 = 0
+const SVC_KIND_NUMBER: u32 = 2
+const SVC_KIND_STRING: u32 = 3
+const SVC_KIND_FUNCTION: u32 = 4
+const SVC_KIND_ARRAY: u32 = 5
+const SVC_KIND_OBJECT: u32 = 6
+
+const SVC_FRAME_MS: f64 = 16.666666666666668
+/// Delays past the exact integer millisecond range of a JS number are not
+/// scheduled, as an Instant that cannot hold them is skipped.
+const SVC_MAX_TIMER_DELAY: f64 = 9007199254740991.0
+const SVC_CONSOLE_LIMIT: u64 = 512
+const SVC_CONSOLE_LINE_BYTES: u64 = 4096
+/// A self-rescheduling zero-delay callback stops here instead of keeping a
+/// deterministic advance busy forever.
+const SVC_MAX_ADVANCE_ROUNDS: u64 = 10_000
+const SVC_MAX_JOB_ROUNDS: u64 = 64
+
+/// Installs the service globals and their private per-surface state.
+/// `STATE.consoleLog` is a private null-prototype list of the newest bounded
+/// console lines, readable by the host.
+pub fn Cx.install_services(cx: Cx) needs { Native } {
+    let mark = Native.mark(cx)
+    defer Native.release(cx, mark)
+    let global = Native.global(cx)
+    let previous = Cx.get(cx, STATE, "services")
+    let quick_microtask = Cx.get(cx, global, "queueMicrotask")
+    let json = Cx.get(cx, global, "JSON")
+    let stringify = Cx.get(cx, json, "stringify")
+    let error_ctor = Cx.get(cx, global, "Error")
+    let is_error = Cx.get(cx, error_ctor, "isError")
+    if Native.kind(cx, previous) == SVC_KIND_OBJECT {
+        let saved_quick = Cx.get(cx, previous, "quickMicrotask")
+        if Native.kind(cx, saved_quick) == SVC_KIND_FUNCTION {
+            quick_microtask = saved_quick
+        }
+        let saved_stringify = Cx.get(cx, previous, "stringify")
+        if Native.kind(cx, saved_stringify) == SVC_KIND_FUNCTION {
+            stringify = saved_stringify
+        }
+        let saved_is_error = Cx.get(cx, previous, "isError")
+        if Native.kind(cx, saved_is_error) == SVC_KIND_FUNCTION {
+            is_error = saved_is_error
+        }
+    }
+    let services = Native.object(cx)
+    Cx.set(cx, services, "clock", Native.number(cx, 0.0))
+    Cx.set(cx, services, "nextTimer", Cx.num(cx, 0))
+    Cx.set(cx, services, "timers", Native.list(cx))
+    Cx.set(cx, services, "nextFrame", Cx.num(cx, 0))
+    Cx.set(cx, services, "frames", Native.list(cx))
+    Cx.set(cx, services, "runningFrames", Native.list(cx))
+    Cx.set(cx, services, "frameDue", UNDEFINED)
+    Cx.set(cx, services, "lastFrame", UNDEFINED)
+    Cx.set(cx, services, "quickMicrotask", quick_microtask)
+    Cx.set(cx, services, "stringify", stringify)
+    Cx.set(cx, services, "isError", is_error)
+    Cx.set(cx, STATE, "services", services)
+    Cx.set(cx, STATE, "consoleLog", Native.list(cx))
+
+    let console_obj = Native.object(cx)
+    Cx.set(cx, console_obj, "log", Native.function(cx, SVC_OP_CONSOLE, Cx.num(cx, 0)))
+    Cx.set(cx, console_obj, "info", Native.function(cx, SVC_OP_CONSOLE, Cx.num(cx, 1)))
+    Cx.set(cx, console_obj, "debug", Native.function(cx, SVC_OP_CONSOLE, Cx.num(cx, 2)))
+    Cx.set(cx, console_obj, "warn", Native.function(cx, SVC_OP_CONSOLE, Cx.num(cx, 3)))
+    Cx.set(cx, console_obj, "error", Native.function(cx, SVC_OP_CONSOLE, Cx.num(cx, 4)))
+    Cx.set(cx, global, "console", console_obj)
+
+    let perf = Native.object(cx)
+    Cx.set(cx, perf, "now", Native.function(cx, SVC_OP_PERFORMANCE_NOW, UNDEFINED))
+    Cx.set(cx, perf, "timeOrigin", Native.number(cx, 0.0))
+    Cx.set(cx, global, "performance", perf)
+
+    Cx.set(cx, global, "setTimeout", Native.function(cx, SVC_OP_SET_TIMEOUT, UNDEFINED))
+    Cx.set(cx, global, "setInterval", Native.function(cx, SVC_OP_SET_INTERVAL, UNDEFINED))
+    Cx.set(cx, global, "clearTimeout", Native.function(cx, SVC_OP_CLEAR_TIMER, UNDEFINED))
+    Cx.set(cx, global, "clearInterval", Native.function(cx, SVC_OP_CLEAR_TIMER, UNDEFINED))
+    Cx.set(cx, global, "requestAnimationFrame", Native.function(cx, SVC_OP_REQUEST_FRAME, UNDEFINED))
+    Cx.set(cx, global, "cancelAnimationFrame", Native.function(cx, SVC_OP_CANCEL_FRAME, UNDEFINED))
+    Cx.set(cx, global, "queueMicrotask", Native.function(cx, SVC_OP_QUEUE_MICROTASK, UNDEFINED))
+}
+
+/// Handles native service callbacks (operations 250..299).
+pub fn Cx.services(cx: Cx, op: u32, capture: u32, args: [u32]) -> u32 needs { Native } {
+    let mark = Native.mark(cx)
+    if op == SVC_OP_SET_TIMEOUT || op == SVC_OP_SET_INTERVAL {
+        let repeat = op == SVC_OP_SET_INTERVAL
+        let id = svc_start_timer(cx, args, repeat)
+        if Native.failed(cx) != 0 {
+            Native.release(cx, mark)
+            return EXCEPTION
+        }
+        Native.release(cx, mark)
+        return Native.number(cx, id.to_f64())
+    }
+    if op == SVC_OP_CLEAR_TIMER {
+        svc_clear_timer(cx, args)
+        Native.release(cx, mark)
+        return UNDEFINED
+    }
+    if op == SVC_OP_REQUEST_FRAME {
+        let id = svc_start_frame(cx, args)
+        if Native.failed(cx) != 0 {
+            Native.release(cx, mark)
+            return EXCEPTION
+        }
+        Native.release(cx, mark)
+        return Native.number(cx, id.to_f64())
+    }
+    if op == SVC_OP_CANCEL_FRAME {
+        svc_cancel_frame(cx, args)
+        Native.release(cx, mark)
+        return UNDEFINED
+    }
+    if op == SVC_OP_CONSOLE {
+        svc_console(cx, args)
+        Native.release(cx, mark)
+        return UNDEFINED
+    }
+    if op == SVC_OP_PERFORMANCE_NOW {
+        let services = svc_services(cx)
+        let now = svc_clock(cx, services)
+        if Native.failed(cx) != 0 {
+            Native.release(cx, mark)
+            return EXCEPTION
+        }
+        Native.release(cx, mark)
+        return Native.number(cx, now)
+    }
+    if op == SVC_OP_QUEUE_MICROTASK {
+        svc_queue_microtask(cx, args)
+        if Native.failed(cx) != 0 {
+            Native.release(cx, mark)
+            return EXCEPTION
+        }
+        Native.release(cx, mark)
+        return UNDEFINED
+    }
+    if op == SVC_OP_MICROTASK_RUN {
+        svc_microtask_run(cx, capture)
+        Native.release(cx, mark)
+        return UNDEFINED
+    }
+    Native.release(cx, mark)
+    Native.raise(cx, "Unknown service operation")
+}
+
+/// Advances the deterministic test clock by `millis`, running timers and
+/// animation frames at their deadlines on the way. Work that keeps
+/// rescheduling itself at once stops after a bounded number of rounds.
+pub fn Cx.advance(cx: Cx, millis: u64) needs { Native } {
+    let mark = Native.mark(cx)
+    defer Native.release(cx, mark)
+    let services = svc_services(cx)
+    if Native.kind(cx, services) != SVC_KIND_OBJECT {
+        return
+    }
+    let now = svc_clock(cx, services)
+    let to = now + millis.to_f64()
+    svc_drain_jobs(cx)
+    let rounds: u64 = 0
+    while rounds < SVC_MAX_ADVANCE_ROUNDS {
+        if Native.expired(cx) != 0 {
+            break
+        }
+        if !svc_advance_once(cx, to) {
+            break
+        }
+        rounds += 1
+    }
+    let current = svc_clock(cx, services)
+    if current < to {
+        svc_set_clock(cx, services, to)
+    }
+    svc_drain_jobs(cx)
+}
+
+priv fn svc_services(cx: Cx) -> u32 needs { Native } {
+    Cx.get(cx, STATE, "services")
+}
+
+priv fn svc_field_number(cx: Cx, obj: u32, key: str) -> f64 needs { Native } {
+    Native.numeric(cx, Cx.get(cx, obj, key))
+}
+
+priv fn svc_set_field_number(cx: Cx, obj: u32, key: str, value: f64) needs { Native } {
+    Cx.set(cx, obj, key, Native.number(cx, value))
+}
+
+priv fn svc_clock(cx: Cx, services: u32) -> f64 needs { Native } {
+    svc_field_number(cx, services, "clock")
+}
+
+priv fn svc_set_clock(cx: Cx, services: u32, value: f64) needs { Native } {
+    svc_set_field_number(cx, services, "clock", value)
+}
+
+priv fn svc_safe_text(cx: Cx, value: u32) -> str needs { Native } {
+    if Native.failed(cx) != 0 {
+        let _ = Native.error(cx)
+    }
+    let text = cx.text(value)
+    if Native.failed(cx) != 0 {
+        let _ = Native.error(cx)
+        return ""
+    }
+    text
+}
+
+priv fn svc_safe_get(cx: Cx, obj: u32, key: str) -> u32 needs { Native } {
+    if Native.failed(cx) != 0 {
+        let _ = Native.error(cx)
+    }
+    let value = Cx.get(cx, obj, key)
+    if Native.failed(cx) != 0 || value == EXCEPTION {
+        if Native.failed(cx) != 0 {
+            let _ = Native.error(cx)
+        }
+        return UNDEFINED
+    }
+    value
+}
+
+priv fn svc_safe_json(cx: Cx, value: u32) -> Option<str> needs { Native } {
+    if Native.failed(cx) != 0 {
+        let _ = Native.error(cx)
+    }
+    let services = svc_services(cx)
+    let stringify = Cx.get(cx, services, "stringify")
+    if Native.kind(cx, stringify) != SVC_KIND_FUNCTION {
+        return .None
+    }
+    let result = Native.call(cx, stringify, UNDEFINED, [value])
+    if Native.failed(cx) != 0 || result == EXCEPTION {
+        if Native.failed(cx) != 0 {
+            let _ = Native.error(cx)
+        }
+        return .None
+    }
+    if Native.kind(cx, result) != SVC_KIND_STRING {
+        return .None
+    }
+    .Some(svc_safe_text(cx, result))
+}
+
+priv fn svc_is_error(cx: Cx, value: u32) -> bool needs { Native } {
+    let services = svc_services(cx)
+    let is_error = Cx.get(cx, services, "isError")
+    if Native.kind(cx, is_error) != SVC_KIND_FUNCTION {
+        return false
+    }
+    let result = Native.call(cx, is_error, UNDEFINED, [value])
+    if Native.failed(cx) != 0 || result == EXCEPTION {
+        if Native.failed(cx) != 0 {
+            let _ = Native.error(cx)
+        }
+        return false
+    }
+    Native.truthy(cx, result) != 0
+}
+
+priv fn svc_format_value(cx: Cx, value: u32, mut out: str) needs { Native } {
+    let kind = Native.kind(cx, value)
+    if kind == SVC_KIND_STRING {
+        out.push(svc_safe_text(cx, value))
+        return
+    }
+    if kind == SVC_KIND_FUNCTION {
+        let name_ref = svc_safe_get(cx, value, "name")
+        let name = ""
+        if Native.kind(cx, name_ref) != SVC_KIND_EMPTY {
+            name = svc_safe_text(cx, name_ref)
+        }
+        out.push("[Function ")
+        if name.len() == 0 {
+            out.push("(anonymous)")
+        } else {
+            out.push(name)
+        }
+        out.push("]")
+        return
+    }
+    if kind == SVC_KIND_ARRAY {
+        match svc_safe_json(cx, value) {
+            .Some(json) => out.push(json),
+            .None => out.push(svc_safe_text(cx, value)),
+        }
+        return
+    }
+    if kind == SVC_KIND_OBJECT {
+        if svc_is_error(cx, value) {
+            let base = svc_safe_text(cx, value)
+            let stack_ref = svc_safe_get(cx, value, "stack")
+            let stack = ""
+            if Native.kind(cx, stack_ref) == SVC_KIND_STRING {
+                stack = svc_safe_text(cx, stack_ref)
+            }
+            if stack.len() == 0 {
+                out.push(base)
+            } else if base.len() > 0 && !stack.starts_with(base) {
+                out.push(base)
+                out.push("\n")
+                out.push(stack)
+            } else {
+                out.push(stack)
+            }
+            return
+        }
+        match svc_safe_json(cx, value) {
+            .Some(json) => out.push(json),
+            .None => out.push(svc_safe_text(cx, value)),
+        }
+        return
+    }
+    out.push(svc_safe_text(cx, value))
+}
+
+priv fn svc_append_console(cx: Cx, line: str) needs { Native } {
+    let log = Cx.get(cx, STATE, "consoleLog")
+    if Native.kind(cx, log) != SVC_KIND_ARRAY {
+        log = Native.list(cx)
+        Cx.set(cx, STATE, "consoleLog", log)
+    }
+    let len = Native.length(cx, log).to_u64()
+    if len >= SVC_CONSOLE_LIMIT {
+        let i: u64 = 1
+        while i < len {
+            let value = Native.at(cx, log, i.to_u32())
+            Native.put(cx, log, (i - 1).to_u32(), value)
+            i += 1
+        }
+        Native.truncate(cx, log, (len - 1).to_u32())
+    }
+    if line.len() > SVC_CONSOLE_LINE_BYTES {
+        let cut = std.text.floor_char_boundary(line, SVC_CONSOLE_LINE_BYTES)
+        let short = line[0..cut].clone()
+        Cx.push(cx, log, Native.string(cx, short))
+    } else {
+        Cx.push(cx, log, Native.string(cx, line))
+    }
+}
+
+priv fn svc_console(cx: Cx, args: [u32]) needs { Native } {
+    let line = ""
+    let argc = args.len()
+    let i: u64 = 0
+    while i < argc {
+        if i > 0 {
+            line.push(" ")
+        }
+        svc_format_value(cx, arg(args, i), mut line)
+        i += 1
+    }
+    svc_append_console(cx, line)
+}
+
+priv fn svc_report_pending(cx: Cx) needs { Native } {
+    if Native.failed(cx) == 0 {
+        return
+    }
+    let error = Native.error(cx)
+    let line = "uncaught exception: "
+    svc_format_value(cx, error, mut line)
+    if Native.failed(cx) != 0 {
+        let _ = Native.error(cx)
+    }
+    svc_append_console(cx, line)
+    if Native.failed(cx) != 0 {
+        let _ = Native.error(cx)
+    }
+}
+
+priv fn svc_drain_jobs(cx: Cx) needs { Native } {
+    let rounds: u64 = 0
+    while rounds < SVC_MAX_JOB_ROUNDS {
+        if Native.expired(cx) != 0 {
+            return
+        }
+        if Native.failed(cx) != 0 {
+            svc_report_pending(cx)
+        }
+        let _ = Native.jobs(cx, UNDEFINED)
+        if Native.failed(cx) != 0 {
+            svc_report_pending(cx)
+            rounds += 1
+            continue
+        }
+        break
+    }
+}
+
+priv fn svc_invoke_handler(cx: Cx, owner: u32, callback: u32, args: [u32]) needs { Native } {
+    if Native.failed(cx) != 0 {
+        svc_report_pending(cx)
+    }
+    let result = Cx.run_owned(cx, owner, callback, args)
+    if result == EXCEPTION || Native.failed(cx) != 0 {
+        svc_report_pending(cx)
+    }
+    Cx.flush(cx)
+    if Native.failed(cx) != 0 {
+        svc_report_pending(cx)
+    }
+}
+
+priv fn svc_run_handler(cx: Cx, owner: u32, callback: u32, args: [u32]) needs { Native } {
+    svc_invoke_handler(cx, owner, callback, args)
+    svc_drain_jobs(cx)
+}
+
+priv fn svc_parse_handle(cx: Cx, value: u32) -> Option<u32> needs { Native } {
+    let kind = Native.kind(cx, value)
+    let number: f64 = 0.0
+    if kind == SVC_KIND_NUMBER {
+        number = Native.numeric(cx, value)
+        if Native.failed(cx) != 0 {
+            let _ = Native.error(cx)
+            return .None
+        }
+    } else if kind == SVC_KIND_STRING {
+        let text = svc_safe_text(cx, value).trim()
+        if text.len() == 0 {
+            return .None
+        }
+        number = try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => return .None }
+    } else {
+        return .None
+    }
+    if !std.f64.is_finite(number) {
+        return .None
+    }
+    let whole = std.f64.trunc(number)
+    if whole < 1.0 || whole > 4294967295.0 {
+        return .None
+    }
+    .Some(whole.to_u32())
+}
+
+priv fn svc_next_id(cx: Cx, services: u32, key: str) -> u32 needs { Native } {
+    let previous = svc_field_number(cx, services, key).to_u32()
+    let next = previous.wrapping_add(1)
+    if next == 0 {
+        svc_set_field_number(cx, services, key, 1.0)
+        return 1
+    }
+    svc_set_field_number(cx, services, key, next.to_f64())
+    next
+}
+
+priv fn svc_start_timer(cx: Cx, args: [u32], repeat: bool) -> u32 needs { Native } {
+    let callback = arg(args, 0)
+    if Native.kind(cx, callback) != SVC_KIND_FUNCTION {
+        let _ = Native.raise(cx, "timer callback is not a function")
+        return 0
+    }
+    let delay_arg = arg(args, 1)
+    let delay: f64 = 0.0
+    if Native.kind(cx, delay_arg) != SVC_KIND_EMPTY {
+        let raw = Native.numeric(cx, delay_arg)
+        if Native.failed(cx) != 0 {
+            return 0
+        }
+        if std.f64.is_finite(raw) && raw > 0.0 {
+            delay = raw
+        }
+    }
+    let services = svc_services(cx)
+    let id = svc_next_id(cx, services, "nextTimer")
+    if delay > SVC_MAX_TIMER_DELAY {
+        return id
+    }
+    let now = svc_clock(cx, services)
+    let deadline = now + delay
+    let owner = Cx.owner(cx)
+    let extra = Native.list(cx)
+    let argc = args.len()
+    let i: u64 = 2
+    while i < argc {
+        Cx.push(cx, extra, arg(args, i))
+        i += 1
+    }
+    let record = Native.object(cx)
+    Cx.set(cx, record, "id", Cx.num(cx, id))
+    Cx.set(cx, record, "callback", callback)
+    Cx.set(cx, record, "args", extra)
+    Cx.set(cx, record, "deadline", Native.number(cx, deadline))
+    Cx.set(cx, record, "interval", Native.number(cx, delay))
+    Cx.set(cx, record, "repeat", Cx.flag(cx, repeat))
+    Cx.set(cx, record, "owner", Cx.num(cx, owner))
+    let timers = Cx.get(cx, services, "timers")
+    Cx.push(cx, timers, record)
+    id
+}
+
+priv fn svc_timer_args(cx: Cx, record: u32) -> Vec<u32> needs { Native } {
+    let list = Cx.get(cx, record, "args")
+    let len = Native.length(cx, list).to_u64()
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < len {
+        out.push(Native.at(cx, list, i.to_u32()))
+        i += 1
+    }
+    out
+}
+
+priv fn svc_remove_timer_at(cx: Cx, timers: u32, index: u64) needs { Native } {
+    let len = Native.length(cx, timers).to_u64()
+    let j = index + 1
+    while j < len {
+        Native.put(cx, timers, (j - 1).to_u32(), Native.at(cx, timers, j.to_u32()))
+        j += 1
+    }
+    Native.truncate(cx, timers, (len - 1).to_u32())
+}
+
+priv fn svc_remove_timer_by_id(cx: Cx, services: u32, id: u32) needs { Native } {
+    let timers = Cx.get(cx, services, "timers")
+    let len = Native.length(cx, timers).to_u64()
+    let i: u64 = 0
+    while i < len {
+        let record = Native.at(cx, timers, i.to_u32())
+        if svc_field_number(cx, record, "id").to_u32() == id {
+            svc_remove_timer_at(cx, timers, i)
+            return
+        }
+        i += 1
+    }
+}
+
+priv fn svc_clear_timer(cx: Cx, args: [u32]) needs { Native } {
+    let id_ref = arg(args, 0)
+    if svc_parse_handle(cx, id_ref) is .Some(id) {
+        let services = svc_services(cx)
+        svc_remove_timer_by_id(cx, services, id)
+    }
+}
+
+priv fn svc_next_timer(cx: Cx, timers: u32, limit: f64) -> Option<u64> needs { Native } {
+    let len = Native.length(cx, timers).to_u64()
+    let found = false
+    let best_index: u64 = 0
+    let best_deadline: f64 = 0.0
+    let best_id: u32 = 0
+    let i: u64 = 0
+    while i < len {
+        let record = Native.at(cx, timers, i.to_u32())
+        let deadline = svc_field_number(cx, record, "deadline")
+        let id = svc_field_number(cx, record, "id").to_u32()
+        if deadline <= limit {
+            if !found || deadline < best_deadline || (deadline == best_deadline && id < best_id) {
+                found = true
+                best_index = i
+                best_deadline = deadline
+                best_id = id
+            }
+        }
+        i += 1
+    }
+    if found {
+        return .Some(best_index)
+    }
+    .None
+}
+
+priv fn svc_fire_timer(cx: Cx, services: u32, index: u64) needs { Native } {
+    let timers = Cx.get(cx, services, "timers")
+    let record = Native.at(cx, timers, index.to_u32())
+    let deadline = svc_field_number(cx, record, "deadline")
+    let repeat = Native.truthy(cx, Cx.get(cx, record, "repeat")) != 0
+    let now = svc_clock(cx, services)
+    if repeat {
+        let interval = svc_field_number(cx, record, "interval")
+        if interval < 1.0 {
+            interval = 1.0
+        }
+        let next = deadline + interval
+        if next <= now {
+            next = now + interval
+        }
+        if std.f64.is_finite(next) {
+            Cx.set(cx, record, "deadline", Native.number(cx, next))
+        } else {
+            svc_remove_timer_at(cx, timers, index)
+        }
+    } else {
+        svc_remove_timer_at(cx, timers, index)
+    }
+    let callback = Cx.get(cx, record, "callback")
+    let owner = svc_field_number(cx, record, "owner").to_u32()
+    let call_args = svc_timer_args(cx, record)
+    svc_run_handler(cx, owner, callback, call_args.view_of())
+}
+
+priv fn svc_has_live_frames(cx: Cx, frames: u32) -> bool needs { Native } {
+    let len = Native.length(cx, frames).to_u64()
+    let i: u64 = 0
+    while i < len {
+        let record = Native.at(cx, frames, i.to_u32())
+        if Native.kind(cx, record) == SVC_KIND_OBJECT {
+            if Native.truthy(cx, Cx.get(cx, record, "live")) != 0 {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn svc_start_frame(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let callback = arg(args, 0)
+    if Native.kind(cx, callback) != SVC_KIND_FUNCTION {
+        let _ = Native.raise(cx, "animation frame callback is not a function")
+        return 0
+    }
+    let services = svc_services(cx)
+    let id = svc_next_id(cx, services, "nextFrame")
+    let owner = Cx.owner(cx)
+    let frames = Cx.get(cx, services, "frames")
+    if !svc_has_live_frames(cx, frames) {
+        let now = svc_clock(cx, services)
+        let last_ref = Cx.get(cx, services, "lastFrame")
+        let due = now + SVC_FRAME_MS
+        if Native.kind(cx, last_ref) == SVC_KIND_NUMBER {
+            let next = Native.numeric(cx, last_ref) + SVC_FRAME_MS
+            if next > now {
+                due = next
+            } else {
+                due = now
+            }
+        }
+        svc_set_field_number(cx, services, "frameDue", due)
+    }
+    let record = Native.object(cx)
+    Cx.set(cx, record, "id", Cx.num(cx, id))
+    Cx.set(cx, record, "callback", callback)
+    Cx.set(cx, record, "owner", Cx.num(cx, owner))
+    Cx.set(cx, record, "live", Cx.flag(cx, true))
+    Cx.push(cx, frames, record)
+    id
+}
+
+priv fn svc_remove_pending_frame(cx: Cx, frames: u32, id: u32) -> bool needs { Native } {
+    let len = Native.length(cx, frames).to_u64()
+    let i: u64 = 0
+    while i < len {
+        let record = Native.at(cx, frames, i.to_u32())
+        if svc_field_number(cx, record, "id").to_u32() == id {
+            let j = i + 1
+            while j < len {
+                Native.put(cx, frames, (j - 1).to_u32(), Native.at(cx, frames, j.to_u32()))
+                j += 1
+            }
+            len -= 1
+            Native.truncate(cx, frames, len.to_u32())
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn svc_mark_running_frame_dead(cx: Cx, frames: u32, id: u32) needs { Native } {
+    let len = Native.length(cx, frames).to_u64()
+    let i: u64 = 0
+    while i < len {
+        let record = Native.at(cx, frames, i.to_u32())
+        if Native.kind(cx, record) == SVC_KIND_OBJECT {
+            if svc_field_number(cx, record, "id").to_u32() == id {
+                Cx.set(cx, record, "live", Cx.flag(cx, false))
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn svc_cancel_frame(cx: Cx, args: [u32]) needs { Native } {
+    let id_ref = arg(args, 0)
+    if svc_parse_handle(cx, id_ref) is .Some(id) {
+        let services = svc_services(cx)
+        let frames = Cx.get(cx, services, "frames")
+        let _ = svc_remove_pending_frame(cx, frames, id)
+        let running = Cx.get(cx, services, "runningFrames")
+        svc_mark_running_frame_dead(cx, running, id)
+        if !svc_has_live_frames(cx, frames) {
+            Cx.set(cx, services, "frameDue", UNDEFINED)
+        }
+    }
+}
+
+priv fn svc_frame_due(cx: Cx, services: u32) -> Option<f64> needs { Native } {
+    let frames = Cx.get(cx, services, "frames")
+    if !svc_has_live_frames(cx, frames) {
+        return .None
+    }
+    let due_ref = Cx.get(cx, services, "frameDue")
+    if Native.kind(cx, due_ref) == SVC_KIND_NUMBER {
+        return .Some(Native.numeric(cx, due_ref))
+    }
+    .Some(svc_clock(cx, services) + SVC_FRAME_MS)
+}
+
+priv fn svc_run_frame(cx: Cx, services: u32, frame_time: f64) needs { Native } {
+    let pending = Cx.get(cx, services, "frames")
+    Cx.set(cx, services, "frames", Native.list(cx))
+    Cx.set(cx, services, "runningFrames", pending)
+    Cx.set(cx, services, "frameDue", UNDEFINED)
+    svc_set_field_number(cx, services, "lastFrame", frame_time)
+    let time_ref = Native.number(cx, frame_time)
+    let len = Native.length(cx, pending).to_u64()
+    let i: u64 = 0
+    while i < len {
+        let record = Native.at(cx, pending, i.to_u32())
+        if Native.kind(cx, record) == SVC_KIND_OBJECT {
+            let live = Native.truthy(cx, Cx.get(cx, record, "live")) != 0
+            if live {
+                Cx.set(cx, record, "live", Cx.flag(cx, false))
+                let callback = Cx.get(cx, record, "callback")
+                let owner = svc_field_number(cx, record, "owner").to_u32()
+                svc_run_handler(cx, owner, callback, [time_ref])
+            }
+        }
+        i += 1
+    }
+    Cx.set(cx, services, "runningFrames", Native.list(cx))
+}
+
+priv fn svc_advance_once(cx: Cx, to: f64) -> bool needs { Native } {
+    let mark = Native.mark(cx)
+    defer Native.release(cx, mark)
+    let services = svc_services(cx)
+    let timers = Cx.get(cx, services, "timers")
+    let now = svc_clock(cx, services)
+    let timer_index = svc_next_timer(cx, timers, to)
+    let frame_due = svc_frame_due(cx, services)
+    let frame_ok = false
+    let frame_time: f64 = 0.0
+    if frame_due is .Some(at) {
+        if at <= to {
+            frame_ok = true
+            frame_time = at
+        }
+    }
+    if timer_index is .Some(index) {
+        let record = Native.at(cx, timers, index.to_u32())
+        let deadline = svc_field_number(cx, record, "deadline")
+        if !frame_ok || deadline < frame_time {
+            let at = if deadline < now { now } else { deadline }
+            svc_set_clock(cx, services, at)
+            svc_fire_timer(cx, services, index)
+            return true
+        }
+    }
+    if frame_ok {
+        let at = if frame_time < now { now } else { frame_time }
+        svc_set_clock(cx, services, at)
+        svc_run_frame(cx, services, at)
+        return true
+    }
+    if to > now {
+        svc_set_clock(cx, services, to)
+    }
+    svc_drain_jobs(cx)
+    false
+}
+
+priv fn svc_queue_microtask(cx: Cx, args: [u32]) needs { Native } {
+    let callback = arg(args, 0)
+    if Native.kind(cx, callback) != SVC_KIND_FUNCTION {
+        let _ = Native.raise(cx, "queueMicrotask callback is not a function")
+        return
+    }
+    let services = svc_services(cx)
+    let quick = Cx.get(cx, services, "quickMicrotask")
+    if Native.kind(cx, quick) != SVC_KIND_FUNCTION {
+        let _ = Native.raise(cx, "queueMicrotask is unavailable")
+        return
+    }
+    let job = Native.object(cx)
+    Cx.set(cx, job, "callback", callback)
+    Cx.set(cx, job, "owner", Cx.num(cx, Cx.owner(cx)))
+    let wrapper = Native.function(cx, SVC_OP_MICROTASK_RUN, job)
+    let _ = Native.call(cx, quick, UNDEFINED, [wrapper])
+}
+
+priv fn svc_microtask_run(cx: Cx, capture: u32) needs { Native } {
+    if Native.kind(cx, capture) != SVC_KIND_OBJECT {
+        return
+    }
+    let callback = Cx.get(cx, capture, "callback")
+    let owner = svc_field_number(cx, capture, "owner").to_u32()
+    let empty: Vec<u32> = []
+    svc_invoke_handler(cx, owner, callback, empty.view_of())
+}

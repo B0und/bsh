@@ -1,0 +1,134 @@
+/// Parse the bundled JSX once, keeping byte ranges so that untouched syntax
+/// (including templates, regular expressions and comments) survives lowering.
+namespace bsh.compiler
+
+pub struct CompileError {
+    message: str
+    offset: u64
+}
+
+@derive(Copy)
+@repr(transparent)
+struct Reader { priv raw: u64 }
+
+@derive(Copy, std.Default)
+@repr(C)
+struct Entry {
+    start: u32
+    end: u32
+    depth: u32
+    symbol: u32
+    error: u32
+}
+
+pub extern service Parser {
+    fn open(source: [u8]) -> Option<Reader> = "bsh_parse_open"
+    fn close(reader: Reader) = "bsh_parse_close"
+    fn next(reader: Reader, mut entry: Entry) -> u32 = "bsh_parse_next"
+    fn name(symbol: u32, mut out: [u8]) -> u64 = "bsh_parse_kind"
+}
+
+@derive(Copy, Eq)
+enum Kind {
+    JsxElement, JsxSelfClosingElement, JsxOpeningElement, JsxClosingElement, JsxAttribute, JsxExpression,
+    JsxText, HtmlCharacterReference, SpreadElement, String, Number, True, False, Null, Identifier,
+    PropertyIdentifier, MemberExpression, SubscriptExpression, CallExpression, ArrowFunction,
+    FunctionExpression, Object, Array, Comment, Other
+}
+
+struct Node {
+    kind: Kind
+    start: u64
+    end: u64
+    children: Vec<u64> = []
+}
+
+struct Tree { nodes: Vec<Node> = [] }
+
+fn kind_for(symbol: u32) -> Kind needs { Parser } {
+    let buf: [u8; 64] = [0; 64]
+    let n = Parser.name(symbol, mut buf)
+    let name = std.text.from_utf8_slice(buf[0..n]) ?? ""
+    match name {
+        "jsx_element" => .JsxElement
+        "jsx_self_closing_element" => .JsxSelfClosingElement
+        "jsx_opening_element" => .JsxOpeningElement
+        "jsx_closing_element" => .JsxClosingElement
+        "jsx_attribute" => .JsxAttribute
+        "jsx_expression" => .JsxExpression
+        "jsx_text" => .JsxText
+        "html_character_reference" => .HtmlCharacterReference
+        "spread_element" => .SpreadElement
+        "string" => .String
+        "number" => .Number
+        "true" => .True
+        "false" => .False
+        "null" => .Null
+        "identifier" => .Identifier
+        "property_identifier" => .PropertyIdentifier
+        "member_expression" => .MemberExpression
+        "subscript_expression" => .SubscriptExpression
+        "call_expression" => .CallExpression
+        "arrow_function" => .ArrowFunction
+        "function_expression" => .FunctionExpression
+        "object" => .Object
+        "array" => .Array
+        "comment" => .Comment
+        _ => .Other
+    }
+}
+
+fn parse(src: str) -> Tree needs { Parser } fails { CompileError } {
+    let .Some(reader) = Parser.open(src) else {
+        fail CompileError { message: "Could not parse JavaScript", offset: 0 }
+    }
+    defer Parser.close(reader)
+    let tree = Tree {}
+    let path: Vec<u64> = []
+    let kinds: Map<u32, Kind> = Map.new()
+    let entry = std.Default.default<Entry>()
+    while Parser.next(reader, mut entry) != 0 {
+        let start = entry.start.to_u64()
+        if entry.error != 0 {
+            fail CompileError { message: "Invalid JavaScript or JSX", offset: start }
+        }
+        let depth = entry.depth.to_u64()
+        if depth > 1024 {
+            fail CompileError { message: "JavaScript expression nested too deeply", offset: start }
+        }
+        let kind = if kinds.lookup(entry.symbol) is .Some(k) { k } else {
+            let k = kind_for(entry.symbol)
+            kinds.insert(entry.symbol, k)
+            k
+        }
+        let index = tree.nodes.len()
+        if depth > 0 { tree.nodes[path[depth - 1]].children.push(index) }
+        if path.len() == depth { path.push(index) } else { path[depth] = index }
+        tree.nodes.push(Node { kind, start, end: entry.end.to_u64() })
+    }
+    move tree
+}
+
+test "JSX spans are byte ranges even after multibyte characters" {
+    provide { Parser } {
+        let src = "const café = <Text>日本語</Text>"
+        let tree = parse(src)?
+        let found = false
+        for n in tree.nodes {
+            if n.kind == .JsxElement {
+                assert n.children.len() == 3
+                let t = tree.nodes[n.children[1]].start
+                assert src[t..tree.nodes[n.children[1]].end] == "日本語"
+                found = true
+            }
+        }
+        assert found
+    }
+}
+
+test "invalid JSX produces a source error" {
+    provide { Parser } {
+        let result = try parse("let x = <View>")
+        assert result.is_err()
+    }
+}

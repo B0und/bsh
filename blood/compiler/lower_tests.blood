@@ -1,0 +1,120 @@
+namespace bsh.compiler
+
+test "JSX text whitespace and entities follow React" {
+    assert clean_text("  hello  ") == "  hello  "
+    assert clean_text("\n   hello\n   world  \n  ") == "hello world"
+    assert clean_text("\n   \n  ") == ""
+    assert clean_text(" ") == " "
+    assert clean_text("a &amp; b &#65;&#x42;") == "a & b AB"
+    assert clean_text("\n  \u{3000}\u{3000}段落\n") == "\u{3000}\u{3000}段落"
+    assert clean_text("hello\n  \u{00A0}") == "hello \u{00A0}"
+    assert decode_entities("A & 中文测试") == "A & 中文测试"
+    assert decode_entities("&amp;中文 &lt;b&gt; &#x4e2d;") == "&中文 <b> 中"
+    assert decode_entities("日本&") == "日本&"
+    assert is_spacing("  \t ")
+    assert !is_spacing("\u{00A0}")
+}
+
+test "lower leaves sources without JSX untouched" {
+    provide { Parser } {
+        let src = "const x = 1;\nconsole.log(\"<View>\");\n"
+        assert lower(src)? == src
+    }
+}
+
+test "host elements use runtime calls and static templates" {
+    provide { Parser } {
+        let src = "import { View, Text } from \"nsh\";\nconst n = 1;\nexport const a = <View style={{ padding: 8 }}><Text>Hello</Text></View>;\nexport const b = <Text>{n}</Text>;"
+        let out = lower(src)?
+        assert out.starts_with("import * as __nsh_rt from \"nsh:rt\";\n")
+        assert out.contains("__nsh_rt.template([\"view\", { style: { padding: 8 } }, [\"text\", null, \"Hello\"]])")
+        assert out.contains("__nsh_rt.clone(__nsh_ht0)")
+        assert out.contains("__nsh_rt.element(\"text\")")
+        assert out.contains("__nsh_rt.insert(")
+    }
+}
+
+test "component props spreads refs and children follow conventions" {
+    provide { Parser } {
+        let src = "import { View, Text } from \"nsh\";\nconst Card = (p) => p;\nconst on = () => true;\nconst items = () => [];\nlet el;\nexport const a = <Card title={on()} n={1} {...items()} footer={<Text>f</Text>}>one {on()}</Card>;\nexport const b = <View ref={el} {...items} onPress={on()} testID=\"card\" style={{ padding: on() ? 1 : 2 }} />;"
+        let out = lower(src)?
+        assert out.contains("__nsh_rt.component(Card, __nsh_rt.merge({ get title() { return on(); }, n: 1 }, () => items(), {")
+        assert out.contains("get footer() { return ")
+        assert out.contains("get children() { return [\"one \", () => on()]; }")
+        assert out.contains("__nsh_rt.ref(el, __nsh_hv")
+        assert out.contains("|| (el = __nsh_hv")
+        assert out.contains("__nsh_rt.spread(")
+        assert out.contains("__nsh_rt.bindProp(")
+        assert out.contains("\"testID\"")
+        assert out.contains("() => ({ padding: on() ? 1 : 2 })")
+    }
+}
+
+test "control flow fragments and accessors lower" {
+    provide { Parser } {
+        let src = "import { Text, View } from \"nsh\";\nconst on = () => true;\nconst items = () => [];\nconst user = () => ({ name: \"A\" });\nexport const a = <If when={on()} else={<Text>off</Text>}><Text>on</Text></If>;\nexport const b = <Each of={items()} key={(x) => x.id}>{(item, index) => <Text>{item().id}</Text>}</Each>;\nexport const c = <><Text>a</Text>{on()}</>;\nexport const d = <If when={user()}>{(u) => <Text>{u().name}</Text>}</If>;"
+        let out = lower(src)?
+        assert out.contains("__nsh_rt.cond(() => on(), () => ")
+        assert out.contains("__nsh_rt.each(() => items(), (item, index) => ")
+        assert out.contains(", (x) => x.id)")
+        assert out.contains("[")
+        assert out.contains("() => on()]")
+        assert out.contains("let __nsh_hl;")
+        assert out.contains("const __nsh_hx = __nsh_hw();")
+    }
+}
+
+test "bindings shadow globals and primitives" {
+    provide { Parser } {
+        let src = "import { View, Text } from \"nsh\";\nconst If = (p) => p;\nconst Card = (p) => p;\nexport function Outer() { const Text = (p) => p; return <View><Text>mine</Text><If when /></View>; }\nexport const c = <Card>ok</Card>;"
+        let out = lower(src)?
+        assert out.contains("__nsh_rt.component(Text, { get children() { return \"mine\"; } })")
+        assert out.contains("__nsh_rt.component(If, { when: true })")
+        assert out.contains("__nsh_rt.component(Card, { get children() { return \"ok\"; } })")
+    }
+}
+
+test "shared static subtrees share one template" {
+    provide { Parser } {
+        let src = "import { View } from \"nsh\";\nexport const a = <View testID=\"x\"><View /></View>;\nexport const b = <View testID=\"x\"><View /></View>;"
+        let out = lower(src)?
+        assert out.contains("const __nsh_ht0 = __nsh_rt.template(")
+        assert !out.contains("__nsh_ht1")
+    }
+}
+
+test "lowercase and unknown tags report actionable errors" {
+    provide { Parser } {
+        let e1 = try {
+            let _ = lower("const a = <view />;")?
+            ""
+        } catch {
+            CompileError { message, .. } => message,
+        }
+        assert e1.contains("lowercase tag <view>")
+        assert e1.contains("write <View>")
+        assert e1.contains("import { View } from \"nsh\"")
+
+        let e2 = try {
+            let _ = lower("const a = <Text>x</Text>;")?
+            ""
+        } catch {
+            CompileError { message, .. } => message,
+        }
+        assert e2.contains("<Text> names nothing in scope")
+        assert e2.contains("import { Text } from \"nsh\"")
+    }
+}
+
+test "unshown text is an error" {
+    provide { Parser } {
+        let msg = try {
+            let _ = lower("import { View } from \"nsh\";\nconst a = <View>Hi</View>;")?
+            ""
+        } catch {
+            CompileError { message, .. } => message,
+        }
+        assert msg.contains("text in <View> is not shown")
+        assert msg.contains("<Text>Hi</Text>")
+    }
+}

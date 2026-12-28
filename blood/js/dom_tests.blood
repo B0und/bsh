@@ -1,0 +1,346 @@
+namespace bsh.js
+
+priv fn dom_test_install(cx: Cx) needs { Native } {
+    let nsh = Native.object(cx)
+    let rt = Native.object(cx)
+    let desktop = Native.object(cx)
+    cx.install_reactive(nsh)
+    cx.install_dom(nsh, rt, desktop)
+    cx.install_collection(nsh, rt)
+    Native.module(cx, c"nsh", nsh)
+    Native.module(cx, c"nsh:rt", rt)
+    Native.module(cx, c"nsh/desktop", desktop)
+}
+
+priv fn dom_test_global(cx: Cx, key: str) -> u32 needs { Native } {
+    cx.get(Native.global(cx), key)
+}
+
+priv fn dom_test_record(cx: Cx, id: u32) -> u32 needs { Native } {
+    Native.at(cx, Native.get(cx, STATE, "nodes"), id)
+}
+
+priv fn dom_test_children(cx: Cx, id: u32) -> Vec<u32> needs { Native } {
+    let list = cx.get(dom_test_record(cx, id), "children")
+    let len = Native.length(cx, list)
+    let out: Vec<u32> = []
+    let i: u32 = 0
+    while i < len {
+        out.push(Native.index(cx, Native.at(cx, list, i)))
+        i += 1
+    }
+    out
+}
+
+priv fn dom_test_ops_len(cx: Cx) -> u32 needs { Native } {
+    Native.length(cx, Native.get(cx, STATE, "ops"))
+}
+
+priv fn dom_test_tag_at(cx: Cx, index: u32) -> str needs { Native } {
+    let ops = Native.get(cx, STATE, "ops")
+    let row = Native.at(cx, ops, index)
+    cx.text(Native.at(cx, row, 0))
+}
+
+test "mount builds a template component and dispose removes it" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        dom_test_install(cx)
+        cx.eval(r#"
+import { mount } from "nsh";
+import { element, prop, append, text, template, clone } from "nsh:rt";
+function Row(props) {
+  const card = clone(props.tpl);
+  const label = element("text");
+  prop(label, "testID", "label");
+  const raw = text("world");
+  append(label, raw);
+  append(card, label);
+  return card;
+}
+const tpl = template(["view", { testID: "card" }, ["text", { style: { color: "red" } }, "Hello"]]);
+globalThis.disposeMount = mount(() => Row({ tpl }));
+"#)?
+        let root_children = dom_test_children(cx, 1)
+        assert root_children.len() == 1
+        let app_id = root_children[0]
+        let app = dom_test_record(cx, app_id)
+        let props = cx.get(app, "props")
+        assert cx.text(cx.get(props, "testID")) == "card"
+        let children = dom_test_children(cx, app_id)
+        assert children.len() == 2
+        let label_id = children[1]
+        let label = dom_test_record(cx, label_id)
+        assert cx.text(cx.get(cx.get(label, "props"), "testID")) == "label"
+        let label_children = dom_test_children(cx, label_id)
+        assert label_children.len() == 1
+        assert cx.text(cx.get(dom_test_record(cx, label_children[0]), "text")) == "world"
+        let dispose = dom_test_global(cx, "disposeMount")
+        let _ = Native.call(cx, dispose, UNDEFINED, [])
+        assert dom_test_children(cx, 1).len() == 0
+        let ops = Native.get(cx, STATE, "ops")
+        let count = Native.length(cx, ops)
+        let has_delete = false
+        let i: u32 = 0
+        while i < count {
+            let row = Native.at(cx, ops, i)
+            if cx.text(Native.at(cx, row, 0)) == "delete" {
+                has_delete = true
+            }
+            i += 1
+        }
+        assert has_delete
+    }
+}
+
+test "node props keep only the live event listener" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        dom_test_install(cx)
+        cx.eval(r#"
+import { element, prop } from "nsh:rt";
+const node = element("view");
+globalThis.node = node;
+globalThis.first = () => "first";
+globalThis.second = () => "second";
+prop(node, "onPress", globalThis.first);
+prop(node, "onPress", globalThis.second);
+globalThis.setPress = (handler) => prop(node, "onPress", handler);
+"#)?
+        let node = dom_test_global(cx, "node")
+        let id = Native.node_id(cx, node)
+        assert id != 0
+        assert Native.node_id(cx, Native.object(cx)) == 0
+        let props = cx.get(dom_test_record(cx, id), "props")
+        let live = cx.get(props, "onPress")
+        assert Native.equal(cx, live, dom_test_global(cx, "second")) == 1
+        assert Native.equal(cx, live, dom_test_global(cx, "first")) == 0
+        let called = Native.call(cx, live, UNDEFINED, [])
+        assert cx.text(called) == "second"
+        cx.eval("globalThis.setPress(undefined)")?
+        let cleared = cx.get(props, "onPress")
+        assert cx.kind(cleared) == .Empty
+        assert Native.truthy(cx, cleared) == 0
+    }
+}
+
+test "Window components and nested insert accessors resolve into nodes" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        dom_test_install(cx)
+        cx.eval(r#"
+import { mount } from "nsh";
+import { component, element, insert } from "nsh:rt";
+import { Window } from "nsh/desktop";
+function Label(props) {
+  const node = element("text");
+  insert(node, () => () => props.label);
+  return node;
+}
+function App() {
+  const host = element("view");
+  insert(host, [[() => Label({ label: "A" })], [Label({ label: "B" })]]);
+  return host;
+}
+globalThis.disposeMount = mount(() => component(Window, {
+  id: "main",
+  get children() { return App; }
+}));
+"#)?
+        let root_children = dom_test_children(cx, 1)
+        assert root_children.len() == 1
+        let host_id = root_children[0]
+        let host = dom_test_record(cx, host_id)
+        assert cx.text(cx.get(host, "kind")) == "view"
+        let labels = dom_test_children(cx, host_id)
+        assert labels.len() == 2
+        let first_texts = dom_test_children(cx, labels[0])
+        assert first_texts.len() == 1
+        let first_raw = dom_test_record(cx, first_texts[0])
+        assert cx.text(cx.get(first_raw, "text")) == "A"
+        let second_texts = dom_test_children(cx, labels[1])
+        assert second_texts.len() == 1
+        let second_raw = dom_test_record(cx, second_texts[0])
+        assert cx.text(cx.get(second_raw, "text")) == "B"
+        let _ = Native.call(cx, dom_test_global(cx, "disposeMount"), UNDEFINED, [])
+        assert dom_test_children(cx, 1).len() == 0
+    }
+}
+
+test "keyed reorder moves existing nodes and deletes removed ones" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        dom_test_install(cx)
+        cx.eval(r#"
+import { element } from "nsh:rt";
+globalThis.parent = element("view");
+globalThis.a = element("text");
+globalThis.b = element("text");
+globalThis.c = element("text");
+"#)?
+        let parent = Native.node_id(cx, dom_test_global(cx, "parent"))
+        let a = Native.node_id(cx, dom_test_global(cx, "a"))
+        let b = Native.node_id(cx, dom_test_global(cx, "b"))
+        let c = Native.node_id(cx, dom_test_global(cx, "c"))
+        assert dom_insert_before(cx, parent, a, 0) == 0
+        assert dom_insert_before(cx, parent, b, 0) == 0
+        assert dom_insert_before(cx, parent, c, 0) == 0
+        Native.truncate(cx, Native.get(cx, STATE, "ops"), 0)
+        let old: Vec<u32> = []
+        old.push(a)
+        old.push(b)
+        old.push(c)
+        let new: Vec<u32> = []
+        new.push(c)
+        new.push(a)
+        assert dom_reconcile(cx, parent, old, new, 0) == 0
+        let children = dom_test_children(cx, parent)
+        assert children.len() == 2
+        assert children[0] == c
+        assert children[1] == a
+        assert !dom_has_node(cx, b)
+        assert dom_has_node(cx, a)
+        assert dom_test_ops_len(cx) == 3
+        assert dom_test_tag_at(cx, 0) == "remove"
+        assert dom_test_tag_at(cx, 1) == "delete"
+        assert dom_test_tag_at(cx, 2) == "insert"
+    }
+}
+
+priv fn dom_test_text_of(cx: Cx, node: u32) -> str needs { Native } {
+    let children = dom_test_children(cx, node)
+    if children.len() == 0 {
+        return ""
+    }
+    cx.text(cx.get(dom_test_record(cx, children[0]), "text"))
+}
+
+test "bindProp follows signals and replaces old event listeners" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        dom_test_install(cx)
+        cx.eval(r#"
+import { mount, signal } from "nsh";
+import { bindProp, component, element } from "nsh:rt";
+import { Window } from "nsh/desktop";
+const mode = signal("a");
+const seen = [];
+function App() {
+  const button = element("view");
+  bindProp(button, "onPress", () =>
+    mode() === "a" ? () => seen.push("a") : () => seen.push("b"));
+  globalThis.button = button;
+  globalThis.mode = mode;
+  globalThis.seen = seen;
+  return button;
+}
+mount(() => component(Window, {
+  id: "main",
+  get children() { return App; }
+}));
+"#)?
+        let id = Native.node_id(cx, dom_test_global(cx, "button"))
+        let props = cx.get(dom_test_record(cx, id), "props")
+        let first = cx.get(props, "onPress")
+        let _ = Native.call(cx, first, UNDEFINED, [])
+        cx.eval("globalThis.mode.set('b')")?
+        let _ = cx.flush()
+        let second = cx.get(props, "onPress")
+        assert Native.equal(cx, first, second) == 0
+        let _ = Native.call(cx, second, UNDEFINED, [])
+        cx.eval("globalThis.result = globalThis.seen.join('-')")?
+        assert cx.text(dom_test_global(cx, "result")) == "a-b"
+    }
+}
+
+test "signals reuse text ids and keyed rows move on reorder" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        dom_test_install(cx)
+        cx.eval(r#"
+import { mount, signal } from "nsh";
+import { append, component, each, element, insert } from "nsh:rt";
+import { Window } from "nsh/desktop";
+const count = signal(0);
+const items = signal([
+  { id: 1, label: "A" },
+  { id: 2, label: "B" },
+  { id: 3, label: "C" }
+]);
+let countNode;
+let listNode;
+function Row(row) {
+  const node = element("text");
+  insert(node, () => row().label);
+  return node;
+}
+function App() {
+  const root = element("view");
+  countNode = element("text");
+  insert(countNode, () => count());
+  listNode = element("view");
+  insert(listNode, each(
+    () => items(),
+    (item, index) => Row(item),
+    (item, index) => item.id
+  ));
+  append(root, countNode);
+  append(root, listNode);
+  return root;
+}
+mount(() => component(Window, {
+  id: "main",
+  get children() { return App; }
+}));
+globalThis.nodes = { count: countNode, list: listNode };
+globalThis.bump = () => count.set(count() + 1);
+globalThis.reorder = () => items.set([
+  { id: 3, label: "C" },
+  { id: 1, label: "A" }
+]);
+"#)?
+        let nodes = dom_test_global(cx, "nodes")
+        let count_node = Native.node_id(cx, cx.get(nodes, "count"))
+        let list_node = Native.node_id(cx, cx.get(nodes, "list"))
+        assert dom_test_text_of(cx, count_node) == "0"
+        let before = dom_test_children(cx, count_node)
+        assert before.len() == 1
+        let text_id = before[0]
+        cx.eval("globalThis.bump()")?
+        let _ = cx.flush()
+        assert dom_test_text_of(cx, count_node) == "1"
+        let after = dom_test_children(cx, count_node)
+        assert after.len() == 1
+        assert after[0] == text_id
+        let rows = dom_test_children(cx, list_node)
+        assert rows.len() == 3
+        let row_a = rows[0]
+        let row_b = rows[1]
+        let row_c = rows[2]
+        cx.eval("globalThis.reorder()")?
+        let _ = cx.flush()
+        let moved = dom_test_children(cx, list_node)
+        assert moved.len() == 2
+        assert moved[0] == row_c
+        assert moved[1] == row_a
+        assert !dom_has_node(cx, row_b)
+    }
+}

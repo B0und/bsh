@@ -1,0 +1,83 @@
+/// `bsh.linux`: native GTK4 Linux host adapter for `bsh.render.Tree`.
+///
+/// `main` accepts the path to a compiled JS bundle, opens one GTK window and
+/// one per-surface worker, and applies tree changes with stable native widget
+/// identities. The C bridge only owns GTK objects and the bounded queues; tree
+/// application, layout placement, styles, text spans and hit testing are Blood.
+Package {
+    name: "bsh.linux"
+    entry: "bsh.linux.main"
+    caps: [.Env, .Fs, .Stdio]
+    test_caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "bsh" }
+        Dep { name: "bsh.js", allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "bsh_linux_surface_open",
+            "bsh_linux_surface_close",
+            "bsh_linux_surface_set_root",
+            "bsh_linux_surface_present",
+            "bsh_linux_surface_pump",
+            "bsh_linux_surface_drain_events",
+            "bsh_linux_surface_dropped",
+            "bsh_linux_surface_set_css",
+            "bsh_linux_surface_wake",
+            "bsh_linux_start_worker",
+            "bsh_linux_worker_post",
+            "bsh_linux_worker_wait",
+            "bsh_linux_worker_finished",
+            "bsh_linux_join_worker",
+            "bsh_linux_widget_new",
+            "bsh_linux_widget_free",
+            "bsh_linux_widget_add_class",
+            "bsh_linux_widget_place",
+            "bsh_linux_widget_sync_children",
+            "bsh_linux_widget_set_visible",
+            "bsh_linux_widget_set_clip",
+            "bsh_linux_label_set_content",
+            "bsh_linux_worker_entry",
+        ]
+        linux: Link {
+            c_sources: ["gtk_host.c"]
+            include_dirs: ["."]
+            c_flags: [
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-pthread",
+                "-I/usr/include/gtk-4.0",
+                "-I/usr/include/pango-1.0",
+                "-I/usr/include/fribidi",
+                "-I/usr/include/harfbuzz",
+                "-I/usr/include/gdk-pixbuf-2.0",
+                "-I/usr/include/glycin-2",
+                "-I/usr/include/cairo",
+                "-I/usr/include/freetype2",
+                "-I/usr/include/libpng16",
+                "-I/usr/include/pixman-1",
+                "-I/usr/include/graphene-1.0",
+                "-I/usr/lib/graphene-1.0/include",
+                "-I/usr/include/glib-2.0",
+                "-I/usr/lib/glib-2.0/include",
+                "-I/usr/lib/x86_64-linux-gnu/glib-2.0/include",
+                "-I/usr/lib/aarch64-linux-gnu/glib-2.0/include",
+            ]
+            libs: [
+                "gtk-4",
+                "pangocairo-1.0",
+                "pango-1.0",
+                "harfbuzz",
+                "gdk_pixbuf-2.0",
+                "cairo-gobject",
+                "cairo",
+                "graphene-1.0",
+                "gio-2.0",
+                "gobject-2.0",
+                "glib-2.0",
+            ]
+            ld_flags: ["-pthread"]
+        }
+    }
+}

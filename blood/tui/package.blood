@@ -1,0 +1,6 @@
+Package {
+    name: "bsh.tui"
+    deps: [
+        Dep { name: "bsh" }
+    ]
+}

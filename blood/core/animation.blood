@@ -1,0 +1,2317 @@
+/// Animation drivers, easing curves and composite timing trees, ported from
+/// `nsh_core::animation::{ops, driver, motion}`.
+///
+/// Every driver is a closed-form function of elapsed seconds, so its result
+/// does not depend on frame rate or dropped frames. The running state keeps
+/// the sanitized driver, start time and velocity, and reports deadlines for
+/// frames and background timers. Composites are data trees (`Run`, `Sequence`,
+/// `Parallel`, `Delay`, `Loop`); `keyframes` and `stagger_delay` build them
+/// with the same offset resolution, easing orientation and CSS step semantics
+/// as the Rust core.
+///
+/// `NodeId` and `AnimationId` are `u32` at this boundary, matching the Rust
+/// aliases. Logging `warn_out_of_range` is exposed as the pure query
+/// `driver_is_out_of_range`; there is no logger dependency in this module.
+namespace bsh.animation
+
+/// How far a spring may be from its target and still be at rest (value units).
+pub const REST_DISPLACEMENT: f32 = 0.001
+/// How fast a spring may move and still be at rest (units per second).
+pub const REST_VELOCITY: f32 = 0.001
+/// A decay stops when it moves less than this per millisecond.
+pub const DECAY_REST_SPEED: f32 = 0.0005
+/// How often a spring or bounded decay is checked when no frames are drawn.
+pub const CHECK_SECONDS: f64 = 0.1
+/// A display frame this far or more after an animation's first step stalls it.
+pub const FIRST_FRAME_STALL: f64 = 0.05
+/// The time an animation has moved by the frame after a stalled first one.
+pub const FIRST_FRAME_STEP: f64 = 1.0 / 60.0
+/// Most samples a sampled curve can have (a minute at 60 Hz).
+pub const MAX_SAMPLES: u64 = 3600
+
+/// Clamps `x` to `lo..=hi`, returning `x` unchanged when it is NaN or equal
+/// to a bound. Matches `f32::clamp` for ordered bounds.
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+/// `v`, or `fallback` when `v` is not finite.
+priv fn finite_or(v: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { fallback }
+}
+
+/// `v`, or `fallback` when `v` is NaN.
+priv fn nan_or(v: f32, fallback: f32) -> f32 {
+    if std.f32.is_nan(v) { fallback } else { v }
+}
+
+/// The highest frame rate an animation needs, in Hz. `None` (or a rate that
+/// is not positive and finite) asks for the screen's highest.
+pub fn sanitize_frame_rate(hz: Option<f32>) -> Option<f32> {
+    match hz {
+        .Some(v) => if std.f32.is_finite(v) && v > 0.0 { .Some(v) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Where a [`Easing.Steps`] curve jumps (CSS's `<step-position>`).
+@derive(Copy, Eq, Show, std.Default)
+pub enum StepPosition {
+    /// The first jump happens at the start (`jump-start`, `start`).
+    JumpStart
+    /// The last jump happens at the end (`jump-end`, `end`; the default).
+    @std.Default(default) JumpEnd
+    /// No jump at either end, holding the first and last levels (`jump-none`).
+    JumpNone
+    /// Jumps at both ends (`jump-both`).
+    JumpBoth
+}
+
+/// Parses a CSS `<step-position>`.
+pub fn StepPosition.parse(name: str) -> Option<StepPosition> {
+    match name {
+        "jump-start" | "start" => .Some(.JumpStart),
+        "jump-end" | "end" => .Some(.JumpEnd),
+        "jump-none" => .Some(.JumpNone),
+        "jump-both" => .Some(.JumpBoth),
+        _ => .None,
+    }
+}
+
+/// Its CSS name.
+pub fn StepPosition.name(position: StepPosition) -> str {
+    match position {
+        .JumpStart => "jump-start",
+        .JumpEnd => "jump-end",
+        .JumpNone => "jump-none",
+        .JumpBoth => "jump-both",
+    }
+}
+
+/// A shape of React Native's `Easing` module (its "in" form).
+@derive(Copy, Eq, Show)
+pub enum Curve {
+    /// `t²`.
+    Quad
+    /// `t³`.
+    Cubic
+    /// `tⁿ`.
+    Poly(f32)
+    /// Sinusoidal.
+    Sin
+    /// Circular.
+    Circle
+    /// Exponential.
+    Exp
+    /// Springy overshoot; the bounciness (1 by default).
+    Elastic(f32)
+    /// Pulls back before going; the overshoot (1.70158 by default).
+    Back(f32)
+    /// Bounces at the end.
+    Bounce
+}
+
+/// How a [`Curve`] is applied.
+@derive(Copy, Eq, Show)
+pub enum EaseMode {
+    /// As is.
+    In
+    /// Mirrored: fast start, slow end.
+    Out
+    /// `In` for the first half, `Out` for the second.
+    InOut
+}
+
+/// Easing curve of a timing animation.
+@derive(Copy, Eq, Show)
+pub enum Easing {
+    /// Constant speed.
+    Linear
+    /// CSS `ease-in`.
+    EaseIn
+    /// CSS `ease-out`.
+    EaseOut
+    /// CSS `ease-in-out`.
+    EaseInOut
+    /// A cubic Bezier `(x1, y1, x2, y2)`, like CSS `cubic-bezier()`.
+    Bezier(f32, f32, f32, f32)
+    /// One of React Native's `Easing` functions with its `in` / `out` / `inOut` form.
+    Curve(Curve, EaseMode)
+    /// CSS `steps(count, position)`.
+    Steps(u32, StepPosition)
+}
+
+/// CSS `ease`.
+pub const Easing.EASE: Easing = Easing.Bezier(0.25, 0.1, 0.25, 1.0)
+
+/// The curve played backwards (`1 - e(1 - t)`): what a keyframe segment
+/// follows when its animation runs in reverse, as in CSS.
+pub fn Easing.reversed(easing: Easing) -> Easing {
+    match easing {
+        .Linear => .Linear,
+        .EaseIn => .EaseOut,
+        .EaseOut => .EaseIn,
+        .EaseInOut => .EaseInOut,
+        .Bezier(x1, y1, x2, y2) => .Bezier(1.0 - x2, 1.0 - y2, 1.0 - x1, 1.0 - y1),
+        .Curve(curve, mode) => .Curve(
+            curve,
+            match mode {
+                .In => .Out,
+                .Out => .In,
+                .InOut => .InOut,
+            },
+        ),
+        .Steps(count, position) => .Steps(
+            count,
+            match position {
+                .JumpStart => .JumpEnd,
+                .JumpEnd => .JumpStart,
+                other => other,
+            },
+        ),
+    }
+}
+
+/// How an animation moves a value.
+@derive(Copy, Eq, Show)
+pub enum Driver {
+    /// Fixed duration along an easing curve.
+    Timing {
+        /// Target value.
+        to: f32,
+        /// Duration in milliseconds.
+        duration_ms: f32,
+        /// Curve.
+        easing: Easing,
+        /// Delay before starting, in milliseconds.
+        delay_ms: f32,
+        /// Highest frame rate it needs, in Hz.
+        frame_rate: Option<f32>,
+    }
+    /// Damped spring.
+    Spring {
+        /// Target value.
+        to: f32,
+        /// Spring stiffness `k`.
+        stiffness: f32,
+        /// Damping `c`.
+        damping: f32,
+        /// Mass `m`.
+        mass: f32,
+        /// Initial velocity (units per second); `None` keeps the current one.
+        velocity: Option<f32>,
+        /// Highest frame rate it needs, in Hz.
+        frame_rate: Option<f32>,
+    }
+    /// Exponential slow-down from an initial velocity (flings).
+    Decay {
+        /// Initial velocity (units per second); `None` keeps the current one.
+        velocity: Option<f32>,
+        /// Fraction of velocity kept per millisecond, e.g. `0.998`.
+        deceleration: f32,
+        /// Bounds `(min, max)` the value stays within, or `None`.
+        clamp: Option<(f32, f32)>,
+        /// Fraction of speed kept when bouncing off a bound (0 stops there).
+        bounce: f32,
+        /// Highest frame rate it needs, in Hz.
+        frame_rate: Option<f32>,
+    }
+}
+
+/// The highest frame rate the animation needs, or `None` for the screen's
+/// highest.
+pub fn Driver.frame_rate(driver: Driver) -> Option<f32> {
+    match driver {
+        .Timing { frame_rate, .. } => sanitize_frame_rate(frame_rate),
+        .Spring { frame_rate, .. } => sanitize_frame_rate(frame_rate),
+        .Decay { frame_rate, .. } => sanitize_frame_rate(frame_rate),
+    }
+}
+
+/// The highest of two frame rates animations ask for: `None` (the screen's
+/// highest) wins over any rate.
+pub fn highest_frame_rate(a: Option<f32>, b: Option<f32>) -> Option<f32> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.f32.max(x, y)),
+        _ => .None,
+    }
+}
+
+/// A composite animation: a tree of timing, spring and decay moves.
+@derive(Eq)
+pub enum Composite {
+    /// Moves a value.
+    Run {
+        /// Value node.
+        node: u32,
+        /// How.
+        driver: Driver,
+    }
+    /// One after the other; stops at the first that does not finish.
+    Sequence(Vec<Composite>)
+    /// All at once.
+    Parallel {
+        /// The animations.
+        children: Vec<Composite>,
+        /// One stopping stops the others.
+        stop_together: bool,
+    }
+    /// Waits, in milliseconds.
+    Delay(f32)
+    /// Repeats.
+    Loop {
+        /// The animation.
+        child: Box<Composite>,
+        /// Number of runs; `None` loops forever.
+        iterations: Option<u32>,
+        /// Values go back to where they were before each run.
+        reset: bool,
+    }
+}
+
+/// Convenience constructor for an animation run.
+pub fn Composite.run(node: u32, driver: Driver) -> Composite {
+    Composite.Run { node: node, driver: driver }
+}
+
+/// Convenience constructor for a sequence.
+pub fn Composite.sequence(move children: Vec<Composite>) -> Composite {
+    Composite.Sequence(children)
+}
+
+/// Convenience constructor for a parallel group.
+pub fn Composite.parallel(move children: Vec<Composite>, stop_together: bool) -> Composite {
+    Composite.Parallel { children: children, stop_together: stop_together }
+}
+
+/// Convenience constructor for a delay.
+pub fn Composite.delay(ms: f32) -> Composite {
+    Composite.Delay(ms)
+}
+
+/// Convenience constructor for a loop.
+pub fn Composite.repeat(move child: Composite, iterations: Option<u32>, reset: bool) -> Composite {
+    Composite.Loop { child: Box.new(move child), iterations: iterations, reset: reset }
+}
+
+/// `None`: no step runs a value; `Some(None)`: one asks for the screen's
+/// highest; `Some(Some(hz))`: the highest capped rate.
+priv fn composite_fold(c: Composite) -> Option<Option<f32>> {
+    match c {
+        .Run { driver, .. } => .Some(Driver.frame_rate(driver)),
+        .Delay(_) => .None,
+        .Loop { child, .. } => composite_fold(child.view_of()[0]),
+        .Sequence(children) => composite_children_fold(children),
+        .Parallel { children, .. } => composite_children_fold(children),
+    }
+}
+
+priv fn composite_children_fold(children: Vec<Composite>) -> Option<Option<f32>> {
+    let acc: Option<Option<f32>> = .None
+    let i: u64 = 0
+    while i < children.len() {
+        let part = composite_fold(children[i])
+        acc = match (acc, part) {
+            (.None, x) => x,
+            (x, .None) => x,
+            (.Some(a), .Some(b)) => .Some(highest_frame_rate(a, b)),
+        }
+        i += 1
+    }
+    acc
+}
+
+/// The highest frame rate its steps need: `None` when one asks for the
+/// screen's highest, or when it runs no value at all (delays alone).
+pub fn Composite.frame_rate(composite: Composite) -> Option<f32> {
+    match composite_fold(composite) {
+        .Some(inner) => inner,
+        .None => .None,
+    }
+}
+
+/// The value nodes it animates, deduplicated in first-appearance order.
+pub fn Composite.nodes(composite: Composite) -> Vec<u32> {
+    let out: Vec<u32> = []
+    Composite.collect_nodes(composite, mut out)
+    out
+}
+
+/// Appends the value nodes it animates, skipping nodes already in `out`.
+pub fn Composite.collect_nodes(composite: Composite, mut out: Vec<u32>) {
+    match composite {
+        .Run { node, .. } => {
+            if !out.contains(node) {
+                out.push(node)
+            }
+        }
+        .Delay(_) => ()
+        .Loop { child, .. } => Composite.collect_nodes(child.view_of()[0], mut out),
+        .Sequence(children) => {
+            let i: u64 = 0
+            while i < children.len() {
+                Composite.collect_nodes(children[i], mut out)
+                i += 1
+            }
+        }
+        .Parallel { children, .. } => {
+            let i: u64 = 0
+            while i < children.len() {
+                Composite.collect_nodes(children[i], mut out)
+                i += 1
+            }
+        }
+    }
+}
+
+/// Whether a spring of these parameters moves a value: stiffness and mass
+/// above 0, a finite damping.
+priv fn spring_moves(stiffness: f32, damping: f32, mass: f32) -> bool {
+    std.f32.is_finite(stiffness) && stiffness > 0.0
+        && std.f32.is_finite(mass) && mass > 0.0
+        && std.f32.is_finite(damping)
+}
+
+/// Whether a duration never ends a timing: NaN or infinite.
+priv fn never_ends(duration_ms: f32) -> bool {
+    std.f32.is_nan(duration_ms) || duration_ms == std.f32.INFINITY
+}
+
+/// Whether `easing`'s own numbers are finite.
+priv fn easing_finite(easing: Easing) -> bool {
+    match easing {
+        .Bezier(x1, y1, x2, y2) => std.f32.is_finite(x1)
+            && std.f32.is_finite(y1)
+            && std.f32.is_finite(x2)
+            && std.f32.is_finite(y2),
+        .Curve(curve, _) => match curve {
+            .Poly(n) => std.f32.is_finite(n),
+            .Elastic(n) => std.f32.is_finite(n),
+            .Back(n) => std.f32.is_finite(n),
+            .Quad | .Cubic | .Sin | .Circle | .Exp | .Bounce => true,
+        },
+        .Linear | .EaseIn | .EaseOut | .EaseInOut | .Steps(_, _) => true,
+    }
+}
+
+/// Whether bounds leave a finite place for the value: not both NaN, not
+/// both the same infinity (one NaN bound is the other, as `min` / `max`).
+priv fn bounds_hold(a: f32, b: f32) -> bool {
+    let lo = std.f32.min(a, b)
+    let hi = std.f32.max(a, b)
+    !std.f32.is_nan(lo) && !(std.f32.is_infinite(lo) && lo == hi)
+}
+
+/// `driver` with parameters its closed form can run, starting from `from`.
+///
+/// A spring that cannot move ends at once at its target; negative damping is
+/// treated as none; non-finite velocities are 0; an easing with non-finite
+/// numbers is linear; a NaN delay is 0; a NaN deceleration or bounce is 0;
+/// bounds that leave no finite place are removed.
+priv fn sanitized(driver: Driver, from: f32) -> Driver {
+    match driver {
+        .Timing { to, duration_ms, easing, delay_ms, frame_rate } => {
+            let duration = if never_ends(duration_ms) { 0.0 } else { duration_ms }
+            let curve: Easing = if easing_finite(easing) { easing } else { .Linear }
+            Driver.Timing {
+                to: finite_or(to, from),
+                duration_ms: duration,
+                easing: curve,
+                delay_ms: nan_or(delay_ms, 0.0),
+                frame_rate: frame_rate,
+            }
+        }
+        .Spring { to, stiffness, damping, mass, velocity, frame_rate } => {
+            let target = finite_or(to, from)
+            if !spring_moves(stiffness, damping, mass) {
+                Driver.Timing {
+                    to: target,
+                    duration_ms: 0.0,
+                    easing: .Linear,
+                    delay_ms: 0.0,
+                    frame_rate: frame_rate,
+                }
+            } else {
+                let vel: Option<f32> = match velocity {
+                    .Some(v) => .Some(finite_or(v, 0.0)),
+                    .None => .None,
+                }
+                Driver.Spring {
+                    to: target,
+                    stiffness: stiffness,
+                    damping: std.f32.max(damping, 0.0),
+                    mass: mass,
+                    velocity: vel,
+                    frame_rate: frame_rate,
+                }
+            }
+        }
+        .Decay { velocity, deceleration, clamp, bounce, frame_rate } => {
+            let vel: Option<f32> = match velocity {
+                .Some(v) => .Some(finite_or(v, 0.0)),
+                .None => .None,
+            }
+            let bounds: Option<(f32, f32)> = match clamp {
+                .Some(pair) => if bounds_hold(pair.0, pair.1) { .Some(pair) } else { .None },
+                .None => .None,
+            }
+            Driver.Decay {
+                velocity: vel,
+                deceleration: nan_or(deceleration, 0.0),
+                clamp: bounds,
+                bounce: nan_or(bounce, 0.0),
+                frame_rate: frame_rate,
+            }
+        }
+    }
+}
+
+/// Whether `sanitized` changes `driver`.
+priv fn out_of_range(driver: Driver) -> bool {
+    match driver {
+        .Timing { to, duration_ms, easing, delay_ms, .. } => {
+            !std.f32.is_finite(to)
+                || never_ends(duration_ms)
+                || !easing_finite(easing)
+                || std.f32.is_nan(delay_ms)
+        }
+        .Spring { to, stiffness, damping, mass, velocity, .. } => {
+            let velocity_ok = match velocity {
+                .Some(v) => std.f32.is_finite(v),
+                .None => true,
+            }
+            !(std.f32.is_finite(to)
+                && spring_moves(stiffness, damping, mass)
+                && damping >= 0.0
+                && velocity_ok)
+        }
+        .Decay { velocity, deceleration, clamp, bounce, .. } => {
+            let velocity_bad = match velocity {
+                .Some(v) => !std.f32.is_finite(v),
+                .None => false,
+            }
+            let clamp_bad = match clamp {
+                .Some(pair) => !bounds_hold(pair.0, pair.1),
+                .None => false,
+            }
+            velocity_bad
+                || std.f32.is_nan(deceleration)
+                || std.f32.is_nan(bounce)
+                || clamp_bad
+        }
+    }
+}
+
+/// Whether the animation's parameters would be replaced by `sanitized`.
+pub fn driver_is_out_of_range(driver: Driver) -> bool {
+    out_of_range(driver)
+}
+
+/// `1 - deceleration`: the fraction of velocity lost per millisecond.
+priv fn decay_rate(deceleration: f32) -> f32 {
+    1.0 - clamp_f32(deceleration, 0.0, 0.999_999)
+}
+
+/// Value, velocity and whether it stopped `t` seconds into a decay from
+/// `from` at `velocity` (units per second).
+priv fn decay(from: f32, velocity: f32, deceleration: f32, t: f32) -> (f32, f32, bool) {
+    let v0 = velocity / 1000.0
+    let k = decay_rate(deceleration)
+    let decayed = std.f32.exp(-k * t * 1000.0)
+    let value = from + v0 / k * (1.0 - decayed)
+    let speed = v0 * decayed
+    (value, speed * 1000.0, std.f32.abs(speed) < DECAY_REST_SPEED)
+}
+
+/// Displacement and velocity of a damped spring after `t` seconds, from
+/// displacement `x0` and velocity `v0`.
+priv fn spring(x0: f32, v0: f32, k: f32, c: f32, m: f32, t: f32) -> (f32, f32) {
+    let x0d = x0.to_f64()
+    let v0d = v0.to_f64()
+    let kd = k.to_f64()
+    let cd = c.to_f64()
+    let md = std.f32.max(m, 1.0e-6).to_f64()
+    let td = t.to_f64()
+    let w0 = std.f64.sqrt(kd / md)
+    let zeta = cd / (2.0 * std.f64.sqrt(kd * md))
+    let diff = std.f64.abs(zeta - 1.0)
+    if zeta < 1.0 {
+        let wd = w0 * std.f64.sqrt(1.0 - zeta * zeta)
+        let a = x0d
+        let b = (v0d + zeta * w0 * x0d) / wd
+        let e = std.f64.exp(-zeta * w0 * td)
+        let (s, co) = std.f64.sin_cos(wd * td)
+        let x = e * (a * co + b * s)
+        let v = e * ((b * wd - zeta * w0 * a) * co - (a * wd + zeta * w0 * b) * s)
+        (x.to_f32(), v.to_f32())
+    } else if diff < 1.0e-9 {
+        let e = std.f64.exp(-w0 * td)
+        let b = v0d + w0 * x0d
+        let x = e * (x0d + b * td)
+        let v = e * (b - w0 * (x0d + b * td))
+        (x.to_f32(), v.to_f32())
+    } else {
+        let s = std.f64.sqrt(zeta * zeta - 1.0)
+        let r1 = -w0 / (zeta + s)
+        let r2 = -w0 * (zeta + s)
+        let c1 = (v0d - r2 * x0d) / (r1 - r2)
+        let c2 = x0d - c1
+        let e1 = std.f64.exp(r1 * td)
+        let e2 = std.f64.exp(r2 * td)
+        let x = c1 * e1 + c2 * e2
+        let v = c1 * r1 * e1 + c2 * r2 * e2
+        (x.to_f32(), v.to_f32())
+    }
+}
+
+/// One animation running on a value.
+pub struct Running {
+    /// Reported back when the animation ends.
+    pub id: u32
+    priv driver: Driver
+    priv from: f32
+    priv velocity: f32
+    /// First frame time in seconds; set on the first step.
+    priv start: Option<f64>
+    /// The frame time in seconds of the last step.
+    priv last: Option<f64>
+    /// Its start came from its own first step and no display frame followed.
+    priv first_frame: bool
+}
+
+/// One animation on a value, sanitized and not yet started.
+pub fn Running.new(id: u32, driver: Driver, from: f32, velocity: f32) -> Running {
+    let clean = sanitized(driver, from)
+    let v: f32 = if std.f32.is_finite(velocity) { velocity } else { 0.0 }
+    let chosen: f32 = match clean {
+        .Spring { velocity: driver_velocity, .. } => match driver_velocity {
+            .Some(explicit) => explicit,
+            .None => v,
+        },
+        .Decay { velocity: driver_velocity, .. } => match driver_velocity {
+            .Some(explicit) => explicit,
+            .None => v,
+        },
+        _ => v,
+    }
+    Running {
+        id: id,
+        driver: clean,
+        from: from,
+        velocity: chosen,
+        start: .None,
+        last: .None,
+        first_frame: false,
+    }
+}
+
+/// Started at `start` (seconds) rather than on the first step: steps of a
+/// composite animation follow each other without a frame's gap.
+pub fn Running.starting_at(move r: Running, start: f64) -> Running {
+    let out = move r
+    out.start = .Some(start)
+    out
+}
+
+/// The frame time of its last step, where an animation that replaces it
+/// starts, holding the value and velocity of that frame.
+pub fn Running.last_step(r: Running) -> Option<f64> {
+    r.last
+}
+
+/// Moves its start `by` seconds later.
+pub fn Running.shift(mut r: Running, by: f64) {
+    r.start = match r.start {
+        .Some(t) => .Some(t + by),
+        .None => .None,
+    }
+    r.last = match r.last {
+        .Some(t) => .Some(t + by),
+        .None => .None,
+    }
+}
+
+/// A display frame at `now` comes after its first step: when that took long,
+/// it counts from about this frame. One started at a set time goes on from
+/// that time.
+pub fn Running.commit_first_frame(mut r: Running, now: f64) {
+    let was_first = r.first_frame
+    r.first_frame = false
+    if !was_first {
+        return
+    }
+    match r.start {
+        .Some(start) => {
+            let last_is_start = match r.last {
+                .Some(last) => last == start,
+                .None => false,
+            }
+            if last_is_start {
+                let rate = Driver.frame_rate(r.driver)
+                match first_frame_stall(start, now, rate) {
+                    .Some(by) => {
+                        r.start = .Some(start + by)
+                        r.last = r.start
+                    }
+                    .None => (),
+                }
+            }
+        }
+        .None => (),
+    }
+}
+
+/// The highest frame rate it needs.
+pub fn Running.frame_rate(r: Running) -> Option<f32> {
+    Driver.frame_rate(r.driver)
+}
+
+/// When an animation that ended at the frame `now` really ended: timings end
+/// on time; springs and decays when the frame noticed.
+pub fn Running.end_time(r: Running, now: f64) -> f64 {
+    match (r.driver, r.start) {
+        (.Timing { duration_ms, delay_ms, .. }, .Some(start)) => {
+            let total_ms = std.f32.max(delay_ms, 0.0) + std.f32.max(duration_ms, 0.0)
+            std.f64.min(start + total_ms.to_f64() / 1000.0, now)
+        }
+        _ => now,
+    }
+}
+
+/// When this animation ends, as far as it can tell before it does, in
+/// seconds on the clock `now`: a timing's end; an unbounded decay's rest in
+/// closed form; a spring or bounded decay `CHECK_SECONDS` from `now`.
+pub fn Running.deadline(r: Running, now: f64) -> f64 {
+    let start = match r.start {
+        .Some(s) => s,
+        .None => return now,
+    }
+    match r.driver {
+        .Timing { duration_ms, delay_ms, .. } => {
+            let total_ms = std.f32.max(delay_ms, 0.0) + std.f32.max(duration_ms, 0.0)
+            start + total_ms.to_f64() / 1000.0
+        }
+        .Spring { .. } => now + CHECK_SECONDS,
+        .Decay { deceleration, clamp, .. } => match clamp {
+            .None => {
+                let speed = std.f32.abs(r.velocity / 1000.0)
+                if speed < DECAY_REST_SPEED {
+                    return start
+                }
+                let ms = std.f32.ln(speed / DECAY_REST_SPEED) / decay_rate(deceleration)
+                start + ms.to_f64() / 1000.0
+            }
+            .Some(_) => now + CHECK_SECONDS,
+        },
+    }
+}
+
+/// Advances to `now` (seconds), returning `(value, velocity, finished)`.
+pub fn Running.step(mut r: Running, now: f64) -> (f32, f32, bool) {
+    let (value, velocity, done) = r.advance(now)
+    if std.f32.is_finite(value) && std.f32.is_finite(velocity) {
+        return (value, velocity, done)
+    }
+    let rest: f32 = match r.driver {
+        .Timing { to, .. } => to,
+        .Spring { to, .. } => to,
+        .Decay { .. } => r.from,
+    }
+    (rest, 0.0, true)
+}
+
+priv fn Running.advance(mut r: Running, now: f64) -> (f32, f32, bool) {
+    r.first_frame = match r.start {
+        .None => true,
+        .Some(_) => false,
+    }
+    let start: f64 = match r.start {
+        .Some(s) => s,
+        .None => {
+            r.start = .Some(now)
+            now
+        }
+    }
+    r.last = .Some(now)
+    let driver = r.driver
+    match driver {
+        .Decay { deceleration, clamp, bounce, .. } => match clamp {
+            .Some(bounds) => {
+                return r.bounded_decay(now, deceleration, bounds.0, bounds.1, bounce)
+            }
+            .None => (),
+        },
+        _ => (),
+    }
+    let t: f32 = std.f64.max(now - start, 0.0).to_f32()
+    match driver {
+        .Timing { to, duration_ms, easing, delay_ms, .. } => {
+            let t_ms = t * 1000.0 - delay_ms
+            if t_ms < 0.0 {
+                return (r.from, 0.0, false)
+            }
+            if t_ms >= duration_ms {
+                return (to, 0.0, true)
+            }
+            let linear = t_ms / duration_ms
+            let eased = ease(easing, linear)
+            let p = if std.f32.is_finite(eased) { eased } else { linear }
+            (r.from + (to - r.from) * p, 0.0, false)
+        }
+        .Spring { to, stiffness, damping, mass, .. } => {
+            let x0 = r.from - to
+            let (x, v) = spring(x0, r.velocity, stiffness, damping, mass, t)
+            if std.f32.abs(x) < REST_DISPLACEMENT && std.f32.abs(v) < REST_VELOCITY {
+                (to, 0.0, true)
+            } else {
+                (to + x, v, false)
+            }
+        }
+        .Decay { deceleration, .. } => decay(r.from, r.velocity, deceleration, t),
+    }
+}
+
+/// A decay within `lo..=hi`: each time it reaches a bound it stops there, or
+/// goes on from it in the other direction with `bounce` of its speed as a
+/// new segment of the closed form starting at the exact hit time.
+priv fn Running.bounded_decay(
+    mut r: Running,
+    now: f64,
+    deceleration: f32,
+    a: f32,
+    b: f32,
+    bounce: f32,
+) -> (f32, f32, bool) {
+    let lo = std.f32.min(a, b)
+    let hi = std.f32.max(a, b)
+    let k = decay_rate(deceleration)
+    let bounce_count: u64 = 0
+    while bounce_count < 16 {
+        let start = match r.start {
+            .Some(s) => s,
+            .None => now,
+        }
+        let dt = std.f64.max(now - start, 0.0) * 1000.0
+        let t_ms = dt.to_f32()
+        if r.from < lo || r.from > hi {
+            r.from = clamp_f32(r.from, lo, hi)
+            r.velocity = 0.0
+            return (r.from, 0.0, true)
+        }
+        let v0 = r.velocity / 1000.0
+        let bound = if v0 > 0.0 { hi } else { lo }
+        let reach = if v0 == 0.0 {
+            std.f32.INFINITY
+        } else {
+            (bound - r.from) * k / v0
+        }
+        let hit: Option<f32> = if reach < 1.0 {
+            .Some(-std.f32.ln(1.0 - std.f32.max(reach, 0.0)) / k)
+        } else {
+            .None
+        }
+        match hit {
+            .Some(at) if at <= t_ms => {
+                let factor = clamp_f32(bounce, 0.0, 1.0)
+                let speed = -v0 * std.f32.exp(-k * at) * factor
+                r.from = bound
+                if std.f32.abs(speed) < DECAY_REST_SPEED {
+                    r.velocity = 0.0
+                    return (bound, 0.0, true)
+                }
+                r.velocity = speed * 1000.0
+                r.start = .Some(start + at.to_f64() / 1000.0)
+            }
+            _ => {
+                let (value, velocity, done) = decay(r.from, r.velocity, deceleration, t_ms / 1000.0)
+                return (clamp_f32(value, lo, hi), velocity, done)
+            }
+        }
+        bounce_count += 1
+    }
+    (r.from, 0.0, true)
+}
+
+/// Reports when a display frame at `now` follows a stalled first step at
+/// `first`: returns how far to shift the animation's start, or `None`.
+pub fn first_frame_stall(first: f64, now: f64, frame_rate: Option<f32>) -> Option<f64> {
+    let scaled = match frame_rate {
+        .Some(rate) => 2.0 / rate.to_f64(),
+        .None => 0.0,
+    }
+    let limit = std.f64.max(FIRST_FRAME_STALL, scaled)
+    let gap = now - first
+    if gap > limit {
+        .Some(gap - FIRST_FRAME_STEP)
+    } else {
+        .None
+    }
+}
+
+/// `easing` at `count` evenly spaced points of `0..=1` (both ends included).
+pub fn sample_easing(easing: Easing, count: u64) -> Vec<f32> {
+    if count == 0 {
+        let empty: Vec<f32> = []
+        return empty
+    }
+    if count == 1 {
+        let one: Vec<f32> = []
+        one.push(ease(easing, 0.0))
+        return one
+    }
+    let out: Vec<f32> = Vec.with_capacity(count)
+    let denom = (count - 1).to_f32()
+    for i in 0..count {
+        out.push(ease(easing, i.to_f32() / denom))
+    }
+    out
+}
+
+/// The values `driver` moves a value through from `from`, every `step`
+/// seconds from its start until it ends (the last sample is where it ends),
+/// at most `max` of them.
+pub fn sample_driver(driver: Driver, from: f32, step: f64, max: u64) -> Vec<f32> {
+    let interval = std.f64.max(step, 1.0e-4)
+    let running = Running.new(0, driver, from, 0.0).starting_at(0.0)
+    let out: Vec<f32> = Vec.with_capacity(max)
+    for i in 0..max {
+        let (value, _, done) = running.step(i.to_f64() * interval)
+        out.push(value)
+        if done {
+            break
+        }
+    }
+    out
+}
+
+/// A CSS cubic-bezier coordinate at parameter `t`.
+priv fn bezier_coord(a: f32, b: f32, t: f32) -> f32 {
+    let u = 1.0 - t
+    3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t
+}
+
+/// `d / dt` of `bezier_coord` with control points `x1`, `x2`.
+priv fn bezier_slope(x1: f32, x2: f32, t: f32) -> f32 {
+    let u = 1.0 - t
+    3.0 * u * u * x1 + 6.0 * u * t * (x2 - x1) + 3.0 * t * t * (1.0 - x2)
+}
+
+/// CSS `cubic-bezier()`: solves `x(t) = p` and returns `y(t)`.
+priv fn cubic_bezier(x1_in: f32, y1: f32, x2_in: f32, y2: f32, p: f32) -> f32 {
+    let x1 = clamp_f32(x1_in, 0.0, 1.0)
+    let x2 = clamp_f32(x2_in, 0.0, 1.0)
+    let t = p
+    let n: u64 = 0
+    while n < 8 {
+        let err = bezier_coord(x1, x2, t) - p
+        if std.f32.abs(err) < 1.0e-6 {
+            return bezier_coord(y1, y2, t)
+        }
+        let d = bezier_slope(x1, x2, t)
+        if std.f32.abs(d) < 1.0e-6 {
+            break
+        }
+        t = clamp_f32(t - err / d, 0.0, 1.0)
+        n += 1
+    }
+    let lo = 0.0
+    let hi = 1.0
+    t = p
+    n = 0
+    while n < 32 {
+        let x = bezier_coord(x1, x2, t)
+        if std.f32.abs(x - p) < 1.0e-6 {
+            break
+        }
+        if x < p {
+            lo = t
+        } else {
+            hi = t
+        }
+        t = (lo + hi) / 2.0
+        n += 1
+    }
+    bezier_coord(y1, y2, t)
+}
+
+/// CSS `steps(count, position)` at `p` (Easing Functions Level 2, without the
+/// before flag, which only matters for fill modes).
+priv fn steps(count: u32, position: StepPosition, p: f32) -> f32 {
+    let c: u32 = match position {
+        .JumpNone => if count < 2 { 2 } else { count },
+        _ => if count < 1 { 1 } else { count },
+    }
+    let count_f = c.to_f32()
+    let jumps: f32 = match position {
+        .JumpStart | .JumpEnd => count_f,
+        .JumpNone => count_f - 1.0,
+        .JumpBoth => count_f + 1.0,
+    }
+    let step = std.f32.floor(p * count_f)
+    if position is .JumpStart | .JumpBoth {
+        step += 1.0
+    }
+    if p >= 0.0 && step < 0.0 {
+        step = 0.0
+    }
+    if p <= 1.0 && step > jumps {
+        step = jumps
+    }
+    step / jumps
+}
+
+/// React Native's `Easing` functions (their own, "in", form).
+priv fn curve_in(curve: Curve, t: f32) -> f32 {
+    match curve {
+        .Quad => t * t,
+        .Cubic => t * t * t,
+        .Poly(n) => std.f32.pow(t, n),
+        .Sin => 1.0 - std.f32.cos(t * std.f32.PI / 2.0),
+        .Circle => 1.0 - std.f32.sqrt(std.f32.max(1.0 - t * t, 0.0)),
+        .Exp => std.f32.pow(2.0, 10.0 * (t - 1.0)),
+        .Elastic(bounciness) => {
+            let p = bounciness * std.f32.PI
+            let c = std.f32.cos(t * std.f32.PI / 2.0)
+            let c3 = c * c * c
+            1.0 - c3 * std.f32.cos(t * p)
+        }
+        .Back(s) => t * t * ((s + 1.0) * t - s),
+        .Bounce => {
+            if t < 1.0 / 2.75 {
+                7.5625 * t * t
+            } else if t < 2.0 / 2.75 {
+                let shifted = t - 1.5 / 2.75
+                7.5625 * shifted * shifted + 0.75
+            } else if t < 2.5 / 2.75 {
+                let shifted = t - 2.25 / 2.75
+                7.5625 * shifted * shifted + 0.9375
+            } else {
+                let shifted = t - 2.625 / 2.75
+                7.5625 * shifted * shifted + 0.984375
+            }
+        }
+    }
+}
+
+/// The easing curve at progress `p`.
+pub fn ease(easing: Easing, p: f32) -> f32 {
+    match easing {
+        .Linear => p,
+        .EaseIn => cubic_bezier(0.42, 0.0, 1.0, 1.0, p),
+        .EaseOut => cubic_bezier(0.0, 0.0, 0.58, 1.0, p),
+        .EaseInOut => cubic_bezier(0.42, 0.0, 0.58, 1.0, p),
+        .Bezier(x1, y1, x2, y2) => cubic_bezier(x1, y1, x2, y2, p),
+        .Curve(curve, mode) => match mode {
+            .In => curve_in(curve, p),
+            .Out => 1.0 - curve_in(curve, 1.0 - p),
+            .InOut => if p < 0.5 {
+                curve_in(curve, p * 2.0) / 2.0
+            } else {
+                1.0 - curve_in(curve, (1.0 - p) * 2.0) / 2.0
+            },
+        },
+        .Steps(count, position) => steps(count, position, p),
+    }
+}
+
+/// One keyframe of a value: where it is at `offset` (`0..=1` of an
+/// iteration) and the easing of the segment that starts there.
+@derive(Copy, Eq, Show, std.Default)
+pub struct Keyframe {
+    /// Where it is in the iteration; `None` spreads evenly between neighbors.
+    pub offset: Option<f32> = .None
+    /// The value there.
+    pub value: f32 = 0.0
+    /// Curve to the next keyframe (`None`: the timing's).
+    pub easing: Option<Easing> = .None
+}
+
+/// `value`, spread evenly with the keyframes around it.
+pub fn Keyframe.new(value: f32) -> Keyframe {
+    Keyframe { offset: .None, value: value, easing: .None }
+}
+
+/// `value` at `offset`.
+pub fn Keyframe.at(offset: f32, value: f32) -> Keyframe {
+    Keyframe { offset: .Some(offset), value: value, easing: .None }
+}
+
+/// With `easing` for the segment that starts here.
+pub fn Keyframe.ease(k: Keyframe, easing: Easing) -> Keyframe {
+    let out = k
+    out.easing = .Some(easing)
+    out
+}
+
+/// Which way the iterations of keyframes play (CSS `animation-direction`).
+@derive(Copy, Eq, Show, std.Default)
+pub enum PlaybackDirection {
+    /// From the first keyframe to the last, each iteration.
+    @std.Default(default) Normal
+    /// From the last to the first.
+    Reverse
+    /// Forwards, then backwards, and so on.
+    Alternate
+    /// Backwards, then forwards, and so on.
+    AlternateReverse
+}
+
+/// Parses a CSS `animation-direction`.
+pub fn PlaybackDirection.parse(name: str) -> Option<PlaybackDirection> {
+    match name {
+        "normal" => .Some(.Normal),
+        "reverse" => .Some(.Reverse),
+        "alternate" => .Some(.Alternate),
+        "alternate-reverse" => .Some(.AlternateReverse),
+        _ => .None,
+    }
+}
+
+/// Its CSS name.
+pub fn PlaybackDirection.name(direction: PlaybackDirection) -> str {
+    match direction {
+        .Normal => "normal",
+        .Reverse => "reverse",
+        .Alternate => "alternate",
+        .AlternateReverse => "alternate-reverse",
+    }
+}
+
+/// Whether iteration `index` (from 0) plays backwards.
+priv fn PlaybackDirection.reversed(direction: PlaybackDirection, index: u32) -> bool {
+    match direction {
+        .Normal => false,
+        .Reverse => true,
+        .Alternate => index % 2 != 0,
+        .AlternateReverse => index % 2 == 0,
+    }
+}
+
+priv fn PlaybackDirection.alternates(direction: PlaybackDirection) -> bool {
+    match direction {
+        .Alternate | .AlternateReverse => true,
+        _ => false,
+    }
+}
+
+/// How keyframes play (CSS `animation-duration`, `-delay`,
+/// `-timing-function`, `-iteration-count` and `-direction`).
+@derive(Copy, Eq, Show, std.Default)
+pub struct KeyframeTiming {
+    /// One iteration, in milliseconds.
+    pub duration_ms: f32 = 300.0
+    /// Before the first iteration, in milliseconds.
+    pub delay_ms: f32 = 0.0
+    /// Curve of each segment without one of its own (CSS `ease` by default).
+    pub easing: Easing = .Bezier(0.25, 0.1, 0.25, 1.0)
+    /// How many iterations; `None` repeats until stopped.
+    pub iterations: Option<u32> = .Some(1)
+    /// Which way the iterations play.
+    pub direction: PlaybackDirection = .Normal
+    /// Highest frame rate it needs, in Hz; `None`: the screen's highest.
+    pub frame_rate: Option<f32> = .None
+}
+
+/// One iteration of `duration_ms` with the defaults otherwise.
+pub fn KeyframeTiming.new(duration_ms: f32) -> KeyframeTiming {
+    KeyframeTiming {
+        duration_ms: duration_ms,
+        delay_ms: 0.0,
+        easing: Easing.EASE,
+        iterations: .Some(1),
+        direction: .Normal,
+        frame_rate: .None,
+    }
+}
+
+/// With `easing` for segments without one.
+pub fn KeyframeTiming.easing(timing: KeyframeTiming, easing: Easing) -> KeyframeTiming {
+    let out = timing
+    out.easing = easing
+    out
+}
+
+/// Waiting `delay_ms` before the first iteration.
+pub fn KeyframeTiming.delay(timing: KeyframeTiming, delay_ms: f32) -> KeyframeTiming {
+    let out = timing
+    out.delay_ms = delay_ms
+    out
+}
+
+/// `iterations` times (`None`: until stopped).
+pub fn KeyframeTiming.iterations(
+    timing: KeyframeTiming,
+    iterations: Option<u32>,
+) -> KeyframeTiming {
+    let out = timing
+    out.iterations = iterations
+    out
+}
+
+/// Repeating until stopped.
+pub fn KeyframeTiming.infinite(timing: KeyframeTiming) -> KeyframeTiming {
+    let out = timing
+    out.iterations = .None
+    out
+}
+
+/// Playing in `direction`.
+pub fn KeyframeTiming.direction(
+    timing: KeyframeTiming,
+    direction: PlaybackDirection,
+) -> KeyframeTiming {
+    let out = timing
+    out.direction = direction
+    out
+}
+
+/// Needing at most `hz` frames per second.
+pub fn KeyframeTiming.frame_rate(timing: KeyframeTiming, hz: f32) -> KeyframeTiming {
+    let out = timing
+    out.frame_rate = .Some(hz)
+    out
+}
+
+/// Keyframes with offsets resolved (increasing, within `0..=1`), as the Web
+/// Animations API spaces them.
+priv fn resolve_frames(frames: [Keyframe]) -> Vec<(f32, f32, Option<Easing>)> {
+    let n = frames.len()
+    let offsets: Vec<Option<f32>> = Vec.with_capacity(n)
+    for i in 0..n {
+        let raw = frames[i].offset
+        let offset: Option<f32> = match raw {
+            .Some(v) => if std.f32.is_finite(v) { .Some(clamp_f32(v, 0.0, 1.0)) } else { .None },
+            .None => .None,
+        }
+        offsets.push(offset)
+    }
+    if n == 1 {
+        if offsets[0] is .None {
+            offsets[0] = .Some(1.0)
+        }
+    } else if n > 1 {
+        if offsets[0] is .None {
+            offsets[0] = .Some(0.0)
+        }
+        if offsets[n - 1] is .None {
+            offsets[n - 1] = .Some(1.0)
+        }
+    }
+    let i: u64 = 0
+    while i < n {
+        if offsets[i] is .Some(_) {
+            i += 1
+            continue
+        }
+        let start = i - 1
+        let end = i
+        while offsets[end] is .None {
+            end += 1
+        }
+        let a = offsets[start] ?? 0.0
+        let b = offsets[end] ?? 1.0
+        let k = i
+        while k < end {
+            offsets[k] = .Some(
+                a + (b - a) * (k - start).to_f32() / (end - start).to_f32(),
+            )
+            k += 1
+        }
+        i = end
+    }
+    let out: Vec<(f32, f32, Option<Easing>)> = Vec.with_capacity(n)
+    let last: f32 = 0.0
+    for idx in 0..n {
+        let resolved = offsets[idx] ?? 1.0
+        let offset = std.f32.max(resolved, last)
+        last = offset
+        out.push((offset, frames[idx].value, frames[idx].easing))
+    }
+    out
+}
+
+priv fn timing_composite(
+    node: u32,
+    to: f32,
+    duration_ms: f32,
+    easing: Easing,
+    frame_rate: Option<f32>,
+) -> Composite {
+    Composite.Run {
+        node: node,
+        driver: Driver.Timing {
+            to: to,
+            duration_ms: duration_ms,
+            easing: easing,
+            delay_ms: 0.0,
+            frame_rate: frame_rate,
+        },
+    }
+}
+
+/// One iteration over `frames` (resolved), forwards or backwards.
+priv fn iteration(
+    node: u32,
+    frames: [(f32, f32, Option<Easing>)],
+    timing: KeyframeTiming,
+    backwards: bool,
+) -> Composite {
+    let duration = std.f32.max(timing.duration_ms, 0.0)
+    let oriented: Vec<(f32, f32, Easing)> = Vec.with_capacity(frames.len())
+    if backwards {
+        let idx = frames.len()
+        while idx > 0 {
+            idx -= 1
+            let (off, value, _curve) = frames[idx]
+            let easing = if idx == 0 {
+                timing.easing
+            } else {
+                let own = frames[idx - 1].2
+                let base: Easing = match own {
+                    .Some(e) => e,
+                    .None => timing.easing,
+                }
+                Easing.reversed(base)
+            }
+            oriented.push((1.0 - off, value, easing))
+        }
+    } else {
+        for idx in 0..frames.len() {
+            let (off, value, curve) = frames[idx]
+            let easing = match curve {
+                .Some(e) => e,
+                .None => timing.easing,
+            }
+            oriented.push((off, value, easing))
+        }
+    }
+    let steps: Vec<Composite> = Vec.with_capacity(oriented.len() + 1)
+    if oriented.len() == 0 {
+        return Composite.Sequence(steps)
+    }
+    let first_off = oriented[0].0
+    let first_value = oriented[0].1
+    steps.push(timing_composite(
+        node,
+        first_value,
+        first_off * duration,
+        timing.easing,
+        timing.frame_rate,
+    ))
+    let i: u64 = 1
+    while i < oriented.len() {
+        let prev = oriented[i - 1]
+        let cur = oriented[i]
+        steps.push(timing_composite(
+            node,
+            cur.1,
+            (cur.0 - prev.0) * duration,
+            prev.2,
+            timing.frame_rate,
+        ))
+        i += 1
+    }
+    let last = oriented[oriented.len() - 1].0
+    if last < 1.0 {
+        steps.push(Composite.Delay((1.0 - last) * duration))
+    }
+    Composite.Sequence(steps)
+}
+
+/// The value `node` through `frames` as `timing` says: a tree of timing
+/// steps the graph runs natively, each starting at the exact end of the one
+/// before. A delay holds the first keyframe (CSS `animation-fill-mode:
+/// backwards`).
+pub fn keyframes(node: u32, frames: [Keyframe], timing: KeyframeTiming) -> Composite {
+    let resolved = resolve_frames(frames)
+    let body: Composite = match timing.iterations {
+        .Some(0) => {
+            let empty: Vec<Composite> = []
+            Composite.Sequence(empty)
+        }
+        .Some(1) => iteration(
+            node,
+            resolved.view_of(),
+            timing,
+            PlaybackDirection.reversed(timing.direction, 0),
+        ),
+        iterations => {
+            if !PlaybackDirection.alternates(timing.direction) {
+                let pass = iteration(
+                    node,
+                    resolved.view_of(),
+                    timing,
+                    PlaybackDirection.reversed(timing.direction, 0),
+                )
+                Composite.Loop {
+                    child: Box.new(move pass),
+                    iterations: iterations,
+                    reset: false,
+                }
+            } else {
+                let p0 = iteration(
+                    node,
+                    resolved.view_of(),
+                    timing,
+                    PlaybackDirection.reversed(timing.direction, 0),
+                )
+                let p1 = iteration(
+                    node,
+                    resolved.view_of(),
+                    timing,
+                    PlaybackDirection.reversed(timing.direction, 1),
+                )
+                let pair: Vec<Composite> = []
+                pair.push(move p0)
+                pair.push(move p1)
+                match iterations {
+                    .None => {
+                        let wrapped = Composite.Sequence(pair)
+                        Composite.Loop {
+                            child: Box.new(move wrapped),
+                            iterations: .None,
+                            reset: false,
+                        }
+                    }
+                    .Some(n) => {
+                        let wrapped = Composite.Sequence(pair)
+                        let pairs = Composite.Loop {
+                            child: Box.new(move wrapped),
+                            iterations: .Some(n / 2),
+                            reset: false,
+                        }
+                        if n % 2 == 0 {
+                            pairs
+                        } else {
+                            let odd: Vec<Composite> = []
+                            odd.push(move pairs)
+                            odd.push(iteration(
+                                node,
+                                resolved.view_of(),
+                                timing,
+                                PlaybackDirection.reversed(timing.direction, 0),
+                            ))
+                            Composite.Sequence(odd)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if timing.delay_ms <= 0.0 {
+        return body
+    }
+    let steps: Vec<Composite> = Vec.with_capacity(3)
+    let backwards = PlaybackDirection.reversed(timing.direction, 0)
+    let first: Option<(f32, f32)> = .None
+    if backwards {
+        if resolved.len() > 0 {
+            let last = resolved[resolved.len() - 1]
+            first = .Some((1.0 - last.0, last.1))
+        }
+    } else {
+        if resolved.len() > 0 {
+            let head = resolved[0]
+            first = .Some((head.0, head.1))
+        }
+    }
+    if first is .Some(pair) {
+        if pair.0 == 0.0 {
+            steps.push(timing_composite(
+                node,
+                pair.1,
+                0.0,
+                .Linear,
+                timing.frame_rate,
+            ))
+        }
+    }
+    steps.push(Composite.Delay(timing.delay_ms))
+    steps.push(move body)
+    Composite.Sequence(steps)
+}
+
+/// Where the value of `frames` is when keyframes played as `timing` says
+/// begin and when they end: `(start, end)`. `None` without keyframes.
+pub fn keyframe_ends(frames: [Keyframe], timing: KeyframeTiming) -> Option<(f32, f32)> {
+    if frames.len() == 0 {
+        return .None
+    }
+    let first = frames[0].value
+    let last = frames[frames.len() - 1].value
+    let start = if PlaybackDirection.reversed(timing.direction, 0) { last } else { first }
+    let end = match timing.iterations {
+        .Some(0) => start,
+        .Some(n) => if PlaybackDirection.reversed(timing.direction, n - 1) { first } else { last },
+        .None => if PlaybackDirection.reversed(timing.direction, 0) { first } else { last },
+    }
+    return .Some((start, end))
+}
+
+/// Where the items of a staggered group start counting from.
+@derive(Copy, Eq, Show, std.Default)
+pub enum StaggerFrom {
+    /// The first item starts at once.
+    @std.Default(default) First
+    /// The last item starts at once.
+    Last
+    /// The middle item starts at once, spreading the others out.
+    Center
+    /// The item at this index starts at once.
+    Index(u64)
+}
+
+/// How many intervals item `index` of `count` waits, counted from `from`.
+pub fn stagger_delay(index: u64, count: u64, from: StaggerFrom) -> f32 {
+    if count == 0 {
+        return 0.0
+    }
+    let clamped = if index > count - 1 { count - 1 } else { index }
+    match from {
+        .First => clamped.to_f32(),
+        .Last => (count - 1 - clamped).to_f32(),
+        .Center => std.f32.floor(std.f32.abs(
+            clamped.to_f32() - (count - 1).to_f32() / 2.0,
+        )),
+        .Index(origin) => {
+            let target = if origin > count - 1 { count - 1 } else { origin }
+            let diff = if clamped >= target { clamped - target } else { target - clamped }
+            diff.to_f32()
+        }
+    }
+}
+
+/// What a motion moves: the opacity of a view and the parts of its transform,
+/// applied in this order.
+@derive(Copy, Eq, Show)
+pub enum MotionChannel {
+    /// `opacity`, 0..1.
+    Opacity
+    /// `translateX`, points.
+    TranslateX
+    /// `translateY`, points.
+    TranslateY
+    /// `rotate`, degrees clockwise.
+    Rotate
+    /// `rotateX`, degrees.
+    RotateX
+    /// `rotateY`, degrees.
+    RotateY
+    /// `scale`.
+    Scale
+    /// `scaleX`.
+    ScaleX
+    /// `scaleY`.
+    ScaleY
+}
+
+/// Every channel, in the order a motion applies them.
+pub const MOTION_CHANNELS: [MotionChannel; 9] = [
+    .Opacity,
+    .TranslateX,
+    .TranslateY,
+    .Rotate,
+    .RotateX,
+    .RotateY,
+    .Scale,
+    .ScaleX,
+    .ScaleY,
+]
+
+/// Its position in `MOTION_CHANNELS`.
+pub fn MotionChannel.index(channel: MotionChannel) -> u64 {
+    match channel {
+        .Opacity => 0,
+        .TranslateX => 1,
+        .TranslateY => 2,
+        .Rotate => 3,
+        .RotateX => 4,
+        .RotateY => 5,
+        .Scale => 6,
+        .ScaleX => 7,
+        .ScaleY => 8,
+    }
+}
+
+/// Its name in styles (`opacity`, `translateX`, ...).
+pub fn MotionChannel.name(channel: MotionChannel) -> str {
+    match channel {
+        .Opacity => "opacity",
+        .TranslateX => "translateX",
+        .TranslateY => "translateY",
+        .Rotate => "rotate",
+        .RotateX => "rotateX",
+        .RotateY => "rotateY",
+        .Scale => "scale",
+        .ScaleX => "scaleX",
+        .ScaleY => "scaleY",
+    }
+}
+
+/// The channel named `name`.
+pub fn MotionChannel.parse(name: str) -> Option<MotionChannel> {
+    let i: u64 = 0
+    while i < 9 {
+        let channel = MOTION_CHANNELS[i]
+        if MotionChannel.name(channel) == name {
+            return .Some(channel)
+        }
+        i += 1
+    }
+    return .None
+}
+
+/// Its value at rest (what changes nothing).
+pub fn MotionChannel.identity(channel: MotionChannel) -> f32 {
+    match channel {
+        .Opacity | .Scale | .ScaleX | .ScaleY => 1.0,
+        _ => 0.0,
+    }
+}
+
+// ── Tests ────────────────────────────────────────────────────────────────────
+
+priv fn near(got: f32, want: f32, tolerance: f32) -> bool {
+    std.f32.abs(got - want) <= tolerance
+}
+
+priv fn timing_driver(
+    to: f32,
+    duration_ms: f32,
+    easing: Easing,
+    delay_ms: f32,
+) -> Driver {
+    Driver.Timing {
+        to: to,
+        duration_ms: duration_ms,
+        easing: easing,
+        delay_ms: delay_ms,
+        frame_rate: .None,
+    }
+}
+
+priv fn spring_driver(
+    to: f32,
+    stiffness: f32,
+    damping: f32,
+    mass: f32,
+    velocity: Option<f32>,
+) -> Driver {
+    Driver.Spring {
+        to: to,
+        stiffness: stiffness,
+        damping: damping,
+        mass: mass,
+        velocity: velocity,
+        frame_rate: .None,
+    }
+}
+
+priv fn decay_driver(
+    velocity: Option<f32>,
+    deceleration: f32,
+    clamp: Option<(f32, f32)>,
+    bounce: f32,
+) -> Driver {
+    Driver.Decay {
+        velocity: velocity,
+        deceleration: deceleration,
+        clamp: clamp,
+        bounce: bounce,
+        frame_rate: .None,
+    }
+}
+
+priv fn run_until(mut r: Running, until: f64) -> (f32, f64) {
+    loop (now: f64 = 0.0) {
+        let (v, _, done) = r.step(now)
+        if done || now > until {
+            break (v, now)
+        }
+        continue(now + 1.0 / 60.0)
+    }
+}
+
+priv fn ends_finite(driver: Driver, from: f32, limit: f64) -> f32 {
+    assert out_of_range(driver)
+    let running = Running.new(1, driver, from, 0.0).starting_at(0.0)
+    loop (now: f64 = 0.0) {
+        assert std.f64.is_finite(running.deadline(now))
+        let (v, velocity, done) = running.step(now)
+        assert std.f32.is_finite(v) && std.f32.is_finite(velocity)
+        if done {
+            break v
+        }
+        assert now < limit
+        continue(now + 1.0 / 60.0)
+    }
+}
+
+test "timing reaches target on time" {
+    let driver = timing_driver(100.0, 300.0, .EaseInOut, 0.0)
+    let r = Running.new(1, driver, 0.0, 0.0)
+    let (v, t) = run_until(mut r, 2.0)
+    assert v == 100.0
+    assert t >= 0.29 && t <= 0.33
+}
+
+test "easing curves are monotonic and pinned" {
+    for easing in [Easing.Linear, .EaseIn, .EaseOut, .EaseInOut] {
+        assert std.f32.abs(ease(easing, 0.0)) < 1.0e-4
+        assert std.f32.abs(ease(easing, 1.0) - 1.0) < 1.0e-4
+        let prev: f32 = -1.0
+        for i in 0u64..=100u64 {
+            let y = ease(easing, i.to_f32() / 100.0)
+            assert y >= prev - 1.0e-5
+            prev = y
+        }
+    }
+    assert std.f32.abs(ease(.EaseInOut, 0.5) - 0.5) < 1.0e-3
+}
+
+test "reference easing values match CSS and React Native curves" {
+    assert near(ease(Easing.EASE, 0.25), 0.4085106, 0.001)
+    assert near(ease(Easing.EASE, 0.5), 0.8024034, 0.001)
+    assert near(ease(Easing.EASE, 0.75), 0.9604591, 0.001)
+    assert near(ease(.Bezier(0.42, 0.0, 1.0, 1.0), 0.5), 0.3153568, 0.001)
+    assert near(ease(.Curve(.Quad, .In), 0.5), 0.25, 1.0e-6)
+    assert near(ease(.Curve(.Cubic, .In), 0.5), 0.125, 1.0e-6)
+    assert near(ease(.Curve(.Poly(4.0), .In), 0.5), 0.0625, 1.0e-6)
+    assert near(ease(.Curve(.Sin, .In), 0.5), 0.2928932, 1.0e-5)
+    assert near(ease(.Curve(.Circle, .In), 0.5), 0.1339746, 1.0e-5)
+    assert near(ease(.Curve(.Exp, .In), 0.5), 0.03125, 1.0e-6)
+    assert near(ease(.Curve(.Back(1.70158), .In), 0.5), -0.0876975, 1.0e-4)
+    assert near(ease(.Curve(.Bounce, .In), 0.5), 0.765625, 1.0e-6)
+    // Out mirrors In around the midpoint.
+    assert near(ease(.Curve(.Quad, .Out), 0.5), 0.75, 1.0e-6)
+    assert near(ease(.Curve(.Quad, .InOut), 0.25), 0.125, 1.0e-6)
+    assert near(ease(.Curve(.Quad, .InOut), 0.75), 0.875, 1.0e-6)
+    // Reversing swaps ends and modes.
+    assert Easing.reversed(.EaseIn) == Easing.EaseOut
+    assert Easing.reversed(.Bezier(0.1, 0.2, 0.8, 0.9))
+        == Easing.Bezier(1.0 - 0.8, 1.0 - 0.9, 1.0 - 0.1, 1.0 - 0.2)
+    assert Easing.reversed(.Curve(.Quad, .In)) == Easing.Curve(.Quad, .Out)
+    assert Easing.reversed(.Steps(2, .JumpStart)) == Easing.Steps(2, .JumpEnd)
+    assert StepPosition.parse("start") == .Some(.JumpStart)
+    assert StepPosition.parse("bogus") == .None
+    assert StepPosition.name(.JumpBoth) == "jump-both"
+}
+
+test "steps jump as in CSS" {
+    let jump_end = sample_easing(.Steps(4, .JumpEnd), 5)
+    assert jump_end[0] == 0.0
+    assert jump_end[1] == 0.25
+    assert jump_end[2] == 0.5
+    assert jump_end[3] == 0.75
+    assert jump_end[4] == 1.0
+    let jump_start = sample_easing(.Steps(4, .JumpStart), 5)
+    assert jump_start[0] == 0.25
+    assert jump_start[1] == 0.5
+    assert jump_start[2] == 0.75
+    assert jump_start[3] == 1.0
+    assert jump_start[4] == 1.0
+    let jump_none = sample_easing(.Steps(3, .JumpNone), 4)
+    assert jump_none[0] == 0.0
+    assert jump_none[1] == 0.5
+    assert jump_none[2] == 1.0
+    assert jump_none[3] == 1.0
+    let jump_both = sample_easing(.Steps(1, .JumpBoth), 3)
+    assert jump_both[0] == 0.5
+    assert jump_both[1] == 0.5
+    assert jump_both[2] == 1.0
+    assert Easing.reversed(.Steps(2, .JumpStart)) == Easing.Steps(2, .JumpEnd)
+}
+
+test "springs settle in all damping regimes" {
+    let dampings: [f32; 3] = [10.0, 2.0 * std.f32.sqrt(100.0), 60.0]
+    for damping in dampings {
+        let driver = spring_driver(1.0, 100.0, damping, 1.0, .Some(0.0))
+        let r = Running.new(1, driver, 0.0, 0.0)
+        let (v, t) = run_until(mut r, 10.0)
+        assert v == 1.0
+        assert t < 10.0
+    }
+}
+
+test "underdamped spring overshoots and matches velocity" {
+    let driver = spring_driver(1.0, 200.0, 5.0, 1.0, .Some(0.0))
+    let r = Running.new(1, driver, 0.0, 0.0)
+    let max: f32 = 0.0
+    let now: f64 = 0.0
+    let (prev0, _, _) = r.step(now)
+    let prev = prev0
+    while now < 1.0 {
+        now += 0.001
+        let (v, vel, _) = r.step(now)
+        max = std.f32.max(max, v)
+        assert std.f32.abs((v - prev) / 0.001 - vel) < 0.5
+        prev = v
+    }
+    assert max > 1.2
+    // Reference sample at 0.3 s: x0 = -1, v0 = 0, k = 200, c = 5, m = 1.
+    let reference = Running.new(1, spring_driver(1.0, 100.0, 10.0, 1.0, .Some(0.0)), 0.0, 0.0).starting_at(0.0)
+    let (rv, _, _) = reference.step(0.3)
+    assert near(rv, 1.1243548, 1.0e-5)
+}
+
+test "decay travels and stops" {
+    let driver = decay_driver(.Some(1000.0), 0.998, .None, 0.0)
+    let r = Running.new(1, driver, 0.0, 0.0)
+    let (v, t) = run_until(mut r, 10.0)
+    // Total travel = v0 / (1 - d) = 1 unit/ms / 0.002 = 500 units.
+    assert near(v, 500.0, 2.0)
+    assert t < 5.0
+    // Reference: at 1 s the value is 432.33236, still moving.
+    let one_sec = Running.new(1, decay_driver(.Some(1000.0), 0.998, .None, 0.0), 0.0, 0.0).starting_at(0.0)
+    let (v1, vel1, done1) = one_sec.step(1.0)
+    assert near(v1, 432.33234, 0.01)
+    assert near(vel1, 135.33528, 0.01)
+    assert !done1
+}
+
+priv fn bounded_driver(bounce: f32) -> Driver {
+    decay_driver(.Some(1000.0), 0.998, .Some((-50.0, 100.0)), bounce)
+}
+
+test "bounded decay stops at the bound" {
+    let r = Running.new(1, bounded_driver(0.0), 0.0, 0.0)
+    let (v0, vel0, done0) = r.step(0.0)
+    assert v0 == 0.0 && vel0 == 1000.0 && !done0
+    let (v1, _, done1) = r.step(0.1)
+    assert v1 < 100.0 && !done1
+    let (v2, vel2, done2) = r.step(0.112)
+    assert v2 == 100.0 && vel2 == 0.0 && done2
+    // Starting outside: at the bound at once.
+    let outside = Running.new(1, bounded_driver(0.0), 300.0, 0.0)
+    let (vo, velo, doneo) = outside.step(0.0)
+    assert vo == 100.0 && velo == 0.0 && doneo
+}
+
+test "bounded decay bounces within the bounds" {
+    let r = Running.new(1, bounded_driver(0.5), 0.0, 0.0)
+    let r2 = r.clone()
+    let (v, t) = run_until(mut r, 10.0)
+    assert v >= -50.0 && v <= 100.0
+    assert t < 10.0
+    let _ = r2.step(0.0)
+    let (bv, bvel, _) = r2.step(0.15)
+    assert bv < 100.0 && bvel < 0.0
+    // Frame independent: one big step lands where small ones do.
+    let a = Running.new(1, bounded_driver(0.5), 0.0, 0.0)
+    let b = a.clone()
+    let _ = a.step(0.0)
+    let _ = b.step(0.0)
+    for i in 1..=60u64 {
+        let _ = a.step(i.to_f64() / 120.0)
+    }
+    let (x, _, _) = a.step(0.5)
+    let (y, _, _) = b.step(0.5)
+    assert near(x, y, 1.0e-3)
+}
+
+test "samples follow the drivers" {
+    let linear = sample_easing(.Linear, 5)
+    assert linear[0] == 0.0
+    assert linear[1] == 0.25
+    assert linear[2] == 0.5
+    assert linear[3] == 0.75
+    assert linear[4] == 1.0
+    let quad = sample_easing(.Curve(.Quad, .In), 3)
+    assert quad[0] == 0.0
+    assert quad[1] == 0.25
+    assert quad[2] == 1.0
+    assert sample_easing(.Linear, 0).len() == 0
+    let driver = spring_driver(1.0, 100.0, 10.0, 1.0, .Some(0.0))
+    let samples = sample_driver(driver, 0.0, 1.0 / 60.0, 1000)
+    assert samples[0] == 0.0
+    assert samples[samples.len() - 1] == 1.0
+    let overshoot = loop (i: u64 = 0, found: bool = false) {
+        if i >= samples.len() || found {
+            break found
+        }
+        continue(i + 1, samples[i] > 1.0)
+    }
+    assert overshoot
+    assert samples.len() < 1000
+    // The same frames a running spring shows.
+    let running = Running.new(1, driver, 0.0, 0.0).starting_at(0.0)
+    let (at10, _, _) = running.step(10.0 * (1.0 / 60.0))
+    assert at10 == samples[10]
+    assert sample_driver(driver, 0.0, 1.0 / 60.0, 3).len() == 3
+}
+
+test "invalid spring parameters end at the target" {
+    let bad_springs: [Driver; 12] = [
+        spring_driver(1.0, 0.0, 26.0, 1.0, .None),
+        spring_driver(1.0, 0.0, 0.0, 1.0, .None),
+        spring_driver(1.0, -10.0, 26.0, 1.0, .None),
+        spring_driver(1.0, std.f32.NAN, 26.0, 1.0, .None),
+        spring_driver(1.0, std.f32.INFINITY, 26.0, 1.0, .None),
+        spring_driver(1.0, 170.0, std.f32.NAN, 1.0, .None),
+        spring_driver(1.0, 170.0, 26.0, std.f32.INFINITY, .None),
+        spring_driver(1.0, 170.0, 26.0, std.f32.NAN, .None),
+        spring_driver(1.0, 170.0, 26.0, -1.0, .None),
+        spring_driver(1.0, 170.0, 0.0, -1.0, .None),
+        spring_driver(1.0, 170.0, 26.0, 1.0, .Some(std.f32.NAN)),
+        spring_driver(1.0, 170.0, 26.0, 1.0, .Some(std.f32.INFINITY)),
+    ]
+    for driver in bad_springs {
+        assert ends_finite(driver, 0.0, 30.0) == 1.0
+    }
+    // Negative damping behaves as no damping: it oscillates within its first amplitude.
+    let neg = spring_driver(1.0, 170.0, -5.0, 1.0, .None)
+    let r = Running.new(1, neg, 0.0, 0.0).starting_at(0.0)
+    for i in 0..600u64 {
+        let (v, _, _) = r.step(i.to_f64() / 60.0)
+        assert std.f32.is_finite(v) && v >= -1.5 && v <= 3.5
+    }
+    let to_nan = spring_driver(std.f32.NAN, 170.0, 26.0, 1.0, .None)
+    assert ends_finite(to_nan, 4.0, 30.0) == 4.0
+}
+
+test "parameters that already end keep their behavior" {
+    let timing = timing_driver(1.0, 300.0, .Linear, -100.0)
+    let r = Running.new(1, timing, 0.0, 0.0).starting_at(0.0)
+    let (v, _, _) = r.step(0.1)
+    assert near(v, 2.0 / 3.0, 1.0e-3)
+    let ended = timing_driver(1.0, std.f32.NEG_INFINITY, .Linear, 0.0)
+    let re = Running.new(1, ended, 0.0, 0.0).starting_at(0.0)
+    let (ve, vel_e, done_e) = re.step(0.0)
+    assert ve == 1.0 && vel_e == 0.0 && done_e
+    let waiting = timing_driver(1.0, 300.0, .Linear, std.f32.INFINITY)
+    let rw = Running.new(1, waiting, 0.0, 0.0).starting_at(0.0)
+    let (vw, vel_w, done_w) = rw.step(60.0)
+    assert vw == 0.0 && vel_w == 0.0 && !done_w
+    let coasting = Running.new(
+        1,
+        decay_driver(.Some(500.0), std.f32.INFINITY, .None, 0.0),
+        0.0,
+        0.0,
+    ).starting_at(0.0)
+    let (vc, velc, donec) = coasting.step(1.0)
+    assert !donec && vc > 400.0 && velc > 400.0
+    assert std.f64.is_finite(coasting.deadline(1.0))
+    let bouncing = Running.new(
+        1,
+        decay_driver(.Some(500.0), 0.998, .Some((0.0, 10.0)), std.f32.INFINITY),
+        0.0,
+        0.0,
+    ).starting_at(0.0)
+    let (vb, _, doneb) = bouncing.step(0.03)
+    assert !doneb && vb >= 0.0 && vb < 10.0
+    let one_bound = Running.new(
+        1,
+        decay_driver(.Some(500.0), 0.998, .Some((std.f32.NAN, 10.0)), 0.5),
+        0.0,
+        0.0,
+    ).starting_at(0.0)
+    let (vob, velob, donob) = one_bound.step(0.0)
+    assert vob == 10.0 && velob == 0.0 && donob
+    assert !driver_is_out_of_range(timing)
+    assert !driver_is_out_of_range(ended)
+    assert !driver_is_out_of_range(waiting)
+    assert !driver_is_out_of_range(decay_driver(.Some(500.0), std.f32.INFINITY, .None, 0.0))
+    assert !driver_is_out_of_range(
+        decay_driver(.Some(500.0), 0.998, .Some((0.0, 10.0)), std.f32.INFINITY),
+    )
+    assert !driver_is_out_of_range(
+        decay_driver(.Some(500.0), 0.998, .Some((std.f32.NAN, 10.0)), 0.5),
+    )
+}
+
+test "invalid timing and decay parameters end" {
+    assert ends_finite(timing_driver(1.0, std.f32.NAN, .EaseInOut, 0.0), 0.0, 1.0) == 1.0
+    assert ends_finite(timing_driver(1.0, std.f32.INFINITY, .EaseInOut, 0.0), 0.0, 1.0) == 1.0
+    assert ends_finite(timing_driver(1.0, 100.0, .EaseInOut, std.f32.NAN), 0.0, 1.0) == 1.0
+    assert ends_finite(timing_driver(std.f32.NAN, 100.0, .EaseInOut, 0.0), 2.0, 1.0) == 2.0
+    assert ends_finite(timing_driver(std.f32.INFINITY, 100.0, .EaseInOut, 0.0), 2.0, 1.0) == 2.0
+    let bad_easings: [Easing; 4] = [
+        .Bezier(0.0, std.f32.NAN, 1.0, 1.0),
+        .Curve(.Poly(std.f32.NAN), .In),
+        .Curve(.Elastic(std.f32.NAN), .Out),
+        .Curve(.Back(std.f32.INFINITY), .In),
+    ]
+    for easing in bad_easings {
+        let driver = timing_driver(1.0, 1000.0, easing, 0.0)
+        assert driver_is_out_of_range(driver)
+        let r = Running.new(1, driver, 0.0, 0.0).starting_at(0.0)
+        let (mid, _, mid_done) = r.step(0.5)
+        assert mid == 0.5 && !mid_done
+        let (end, _, done) = r.step(1.0)
+        assert end == 1.0 && done
+    }
+    let bad_decays: [Driver; 8] = [
+        decay_driver(.Some(std.f32.NAN), 0.998, .None, 0.0),
+        decay_driver(.Some(std.f32.INFINITY), 0.998, .None, 0.0),
+        decay_driver(.Some(500.0), std.f32.NAN, .None, 0.0),
+        decay_driver(.Some(500.0), 0.998, .Some((std.f32.NAN, std.f32.NAN)), 0.5),
+        decay_driver(
+            .Some(500.0),
+            0.998,
+            .Some((std.f32.INFINITY, std.f32.INFINITY)),
+            0.5,
+        ),
+        decay_driver(
+            .Some(500.0),
+            0.998,
+            .Some((std.f32.NAN, std.f32.INFINITY)),
+            0.5,
+        ),
+        decay_driver(
+            .Some(-500.0),
+            0.998,
+            .Some((std.f32.NEG_INFINITY, std.f32.NEG_INFINITY)),
+            0.5,
+        ),
+        decay_driver(.Some(500.0), 0.998, .Some((0.0, 10.0)), std.f32.NAN),
+    ]
+    for driver in bad_decays {
+        let _ = ends_finite(driver, 0.0, 30.0)
+    }
+}
+
+test "overdamped springs settle without a jump" {
+    let cases: [(f32, f32, f32); 3] = [
+        (170.0, 26.0, 0.001),
+        (1000.0, 1000.0, 1.0),
+        (100.0, 200.0, 1.0),
+    ]
+    for spec in cases {
+        let driver = spring_driver(1.0, spec.0, spec.1, spec.2, .None)
+        assert !driver_is_out_of_range(driver)
+        let r = Running.new(1, driver, 0.0, 0.0).starting_at(0.0)
+        let now: f64 = 0.0
+        let last: f32 = 0.0
+        while true {
+            let (v, velocity, done) = r.step(now)
+            assert std.f32.is_finite(v) && std.f32.is_finite(velocity)
+            assert v >= last && v <= 1.0
+            if done {
+                assert 1.0 - last < 0.01
+                break
+            }
+            assert now < 120.0
+            last = v
+            now += 1.0 / 60.0
+        }
+    }
+}
+
+test "an easing that overflows keeps its duration" {
+    let driver = timing_driver(1.0, 1000.0, .Curve(.Poly(-200.0), .In), 0.0)
+    assert !driver_is_out_of_range(driver)
+    let r = Running.new(1, driver, 0.0, 0.0).starting_at(0.0)
+    let (v, _, done) = r.step(0.1)
+    assert near(v, 0.1, 1.0e-6) && !done
+    let (end, vel, done_end) = r.step(1.0)
+    assert end == 1.0 && vel == 0.0 && done_end
+}
+
+test "step easing jumps on the first active frame" {
+    let jump_start = Running.new(1, timing_driver(100.0, 400.0, .Steps(4, .JumpStart), 0.0), 0.0, 0.0)
+    let (a0, _, _) = jump_start.step(1.0)
+    assert a0 == 25.0
+    let (a1, _, _) = jump_start.step(1.099)
+    assert a1 == 25.0
+    let (a2, _, _) = jump_start.step(1.1)
+    assert a2 == 50.0
+    let (a3, _, _) = jump_start.step(1.2)
+    assert a3 == 75.0
+    let (a4, _, _) = jump_start.step(1.3)
+    assert a4 == 100.0
+    let (a5, _, done5) = jump_start.step(1.4)
+    assert a5 == 100.0 && done5
+
+    let delayed_start = Running.new(
+        1,
+        timing_driver(100.0, 400.0, .Steps(4, .JumpStart), 100.0),
+        0.0,
+        0.0,
+    ).starting_at(0.0)
+    let (d0, _, _) = delayed_start.step(0.0)
+    assert d0 == 0.0
+    let (d1, _, _) = delayed_start.step(0.05)
+    assert d1 == 0.0
+    let (d2, _, _) = delayed_start.step(0.1)
+    assert d2 == 25.0
+    let (d3, _, _) = delayed_start.step(0.2)
+    assert d3 == 50.0
+    let (d4, _, done_d) = delayed_start.step(0.5)
+    assert d4 == 100.0 && done_d
+
+    let jump_both = Running.new(1, timing_driver(100.0, 400.0, .Steps(4, .JumpBoth), 0.0), 0.0, 0.0)
+    let (b0, _, _) = jump_both.step(0.0)
+    assert b0 == 20.0
+    let delayed_both = Running.new(
+        1,
+        timing_driver(100.0, 400.0, .Steps(4, .JumpBoth), 100.0),
+        0.0,
+        0.0,
+    ).starting_at(0.0)
+    let (db0, _, _) = delayed_both.step(0.0)
+    assert db0 == 0.0
+    let (db1, _, _) = delayed_both.step(0.1)
+    assert db1 == 20.0
+
+    let jump_end = Running.new(1, timing_driver(100.0, 400.0, .Steps(4, .JumpEnd), 0.0), 0.0, 0.0)
+    let (e0, _, _) = jump_end.step(0.0)
+    assert e0 == 0.0
+    let (e1, _, _) = jump_end.step(0.099)
+    assert e1 == 0.0
+    let (e2, _, _) = jump_end.step(0.1)
+    assert e2 == 25.0
+    let (e3, _, done_e) = jump_end.step(0.4)
+    assert e3 == 100.0 && done_e
+    let delayed_end = Running.new(
+        1,
+        timing_driver(100.0, 400.0, .Steps(4, .JumpEnd), 100.0),
+        0.0,
+        0.0,
+    ).starting_at(0.0)
+    let (de0, _, _) = delayed_end.step(0.0)
+    assert de0 == 0.0
+    let (de1, _, _) = delayed_end.step(0.1)
+    assert de1 == 0.0
+    let (de2, _, _) = delayed_end.step(0.2)
+    assert de2 == 25.0
+
+    let jump_none = Running.new(
+        1,
+        timing_driver(100.0, 300.0, .Steps(3, .JumpNone), 0.0),
+        0.0,
+        0.0,
+    )
+    let (n0, _, _) = jump_none.step(0.0)
+    assert n0 == 0.0
+    let (n1, _, _) = jump_none.step(0.1)
+    assert n1 == 50.0
+    let (n2, _, done_n) = jump_none.step(0.3)
+    assert n2 == 100.0 && done_n
+
+    let instant = Running.new(1, timing_driver(100.0, 0.0, .Steps(4, .JumpStart), 0.0), 0.0, 0.0)
+    let (i0, _, done_i) = instant.step(0.0)
+    assert i0 == 100.0 && done_i
+    let delayed_instant = Running.new(
+        1,
+        timing_driver(100.0, 0.0, .Steps(4, .JumpStart), 100.0),
+        0.0,
+        0.0,
+    ).starting_at(0.0)
+    let (di0, _, done_di0) = delayed_instant.step(0.0)
+    assert di0 == 0.0 && !done_di0
+    let (di1, _, done_di1) = delayed_instant.step(0.1)
+    assert di1 == 100.0 && done_di1
+
+    let driver = timing_driver(100.0, 400.0, .Steps(4, .JumpStart), 0.0)
+    let sampled = sample_driver(driver, 0.0, 0.1, 10)
+    assert sampled.len() == 5
+    assert sampled[0] == 25.0
+    assert sampled[1] == 50.0
+    assert sampled[2] == 75.0
+    assert sampled[3] == 100.0
+    assert sampled[4] == 100.0
+}
+
+priv fn near_f64(got: f64, want: f64, tolerance: f64) -> bool {
+    std.f64.abs(got - want) <= tolerance
+}
+
+test "first frame stall and deadlines use reference timings" {
+    assert near_f64((first_frame_stall(0.0, 0.1, .None) ?? 0.0), 0.1 - 1.0 / 60.0, 1.0e-12)
+    assert first_frame_stall(0.0, 0.04, .None) == .None
+    // At 30 Hz the limit is two frames (1/15 s), above 0.05.
+    assert near_f64((first_frame_stall(0.0, 0.07, .Some(30.0)) ?? 0.0), 0.07 - 1.0 / 60.0, 1.0e-12)
+    let timing = Running.new(1, timing_driver(1.0, 300.0, .Linear, 100.0), 0.0, 0.0).starting_at(1.0)
+    assert near_f64(timing.deadline(0.0), 1.4, 1.0e-12)
+    assert near_f64(timing.end_time(2.0), 1.4, 1.0e-9)
+    assert timing.end_time(1.0) == 1.0
+    let unbounded = Running.new(
+        1,
+        decay_driver(.Some(1000.0), 0.998, .None, 0.0),
+        0.0,
+        0.0,
+    ).starting_at(0.0)
+    // ln(1 / 0.0005) / (1 - 0.998) in f32 = 3800.5 ms.
+    assert near_f64(unbounded.deadline(0.0), 3.8005002, 1.0e-5)
+    let spring_r = Running.new(1, spring_driver(1.0, 170.0, 26.0, 1.0, .None), 0.0, 0.0).starting_at(0.0)
+    assert near_f64(spring_r.deadline(0.5), 0.6, 1.0e-12)
+    // First frame shift: only a step at the start time moves.
+    let stalled = Running.new(1, timing_driver(1.0, 300.0, .Linear, 0.0), 0.0, 0.0)
+    let _ = stalled.step(0.0)
+    stalled.commit_first_frame(0.1)
+    let (sv, _, _) = stalled.step(0.1)
+    // One frame at 60 Hz into a 300 ms linear move from 0 to 1.
+    assert near(sv, (1.0 / 60.0) / 0.3, 1.0e-3)
+    assert std.f64.is_finite(stalled.last_step() ?? -1.0)
+}
+
+test "keyframe offsets resolve like the Web Animations API" {
+    let frames: [Keyframe; 4] = [
+        Keyframe.new(0.0),
+        Keyframe.new(1.0),
+        Keyframe.at(0.8, 2.0),
+        Keyframe.new(3.0),
+    ]
+    let resolved = resolve_frames(frames)
+    assert resolved.len() == 4
+    assert resolved[0].0 == 0.0
+    assert resolved[1].0 == 0.4
+    assert resolved[2].0 == 0.8
+    assert resolved[3].0 == 1.0
+    let single = resolve_frames([Keyframe.new(5.0)])
+    assert single[0].0 == 1.0
+    let held = resolve_frames([Keyframe.at(0.5, 0.0), Keyframe.at(0.2, 1.0)])
+    assert held[0].0 == 0.5
+    assert held[1].0 == 0.5
+    // A single keyframe's ends, and directions/iterations.
+    let ends = keyframe_ends(
+        [Keyframe.new(0.0), Keyframe.new(10.0)],
+        KeyframeTiming.new(100.0).direction(.Alternate).iterations(.Some(2)),
+    )
+    let .Some((es, ee)) = ends else {
+        assert false
+        return
+    }
+    assert es == 0.0 && ee == 0.0
+    let reverse = keyframe_ends(
+        [Keyframe.new(0.0), Keyframe.new(10.0)],
+        KeyframeTiming.new(100.0).direction(.Reverse).delay(100.0),
+    )
+    let .Some((rs, re)) = reverse else {
+        assert false
+        return
+    }
+    assert rs == 10.0 && re == 0.0
+    let odd = keyframe_ends(
+        [Keyframe.new(0.0), Keyframe.new(10.0)],
+        KeyframeTiming.new(100.0).direction(.Alternate).iterations(.Some(3)),
+    )
+    let .Some((os, oe)) = odd else {
+        assert false
+        return
+    }
+    assert os == 0.0 && oe == 10.0
+    let none = keyframe_ends([], KeyframeTiming.new(100.0))
+    assert none == .None
+}
+
+test "keyframes build composites with delays and frame-rate folding" {
+    let frames: [Keyframe; 3] = [
+        Keyframe.new(0.0),
+        Keyframe.at(0.25, 10.0),
+        Keyframe.new(0.0),
+    ]
+    let tree = keyframes(2, frames, KeyframeTiming.new(400.0).easing(.Linear))
+    assert tree.nodes()[0] == 2
+    assert Composite.nodes(Composite.delay(100.0)).len() == 0
+    assert Composite.frame_rate(Composite.delay(100.0)) == .None
+    let delayed = keyframes(
+        2,
+        frames,
+        KeyframeTiming.new(100.0).direction(.Reverse).delay(100.0),
+    )
+    assert delayed.nodes().len() == 1
+    let run30 = Composite.run(3, Driver.Timing {
+        to: 1.0,
+        duration_ms: 100.0,
+        easing: .Linear,
+        delay_ms: 0.0,
+        frame_rate: .Some(30.0),
+    })
+    let run60 = Composite.run(4, Driver.Timing {
+        to: 1.0,
+        duration_ms: 100.0,
+        easing: .Linear,
+        delay_ms: 0.0,
+        frame_rate: .Some(60.0),
+    })
+    let run_uncapped = Composite.run(5, Driver.Timing {
+        to: 1.0,
+        duration_ms: 100.0,
+        easing: .Linear,
+        delay_ms: 0.0,
+        frame_rate: .None,
+    })
+    let capped_children: Vec<Composite> = []
+    capped_children.push(move run30)
+    capped_children.push(move run60)
+    let capped = Composite.parallel(move capped_children, true)
+    assert capped.frame_rate() == .Some(60.0)
+    let mixed_children: Vec<Composite> = []
+    mixed_children.push(Composite.delay(10.0))
+    mixed_children.push(Composite.run(3, Driver.Timing {
+        to: 1.0,
+        duration_ms: 100.0,
+        easing: .Linear,
+        delay_ms: 0.0,
+        frame_rate: .Some(30.0),
+    }))
+    let mixed = Composite.sequence(move mixed_children)
+    assert mixed.frame_rate() == .Some(30.0)
+    let uncapped_children: Vec<Composite> = []
+    uncapped_children.push(move capped)
+    uncapped_children.push(move run_uncapped)
+    let uncapped = Composite.parallel(move uncapped_children, false)
+    assert uncapped.frame_rate() == .None
+    assert highest_frame_rate(.Some(30.0), .Some(60.0)) == .Some(60.0)
+    assert highest_frame_rate(.None, .Some(60.0)) == .None
+    let loop_run = Composite.run(3, Driver.Timing {
+        to: 1.0,
+        duration_ms: 100.0,
+        easing: .Linear,
+        delay_ms: 0.0,
+        frame_rate: .Some(30.0),
+    })
+    let looped = Composite.repeat(move loop_run, .None, false)
+    assert looped.nodes().len() == 1 && looped.nodes()[0] == 3
+    assert looped.frame_rate() == .Some(30.0)
+    let dedup_children: Vec<Composite> = []
+    dedup_children.push(Composite.run(7, timing_driver(1.0, 100.0, .Linear, 0.0)))
+    dedup_children.push(Composite.run(8, timing_driver(1.0, 100.0, .Linear, 0.0)))
+    dedup_children.push(Composite.run(7, timing_driver(1.0, 100.0, .Linear, 0.0)))
+    let nodes = Composite.sequence(move dedup_children).nodes()
+    assert nodes.len() == 2 && nodes[0] == 7 && nodes[1] == 8
+}
+
+test "staggering counts from its origin" {
+    let first: Vec<f32> = []
+    let last: Vec<f32> = []
+    let center: Vec<f32> = []
+    let indexed: Vec<f32> = []
+    for i in 0..5u64 {
+        first.push(stagger_delay(i, 5, .First))
+        last.push(stagger_delay(i, 5, .Last))
+        center.push(stagger_delay(i, 5, .Center))
+        indexed.push(stagger_delay(i, 5, .Index(1)))
+    }
+    assert first == [0.0, 1.0, 2.0, 3.0, 4.0]
+    assert last == [4.0, 3.0, 2.0, 1.0, 0.0]
+    assert center == [2.0, 1.0, 0.0, 1.0, 2.0]
+    assert indexed == [1.0, 0.0, 1.0, 2.0, 3.0]
+    let even = stagger_delay(0, 4, .Center)
+    let even1 = stagger_delay(1, 4, .Center)
+    let even2 = stagger_delay(2, 4, .Center)
+    let even3 = stagger_delay(3, 4, .Center)
+    assert even == 1.0 && even1 == 0.0 && even2 == 0.0 && even3 == 1.0
+    assert stagger_delay(0, 0, .First) == 0.0
+    assert stagger_delay(10, 5, .First) == 4.0
+}
+
+test "motion channels expose names indices and rest values" {
+    assert MOTION_CHANNELS.len() == 9
+    assert MotionChannel.index(.Opacity) == 0
+    assert MotionChannel.index(.ScaleY) == 8
+    assert MotionChannel.parse("translateY") == .Some(.TranslateY)
+    assert MotionChannel.parse("nope") == .None
+    assert MotionChannel.name(.RotateX) == "rotateX"
+    assert MotionChannel.identity(.Opacity) == 1.0
+    assert MotionChannel.identity(.Scale) == 1.0
+    assert MotionChannel.identity(.TranslateX) == 0.0
+    assert MotionChannel.identity(.Rotate) == 0.0
+}

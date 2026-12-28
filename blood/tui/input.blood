@@ -1,0 +1,819 @@
+/// Terminal input decoding: control keys, UTF-8 text, CSI/SS3 keys,
+/// modified keys, kitty keyboard CSI-u events, SGR and X10 mouse events,
+/// bracketed paste and focus reports, matching the conversion the terminal
+/// host feeds to `nsh_platform_tui::Input`.
+///
+/// The decoder is streaming: incomplete escape sequences and UTF-8 stay
+/// pending until more bytes arrive, and `flush` resolves a lone Escape.
+namespace bsh.tui
+
+/// Modifier keys held on a key or mouse event.
+@derive(Copy, Eq, Show, std.Default)
+pub struct KeyModifiers {
+    /// Control.
+    pub ctrl: bool = false
+    /// Option / Alt.
+    pub alt: bool = false
+    /// Shift.
+    pub shift: bool = false
+    /// Command / Super.
+    pub cmd: bool = false
+    /// AltGr (not reported by terminal sequences here).
+    pub alt_graph: bool = false
+}
+
+/// A terminal mouse button.
+@derive(Copy, Eq, Show, std.Default)
+pub enum MouseButton {
+    /// Primary button.
+    @std.Default(default) Left
+    /// Secondary button.
+    Right
+    /// Middle button.
+    Middle
+}
+
+/// A terminal pointer action.
+@derive(Copy, Eq, Show, std.Default)
+pub enum MouseKind {
+    /// Button pressed.
+    Down(MouseButton)
+    /// Button released.
+    Up(MouseButton)
+    /// Motion, including motion with a button held.
+    @std.Default(default) Move
+    /// Wheel steps, positive right and down.
+    Wheel { x: i16, y: i16 }
+}
+
+/// Pointer coordinates are absolute terminal cells, including the surface's
+/// offset.
+@derive(Copy, Eq, Show, std.Default)
+pub struct MouseInput {
+    /// Action.
+    pub kind: MouseKind = .Move
+    /// Column in the terminal (zero-based).
+    pub column: u32 = 0
+    /// Row in the terminal (zero-based).
+    pub row: u32 = 0
+    /// Modifier keys held.
+    pub modifiers: KeyModifiers = KeyModifiers {}
+}
+
+/// Input independent of the embedder's terminal backend.
+@derive(Eq, Show)
+pub enum Input {
+    /// Mouse input.
+    Mouse(MouseInput)
+    /// A key press or release. `key` is the typed character or the DOM key
+    /// name (`Enter`, `Escape`, `ArrowLeft`, `F5`, …).
+    Key { key: str, modifiers: KeyModifiers, release: bool }
+    /// An auto-repeat reported by the terminal (kitty event type 2).
+    KeyRepeat { key: str, modifiers: KeyModifiers }
+    /// One bracketed paste.
+    Paste(str)
+    /// Keyboard focus gained (`true`) or lost (`false`).
+    Focus(bool)
+}
+
+/// One parsed unit from the pending byte buffer.
+priv enum Chunk {
+    Incomplete
+    Ignore(u64)
+    Event(Input, u64)
+    PasteStart(u64)
+}
+
+/// A streaming terminal input decoder. All state is per instance.
+pub struct Decoder {
+    priv pending: Vec<u8>
+    priv paste: bool
+    priv paste_buf: Vec<u8>
+}
+
+/// A fresh decoder with no pending bytes and bracketed paste inactive.
+pub fn Decoder.new() -> Decoder {
+    Decoder { pending: [], paste: false, paste_buf: [] }
+}
+
+/// Bytes waiting for the rest of an incomplete sequence.
+pub fn Decoder.pending(decoder: Decoder) -> u64 {
+    decoder.pending.len()
+}
+
+/// Whether the decoder is between bracketed paste markers.
+pub fn Decoder.in_paste(decoder: Decoder) -> bool {
+    decoder.paste
+}
+
+/// Appends `bytes`, emitting every complete event and retaining only an
+/// incomplete tail.
+pub fn Decoder.feed(mut decoder: Decoder, bytes: [u8]) -> Vec<Input> {
+    let out: Vec<Input> = []
+    let b = 0u64
+    while b < bytes.len() {
+        decoder.pending.push(bytes[b])
+        b += 1u64
+    }
+    loop {
+        if decoder.pending.len() == 0u64 {
+            break
+        }
+        if decoder.paste {
+            let end_marker = [27u8, 91u8, 50u8, 48u8, 49u8, 126u8]
+            match input_find_sub(decoder.pending.view_of(), 0u64, end_marker) {
+                .Some(at) => {
+                    let i = 0u64
+                    while i < at {
+                        decoder.paste_buf.push(decoder.pending[i])
+                        i += 1u64
+                    }
+                    let text = std.text.from_utf8_lossy(decoder.paste_buf.view_of())
+                    decoder.paste_buf.clear()
+                    decoder.paste = false
+                    decoder.pending = input_drain_prefix(decoder.pending, at + 6u64)
+                    out.push(Input.Paste(text))
+                }
+                .None => {
+                    if decoder.pending.len() > 5u64 {
+                        let keep = 5u64
+                        let move_count = decoder.pending.len() - keep
+                        let i = 0u64
+                        while i < move_count {
+                            decoder.paste_buf.push(decoder.pending[i])
+                            i += 1u64
+                        }
+                        decoder.pending = input_drain_prefix(decoder.pending, move_count)
+                    }
+                    break
+                }
+            }
+            continue
+        }
+        let chunk = input_decode_one(decoder.pending.view_of())
+        match chunk {
+            .Incomplete => break
+            .Ignore(used) => {
+                if used == 0u64 {
+                    break
+                }
+                decoder.pending = input_drain_prefix(decoder.pending, used)
+            }
+            .Event(event, used) => {
+                decoder.pending = input_drain_prefix(decoder.pending, used)
+                out.push(event)
+            }
+            .PasteStart(used) => {
+                decoder.pending = input_drain_prefix(decoder.pending, used)
+                decoder.paste = true
+                decoder.paste_buf.clear()
+            }
+        }
+    }
+    out
+}
+
+/// Resolves a trailing lone Escape as an Escape key press and drops any
+/// other incomplete sequence. Call after the terminal input timeout.
+pub fn Decoder.flush(mut decoder: Decoder) -> Vec<Input> {
+    let out: Vec<Input> = []
+    if decoder.pending.len() == 0u64 {
+        return out
+    }
+    if decoder.paste {
+        let i = 0u64
+        while i < decoder.pending.len() {
+            decoder.paste_buf.push(decoder.pending[i])
+            i += 1u64
+        }
+        decoder.pending.clear()
+        if decoder.paste_buf.len() > 0u64 {
+            let text = std.text.from_utf8_lossy(decoder.paste_buf.view_of())
+            decoder.paste_buf.clear()
+            out.push(Input.Paste(text))
+        }
+        decoder.paste = false
+        return out
+    }
+    if decoder.pending.len() == 1u64 && decoder.pending[0] == 27u8 {
+        out.push(Input.Key {
+            key: "Escape",
+            modifiers: KeyModifiers {},
+            release: false,
+        })
+    }
+    decoder.pending.clear()
+    out
+}
+
+/// Whether `b` is an ASCII digit.
+priv fn input_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Finds the byte sequence `pattern` in `bytes` at or after `from`.
+priv fn input_find_sub(bytes: [u8], from: u64, pattern: [u8]) -> Option<u64> {
+    let plen = pattern.len()
+    if plen == 0u64 || bytes.len() < plen {
+        return .None
+    }
+    let last = bytes.len() - plen
+    let i = from
+    while i <= last {
+        let same = true
+        let j = 0u64
+        while j < plen {
+            if bytes[i + j] != pattern[j] {
+                same = false
+                break
+            }
+            j += 1u64
+        }
+        if same {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Copy of `value` without its first `count` bytes.
+priv fn input_drain_prefix(value: Vec<u8>, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(value.len() - count)
+    let i = count
+    while i < value.len() {
+        out.push(value[i])
+        i += 1u64
+    }
+    out
+}
+
+/// The numeric prefix of `token`, or `None` when it has no digits.
+priv fn input_parse_leading_u64(token: str) -> Option<u64> {
+    let value = 0u64
+    let any = false
+    let i = 0u64
+    while i < token.len() {
+        let b = token.byte(i)
+        if input_is_digit(b) {
+            value = value * 10u64 + (b - '0').to_u64()
+            any = true
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    if any { .Some(value) } else { .None }
+}
+
+/// The numeric prefix after the first `:` in `token`.
+priv fn input_parse_after_colon(token: str) -> Option<u64> {
+    let i = 0u64
+    while i < token.len() {
+        if token.byte(i) == ':' {
+            if i + 1u64 >= token.len() {
+                return .None
+            }
+            return input_parse_leading_u64(token[i + 1u64..])
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Splits the bytes from `start` to `end` on `;` into text parameters.
+priv fn input_split_params(bytes: [u8], start: u64, end: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(4)
+    let token_start = start
+    let i = start
+    while i < end {
+        if bytes[i] == ';' {
+            out.push(std.text.from_utf8_lossy(bytes[token_start..i]))
+            token_start = i + 1u64
+        }
+        i += 1u64
+    }
+    out.push(std.text.from_utf8_lossy(bytes[token_start..end]))
+    out
+}
+
+/// Parameter `index`, or `default` when missing or not numeric.
+priv fn input_param(params: Vec<str>, index: u64, default: u64) -> u64 {
+    if index >= params.len() {
+        return default
+    }
+    match input_parse_leading_u64(params[index]) {
+        .Some(value) => value
+        .None => default
+    }
+}
+
+/// Modifiers from a terminal modifier mask (shift 1, alt 2, ctrl 4,
+/// super/cmd 8).
+priv fn input_modifiers_from_mask(mask: u64) -> KeyModifiers {
+    KeyModifiers {
+        shift: (mask & 1u64) != 0u64
+        alt: (mask & 2u64) != 0u64
+        ctrl: (mask & 4u64) != 0u64
+        cmd: (mask & 8u64) != 0u64
+        alt_graph: false
+    }
+}
+
+/// Modifiers from an xterm/kitty modifier parameter (`1 + mask`; 0 and 1
+/// mean none).
+priv fn input_modifiers_from_param(value: u64) -> KeyModifiers {
+    if value <= 1u64 {
+        return KeyModifiers {}
+    }
+    input_modifiers_from_mask(value - 1u64)
+}
+
+/// One character's string from its scalar value.
+priv fn input_scalar_key(code: u64) -> str {
+    if code == 0u64 || code > 0x10ffffu64 || (code >= 0xd800u64 && code <= 0xdfffu64) {
+        return "Unidentified"
+    }
+    let out = ""
+    std.text.push_scalar(mut out, code.to_u32())
+    out
+}
+
+/// Maps a control byte (other than Escape) to its key event.
+priv fn input_control_input(byte: u8, alt: bool) -> Option<Input> {
+    if byte == 13u8 || byte == 10u8 {
+        return .Some(Input.Key {
+            key: "Enter",
+            modifiers: KeyModifiers { alt: alt },
+            release: false,
+        })
+    }
+    if byte == 9u8 {
+        return .Some(Input.Key {
+            key: "Tab",
+            modifiers: KeyModifiers { alt: alt },
+            release: false,
+        })
+    }
+    if byte == 127u8 || byte == 8u8 {
+        return .Some(Input.Key {
+            key: "Backspace",
+            modifiers: KeyModifiers { alt: alt },
+            release: false,
+        })
+    }
+    if byte >= 1u8 && byte <= 26u8 {
+        let key = ""
+        std.text.push_scalar(mut key, 97u32 + (byte.to_u32() - 1u32))
+        return .Some(Input.Key {
+            key: key,
+            modifiers: KeyModifiers { ctrl: true, alt: alt },
+            release: false,
+        })
+    }
+    .None
+}
+
+/// Length in bytes of the UTF-8 sequence introduced by `first`, or 0 for
+/// an invalid lead byte.
+priv fn input_utf8_len(first: u8) -> u64 {
+    if first < 128u8 {
+        1u64
+    } else if first >= 0xc2u8 && first <= 0xdfu8 {
+        2u64
+    } else if first >= 0xe0u8 && first <= 0xefu8 {
+        3u64
+    } else if first >= 0xf0u8 && first <= 0xf4u8 {
+        4u64
+    } else {
+        0u64
+    }
+}
+
+/// Decodes one complete item or reports an incomplete suffix.
+priv fn input_decode_one(bytes: [u8]) -> Chunk {
+    if bytes.len() == 0u64 {
+        return .Incomplete
+    }
+    let first = bytes[0]
+    if first == 27u8 {
+        return input_decode_escape(bytes)
+    }
+    match input_control_input(first, false) {
+        .Some(event) => return .Event(event, 1u64)
+        .None => ()
+    }
+    if first < 32u8 {
+        return .Ignore(1u64)
+    }
+    let needed = input_utf8_len(first)
+    if needed == 0u64 {
+        return .Ignore(1u64)
+    }
+    if bytes.len() < needed {
+        return .Incomplete
+    }
+    let key = std.text.from_utf8_lossy(bytes[0u64..needed])
+    .Event(Input.Key {
+        key: key,
+        modifiers: KeyModifiers {},
+        release: false,
+    }, needed)
+}
+
+/// Finds the final byte of a CSI sequence at or after `from`.
+priv fn input_parse_final(bytes: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b >= 0x40u8 && b <= 0x7eu8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Decodes Escape, an escape sequence, or Alt + a key.
+priv fn input_decode_escape(bytes: [u8]) -> Chunk {
+    if bytes.len() == 1u64 {
+        return .Incomplete
+    }
+    let second = bytes[1]
+    if second == 91u8 {
+        return input_decode_csi(bytes)
+    }
+    if second == 79u8 {
+        return input_decode_ss3(bytes)
+    }
+    if second == 93u8 || second == 80u8 || second == 95u8 || second == 94u8 {
+        return input_skip_string(bytes, 2u64)
+    }
+    if second == 27u8 {
+        return .Event(Input.Key {
+            key: "Escape",
+            modifiers: KeyModifiers {},
+            release: false,
+        }, 1u64)
+    }
+    match input_control_input(second, true) {
+        .Some(event) => return .Event(event, 2u64)
+        .None => ()
+    }
+    if second >= 32u8 && second != 127u8 {
+        let needed = input_utf8_len(second)
+        if needed == 0u64 {
+            return .Ignore(2u64)
+        }
+        if bytes.len() < 1u64 + needed {
+            return .Incomplete
+        }
+        let key = std.text.from_utf8_lossy(bytes[1u64..1u64 + needed])
+        return .Event(Input.Key {
+            key: key,
+            modifiers: KeyModifiers { alt: true },
+            release: false,
+        }, 1u64 + needed)
+    }
+    .Event(Input.Key {
+        key: "Escape",
+        modifiers: KeyModifiers {},
+        release: false,
+    }, 1u64)
+}
+
+/// Skips an OSC/DCS/APC/PM sequence until BEL or ST.
+priv fn input_skip_string(bytes: [u8], from: u64) -> Chunk {
+    let i = from
+    while i < bytes.len() {
+        if bytes[i] == 7u8 {
+            return .Ignore(i + 1u64)
+        }
+        if bytes[i] == 27u8 && i + 1u64 < bytes.len() && bytes[i + 1u64] == 92u8 {
+            return .Ignore(i + 2u64)
+        }
+        i += 1u64
+    }
+    .Incomplete
+}
+
+/// Decodes SS3 sequences (`ESC O A` arrows, `ESC O P` F1–F4).
+priv fn input_decode_ss3(bytes: [u8]) -> Chunk {
+    if bytes.len() < 3u64 {
+        return .Incomplete
+    }
+    let final = bytes[2]
+    let name = match final {
+        65u8 => "ArrowUp"
+        66u8 => "ArrowDown"
+        67u8 => "ArrowRight"
+        68u8 => "ArrowLeft"
+        72u8 => "Home"
+        70u8 => "End"
+        80u8 => "F1"
+        81u8 => "F2"
+        82u8 => "F3"
+        83u8 => "F4"
+        77u8 => "Enter"
+        _ => return .Ignore(3u64)
+    }
+    .Event(Input.Key {
+        key: name,
+        modifiers: KeyModifiers {},
+        release: false,
+    }, 3u64)
+}
+
+/// The DOM-style name of a tilde-terminated CSI key code.
+priv fn input_tilde_key(code: u64) -> Option<str> {
+    match code {
+        1u64 | 7u64 => .Some("Home")
+        2u64 => .Some("Insert")
+        3u64 => .Some("Delete")
+        4u64 | 8u64 => .Some("End")
+        5u64 => .Some("PageUp")
+        6u64 => .Some("PageDown")
+        11u64 => .Some("F1")
+        12u64 => .Some("F2")
+        13u64 => .Some("F3")
+        14u64 => .Some("F4")
+        15u64 => .Some("F5")
+        17u64 => .Some("F6")
+        18u64 => .Some("F7")
+        19u64 => .Some("F8")
+        20u64 => .Some("F9")
+        21u64 => .Some("F10")
+        23u64 => .Some("F11")
+        24u64 => .Some("F12")
+        25u64 => .Some("F13")
+        26u64 => .Some("F14")
+        28u64 => .Some("F15")
+        29u64 => .Some("F16")
+        31u64 => .Some("F17")
+        32u64 => .Some("F18")
+        33u64 => .Some("F19")
+        34u64 => .Some("F20")
+        _ => .None
+    }
+}
+
+/// A CSI letter key (`A`, `B`, `C`, `D`, `H`, `F`, `P`–`S`) with an
+/// optional modifier parameter.
+priv fn input_csi_letter(name: str, params: Vec<str>, consumed: u64) -> Chunk {
+    let param = if params.len() >= 2u64 {
+        input_param(params, 1u64, 1u64)
+    } else {
+        1u64
+    }
+    .Event(Input.Key {
+        key: name.clone(),
+        modifiers: input_modifiers_from_param(param),
+        release: false,
+    }, consumed)
+}
+
+/// The DOM-style name of a kitty keyboard functional key code.
+priv fn input_kitty_key_name(code: u64) -> str {
+    match code {
+        13u64 => "Enter"
+        27u64 => "Escape"
+        9u64 => "Tab"
+        127u64 | 8u64 => "Backspace"
+        57348u64 => "Insert"
+        57349u64 => "Delete"
+        57350u64 => "ArrowLeft"
+        57351u64 => "ArrowRight"
+        57352u64 => "ArrowUp"
+        57353u64 => "ArrowDown"
+        57354u64 => "PageUp"
+        57355u64 => "PageDown"
+        57356u64 => "Home"
+        57357u64 => "End"
+        57358u64 => "CapsLock"
+        57359u64 => "ScrollLock"
+        57360u64 => "NumLock"
+        57361u64 => "PrintScreen"
+        57362u64 => "Pause"
+        57363u64 => "ContextMenu"
+        57364u64 => "F1"
+        57365u64 => "F2"
+        57366u64 => "F3"
+        57367u64 => "F4"
+        57368u64 => "F5"
+        57369u64 => "F6"
+        57370u64 => "F7"
+        57371u64 => "F8"
+        57372u64 => "F9"
+        57373u64 => "F10"
+        57374u64 => "F11"
+        57375u64 => "F12"
+        _ => input_scalar_key(code)
+    }
+}
+
+/// Decodes a kitty keyboard CSI-u event.
+priv fn input_decode_kitty(params: Vec<str>, consumed: u64) -> Chunk {
+    if params.len() == 0u64 {
+        return .Ignore(consumed)
+    }
+    let key_code = match input_parse_leading_u64(params[0]) {
+        .Some(value) => value
+        .None => return .Ignore(consumed)
+    }
+    let mod_param = if params.len() >= 2u64 {
+        input_param(params, 1u64, 1u64)
+    } else {
+        1u64
+    }
+    let event_type = if params.len() >= 2u64 {
+        match input_parse_after_colon(params[1]) {
+            .Some(value) => value
+            .None => 1u64
+        }
+    } else {
+        1u64
+    }
+    let key = input_kitty_key_name(key_code)
+    let modifiers = input_modifiers_from_param(mod_param)
+    if event_type == 2u64 {
+        return .Event(Input.KeyRepeat {
+            key: key,
+            modifiers: modifiers,
+        }, consumed)
+    }
+    .Event(Input.Key {
+        key: key,
+        modifiers: modifiers,
+        release: event_type == 3u64,
+    }, consumed)
+}
+
+/// Decodes a mouse button from its low two bits.
+priv fn input_mouse_button(low: u64) -> MouseButton {
+    match low & 3u64 {
+        0u64 => .Left
+        1u64 => .Middle
+        2u64 => .Right
+        _ => .Left
+    }
+}
+
+/// Decodes a mouse action from an xterm button byte/mask and release flag.
+priv fn input_mouse_kind(button: u64, released: bool, legacy_release: bool) -> MouseKind {
+    let motion = (button & 32u64) != 0u64
+    let wheel = (button & 64u64) != 0u64
+    let low = button & 3u64
+    if wheel {
+        if low == 0u64 {
+            return MouseKind.Wheel { x: 0, y: -1 }
+        }
+        if low == 1u64 {
+            return MouseKind.Wheel { x: 0, y: 1 }
+        }
+        if low == 2u64 {
+            return MouseKind.Wheel { x: -1, y: 0 }
+        }
+        return MouseKind.Wheel { x: 1, y: 0 }
+    }
+    if released || legacy_release {
+        return MouseKind.Up(input_mouse_button(low))
+    }
+    if motion {
+        return MouseKind.Move
+    }
+    MouseKind.Down(input_mouse_button(low))
+}
+
+/// Decodes an SGR mouse report (`CSI < b ; col ; row M/m`).
+priv fn input_decode_sgr_mouse(
+    params: Vec<str>,
+    released: bool,
+    consumed: u64,
+) -> Chunk {
+    if params.len() < 3u64 {
+        return .Ignore(consumed)
+    }
+    let button = input_param(params, 0u64, 0u64)
+    let col = input_param(params, 1u64, 1u64)
+    let row = input_param(params, 2u64, 1u64)
+    let column = if col > 0u64 { (col - 1u64).to_u32() } else { 0u32 }
+    let row_out = if row > 0u64 { (row - 1u64).to_u32() } else { 0u32 }
+    let modifiers = KeyModifiers {
+        shift: (button & 4u64) != 0u64
+        alt: (button & 8u64) != 0u64
+        ctrl: (button & 16u64) != 0u64
+        cmd: false
+        alt_graph: false
+    }
+    let kind = input_mouse_kind(button, released, false)
+    .Event(Input.Mouse(MouseInput {
+        kind: kind,
+        column: column,
+        row: row_out,
+        modifiers: modifiers,
+    }), consumed)
+}
+
+/// Decodes a legacy X10 mouse report (`CSI M cb cx cy`).
+priv fn input_decode_x10_mouse(bytes: [u8]) -> Chunk {
+    let cb_raw = bytes[3]
+    let cx_raw = bytes[4]
+    let cy_raw = bytes[5]
+    let button: u64 = if cb_raw >= 32u8 { (cb_raw - 32u8).to_u64() } else { 0u64 }
+    let column: u32 = if cx_raw >= 33u8 { (cx_raw - 33u8).to_u32() } else { 0u32 }
+    let row: u32 = if cy_raw >= 33u8 { (cy_raw - 33u8).to_u32() } else { 0u32 }
+    let low = button & 3u64
+    let legacy_release = low == 3u64 && (button & 96u64) == 0u64
+    let modifiers = KeyModifiers {
+        shift: (button & 4u64) != 0u64
+        alt: (button & 8u64) != 0u64
+        ctrl: (button & 16u64) != 0u64
+        cmd: false
+        alt_graph: false
+    }
+    let kind = input_mouse_kind(button, false, legacy_release)
+    .Event(Input.Mouse(MouseInput {
+        kind: kind,
+        column: column,
+        row: row,
+        modifiers: modifiers,
+    }), 6u64)
+}
+
+/// Decodes a CSI sequence starting at `ESC [`.
+priv fn input_decode_csi(bytes: [u8]) -> Chunk {
+    if bytes.len() < 3u64 {
+        return .Incomplete
+    }
+    if bytes[2] == 77u8 {
+        if bytes.len() < 6u64 {
+            return .Incomplete
+        }
+        return input_decode_x10_mouse(bytes)
+    }
+    let final_at = match input_parse_final(bytes, 2u64) {
+        .Some(value) => value
+        .None => return .Incomplete
+    }
+    let final = bytes[final_at]
+    let consumed = final_at + 1u64
+    if bytes[2] == 60u8 {
+        let params = input_split_params(bytes, 3u64, final_at)
+        if final == 77u8 || final == 109u8 {
+            return input_decode_sgr_mouse(params, final == 109u8, consumed)
+        }
+        return .Ignore(consumed)
+    }
+    if bytes[2] == 63u8 || bytes[2] == 62u8 || bytes[2] == 61u8 {
+        return .Ignore(consumed)
+    }
+    let params = input_split_params(bytes, 2u64, final_at)
+    match final {
+        65u8 => input_csi_letter("ArrowUp", params, consumed)
+        66u8 => input_csi_letter("ArrowDown", params, consumed)
+        67u8 => input_csi_letter("ArrowRight", params, consumed)
+        68u8 => input_csi_letter("ArrowLeft", params, consumed)
+        72u8 => input_csi_letter("Home", params, consumed)
+        70u8 => input_csi_letter("End", params, consumed)
+        80u8 => input_csi_letter("F1", params, consumed)
+        81u8 => input_csi_letter("F2", params, consumed)
+        82u8 => input_csi_letter("F3", params, consumed)
+        83u8 => input_csi_letter("F4", params, consumed)
+        90u8 => {
+            let param = if params.len() >= 2u64 {
+                input_param(params, 1u64, 1u64)
+            } else {
+                1u64
+            }
+            let modifiers = input_modifiers_from_param(param)
+            modifiers.shift = true
+            .Event(Input.Key {
+                key: "Tab",
+                modifiers: modifiers,
+                release: false,
+            }, consumed)
+        }
+        126u8 => {
+            let code = if params.len() >= 1u64 {
+                input_param(params, 0u64, 0u64)
+            } else {
+                0u64
+            }
+            if code == 200u64 {
+                return .PasteStart(consumed)
+            }
+            if code == 201u64 {
+                return .Ignore(consumed)
+            }
+            let name = match input_tilde_key(code) {
+                .Some(value) => value
+                .None => return .Ignore(consumed)
+            }
+            input_csi_letter(name, params, consumed)
+        }
+        117u8 => input_decode_kitty(params, consumed),
+        73u8 => .Event(Input.Focus(true), consumed),
+        79u8 => .Event(Input.Focus(false), consumed),
+        _ => .Ignore(consumed)
+    }
+}

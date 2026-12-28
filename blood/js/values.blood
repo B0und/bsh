@@ -1,0 +1,86 @@
+/// Shared QuickJS value helpers. References are valid for the current turn
+/// or until the nearest mark is released.
+namespace bsh.js
+
+/// Argument `index` of a native operation, or `undefined` when absent.
+pub fn arg(args: [u32], index: u64) -> u32 {
+    if index < args.len() {
+        return args[index]
+    }
+    UNDEFINED
+}
+
+/// `obj[key]`.
+pub fn Cx.get(cx: Cx, obj: u32, key: str) -> u32 needs { Native } {
+    Native.get(cx, obj, key)
+}
+
+/// Defines `obj[key] = value` as a writable, enumerable, configurable property.
+pub fn Cx.set(cx: Cx, obj: u32, key: str, value: u32) needs { Native } {
+    Native.set(cx, obj, key, value)
+}
+
+/// Appends `value` after the last existing element of `list`.
+pub fn Cx.push(cx: Cx, list: u32, value: u32) needs { Native } {
+    let length = Native.length(cx, list)
+    if Native.failed(cx) != 0 {
+        return
+    }
+    if length == std.u32.MAX {
+        let _ = Native.raise(cx, "Array length exceeded")
+        return
+    }
+    Native.put(cx, list, length, value)
+}
+
+/// A JavaScript number.
+pub fn Cx.num(cx: Cx, n: u32) -> u32 needs { Native } {
+    Native.number(cx, n.to_f64())
+}
+
+/// A JavaScript boolean.
+pub fn Cx.flag(cx: Cx, b: bool) -> u32 needs { Native } {
+    Native.boolean(cx, if b { 1 } else { 0 })
+}
+
+test "arg returns undefined past the end of a native call" {
+    let empty: [u32] = []
+    let values: [u32] = [7]
+    assert arg(empty, 0) == UNDEFINED
+    assert arg(values, 0) == 7
+    assert arg(values, 1) == UNDEFINED
+    assert arg(values, 100) == UNDEFINED
+}
+
+test "value helpers set read append and preserve string keys" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 2000)
+        defer Native.end(cx)
+        let obj = Native.object(cx)
+        cx.set(obj, "count", cx.num(42))
+        assert cx.kind(cx.get(obj, "count")) == .Number
+        assert Native.numeric(cx, cx.get(obj, "count")) == 42.0
+        cx.set(obj, "ready", cx.flag(true))
+        assert cx.kind(cx.get(obj, "ready")) == .Bool
+        assert Native.truthy(cx, cx.get(obj, "ready")) == 1
+        let key = "key\0tail"
+        cx.set(obj, key, Native.string(cx, "value"))
+        assert cx.text(cx.get(obj, key)) == "value"
+        assert cx.kind(cx.get(obj, "key")) == .Empty
+        let list = Native.array(cx)
+        cx.push(list, cx.num(1))
+        cx.push(list, Native.string(cx, "item"))
+        assert cx.kind(list) == .Array
+        assert Native.length(cx, list) == 2
+        assert Native.numeric(cx, Native.at(cx, list, 0)) == 1.0
+        assert cx.text(Native.at(cx, list, 1)) == "item"
+        let log = Native.list(cx)
+        cx.push(log, cx.flag(false))
+        assert Native.length(cx, log) == 1
+        assert Native.truthy(cx, Native.at(cx, log, 0)) == 0
+        Native.truncate(cx, log, 0)
+        assert Native.length(cx, log) == 0
+    }
+}

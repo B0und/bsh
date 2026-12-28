@@ -1,0 +1,592 @@
+/// Tests for test discovery, path selection and suite filtering.
+namespace bsh.testing
+
+priv fn join_path(root: str, rel: str) -> str {
+    std.path.join_in(std.path.host_flavor(), root, rel)
+}
+
+priv fn seed(root: str, rel: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path: str = join_path(root, rel)
+    let parent: str = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+    if parent.len() > 0 {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(body))?
+}
+
+test "filters are literal substrings and any pattern matches" {
+    let empty: TestFilter = TestFilter {}
+    assert empty.matches("anything")
+
+    let sub: TestFilter = TestFilter.new(["offline"])
+    assert sub.matches("is offline without the network")
+    assert !sub.matches("IS OFFLINE")
+    assert !sub.matches("adds a todo")
+
+    let settings: TestFilter = TestFilter.new(["/settings/save"])
+    assert settings.matches("route /settings/save persists")
+    assert !settings.matches("settings")
+
+    let api: TestFilter = TestFilter.new(["/api/users"])
+    assert api.matches("GET /api/users")
+    assert !api.matches("api")
+
+    let dot: TestFilter = TestFilter.new(["a.b"])
+    assert dot.matches("case a.b")
+    assert !dot.matches("axb")
+
+    let parens: TestFilter = TestFilter.new(["save (draft)"])
+    assert parens.matches("can save (draft)")
+    assert !parens.matches("can save draft")
+
+    let unclosed: TestFilter = TestFilter.new(["[draft"])
+    assert unclosed.matches("item [draft]")
+
+    let multi: TestFilter = TestFilter.new(["adds", "offline"])
+    assert multi.matches("adds a todo")
+    assert multi.matches("is offline without the network")
+    assert !multi.matches("fails with what is on screen")
+}
+
+test "other runner detection follows runtime import rules" {
+    let runners: Vec<str> = [
+        "bun:test",
+        "node:test",
+        "vitest",
+        "@jest/globals",
+        "@playwright/test",
+    ]
+    assert other_runner("import { expect, test } from \"bun:test\";", runners) == .Some("bun:test")
+    assert other_runner("import test from 'node:test'", runners) == .Some("node:test")
+    assert other_runner("import {\n  test,\n} from\n  'vitest';", runners) == .Some("vitest")
+    assert other_runner("import \"@jest/globals\";", runners) == .Some("@jest/globals")
+    assert other_runner("import { importMeta } from \"vitest\";", runners) == .Some("vitest")
+    assert other_runner("import { test } from \"@playwright/test\";", runners) == .Some("@playwright/test")
+    assert other_runner("import { test } from \"nsh/test\";", runners) == .None
+    // Its `test` may come from a file that imports `nsh/test`.
+    assert other_runner("import { test } from \"./setup\";", runners) == .None
+    assert other_runner("const runner = \"bun:test\";", runners) == .None
+    assert other_runner(
+        "import { test } from \"./setup\";\nimport type { Mock } from \"vitest\";",
+        runners,
+    ) == .None
+    assert other_runner(
+        "import { test } from \"./setup\";\n// import { vi } from \"vitest\";",
+        runners,
+    ) == .None
+    // What a file of both does is for its author to see.
+    assert other_runner(
+        "import { test } from \"nsh/test\";\nimport { vi } from \"vitest\";",
+        runners,
+    ) == .None
+    assert other_runner("", runners) == .None
+
+    let others: Vec<OtherFile> = [
+        OtherFile { path: "/app/e2e/site.test.ts", runner: "@playwright/test" },
+        OtherFile { path: "/app/packages/editor/a.test.ts", runner: "bun:test" },
+        OtherFile { path: "/app/packages/editor/b.test.ts", runner: "bun:test" },
+    ]
+    assert others_line(others) == "left out 3 test files written for another runner (@playwright/test, bun:test)"
+    let one: Vec<OtherFile> = [OtherFile { path: "/app/one.test.ts", runner: "vitest" }]
+    assert others_line(one) == "left out 1 test file written for another runner (vitest)"
+}
+
+test "discovery finds tests under an app and skips hidden, build and dependency dirs" {
+    provide { std.sys.MemFs } {
+        let root: str = "/app"
+        seed(root, "App.tsx", "export {};\n")?
+        seed(root, "App.test.tsx", "import { test } from \"nsh/test\";\n")?
+        seed(root, "src/cart/Cart.test.ts", "import { test } from \"nsh/test\";\n")?
+        seed(root, "src/cart/Cart.tsx", "export {};\n")?
+        seed(root, ".hidden.test.ts", "")?
+        seed(root, ".nsh/test/App.test.tsx.run.js", "")?
+        seed(root, ".nsh/test/Old.test.ts", "")?
+        seed(root, ".hidden/Hidden.test.ts", "")?
+        seed(root, "node_modules/x/x.test.ts", "")?
+        seed(root, "target/T.test.ts", "")?
+
+        let runners: Vec<str> = []
+        let result: DirectoryTests = find_tests(root, runners)
+        assert result.files == [
+            "/app/.hidden.test.ts",
+            "/app/App.test.tsx",
+            "/app/src/cart/Cart.test.ts",
+        ]
+        assert result.excluded.len() == 0
+
+        assert is_test_filename("A.test.ts")
+        assert is_test_filename("A.test.tsx")
+        assert !is_test_filename("A.ts")
+        assert is_test_file("/app/App.test.tsx")
+        assert !is_test_file("/app/App.tsx")
+
+        // The app of a test file or directory is the nearest one up; any other file is an entry.
+        assert app_entry("/app/src/cart/Cart.test.ts")? == "/app/App.tsx"
+        assert app_entry(root)? == "/app/App.tsx"
+        assert app_entry("/app/src/cart")? == "/app/App.tsx"
+        assert app_entry("/app/src/cart/Cart.tsx")? == "/app/src/cart/Cart.tsx"
+    }
+}
+
+test "other runner files are excluded and config aliases include them" {
+    provide { std.sys.MemFs } {
+        let root: str = "/app"
+        seed(root, "App.tsx", "export {};\n")?
+        seed(root, "App.test.tsx", "import { test } from \"nsh/test\";\n")?
+        seed(root, "packages/editor/a.test.ts", "import { test } from \"bun:test\";\n")?
+        seed(root, "packages/editor/b.test.ts", "import { test } from \"bun:test\";\n")?
+        seed(root, "e2e/site.test.ts", "import { test } from \"@playwright/test\";\n")?
+
+        let planned: Plan = plan([root.clone()], PlanOptions {})?
+        assert planned.entry == "/app/App.tsx"
+        assert planned.app_dir == "/app"
+        assert planned.work_dir == "/app/.nsh/test"
+        assert planned.files == ["/app/App.test.tsx"]
+        assert planned.excluded.len() == 3
+        assert planned.others_note == "left out 3 test files written for another runner (@playwright/test, bun:test)"
+        assert planned.rules.other_runners == [
+            "bun:test",
+            "node:test",
+            "vitest",
+            "@jest/globals",
+            "@playwright/test",
+        ]
+
+        // An explicitly named test file runs regardless of the runner it imports.
+        let explicit: Plan = plan(["/app/packages/editor/a.test.ts"], PlanOptions {})?
+        assert explicit.entry == "/app/App.tsx"
+        assert explicit.files == ["/app/packages/editor/a.test.ts"]
+        assert explicit.excluded.len() == 0
+        assert explicit.others_note == ""
+
+        seed(root, "nsh.json", "{\"resolve\":{\"alias\":{\"bun:test\":\"./test.ts\"}}}")?
+        let aliased: Plan = plan([root.clone()], PlanOptions {})?
+        assert aliased.files == [
+            "/app/App.test.tsx",
+            "/app/packages/editor/a.test.ts",
+            "/app/packages/editor/b.test.ts",
+        ]
+        assert aliased.excluded.len() == 1
+        assert aliased.excluded[0].path == "/app/e2e/site.test.ts"
+        assert aliased.excluded[0].runner == "@playwright/test"
+        assert aliased.others_note == "left out 1 test file written for another runner (@playwright/test)"
+        assert aliased.rules.other_runners == [
+            "node:test",
+            "vitest",
+            "@jest/globals",
+            "@playwright/test",
+        ]
+    }
+}
+
+test "git ignore rules prune tests unless their directory is selected" {
+    provide { std.sys.MemFs } {
+        let root: str = "/app"
+        seed(root, ".git/info/exclude", "scratch/\n")?
+        seed(root, ".gitignore", "ref/\n*.local.test.ts\n")?
+        seed(root, "src/.gitignore", "fixtures/\n")?
+        seed(root, "App.test.tsx", "")?
+        seed(root, "src/Cart.test.ts", "")?
+        seed(root, "src/Cart.local.test.ts", "")?
+        seed(root, "src/fixtures/Fixture.test.ts", "")?
+        seed(root, "ref/other/Other.test.tsx", "")?
+        seed(root, "ref/other/Other.local.test.ts", "")?
+        seed(root, "scratch/Scratch.test.ts", "")?
+
+        let runners: Vec<str> = []
+        let all: DirectoryTests = find_tests(root, runners)
+        assert all.files == ["/app/App.test.tsx", "/app/src/Cart.test.ts"]
+
+        // A directory named on the command line is searched by the rules of the files in it.
+        let referenced: DirectoryTests = find_tests("/app/ref", runners)
+        assert referenced.files == ["/app/ref/other/Other.test.tsx"]
+        let fixtures: DirectoryTests = find_tests("/app/src/fixtures", runners)
+        assert fixtures.files == ["/app/src/fixtures/Fixture.test.ts"]
+
+        // Without a .git repository, git ignore files are not applied (require_git).
+        seed("/plain", ".gitignore", "skip/\n")?
+        seed("/plain", "App.test.tsx", "")?
+        seed("/plain", "skip/S.test.ts", "")?
+        let plain: DirectoryTests = find_tests("/plain", runners)
+        assert plain.files == ["/plain/App.test.tsx", "/plain/skip/S.test.ts"]
+    }
+}
+
+test "path selection resolves one shared app and reports Rust diagnostics" {
+    provide { std.sys.MemFs } {
+        seed("/a", "App.tsx", "")?
+        seed("/a", "A.test.ts", "")?
+        seed("/a", "sub/B.test.ts", "")?
+        seed("/b", "App.tsx", "")?
+        seed("/b", "C.test.ts", "")?
+
+        assert app_entry_for_paths(["/a/A.test.ts", "/a/sub/B.test.ts"])? == "/a/App.tsx"
+
+        let mix: str = try {
+            let _ = app_entry_for_paths(["/a/App.tsx", "/a/A.test.ts"])?
+            ""
+        } catch {
+            Error { kind, message, .. } => {
+                assert kind == Error.Kind.CannotMixEntry
+                message
+            },
+        }
+        assert mix == "/a/App.tsx: cannot mix an app entry with multiple paths; pass test files or directories, or a single app entry"
+
+        let different: str = try {
+            let _ = app_entry_for_paths(["/a/A.test.ts", "/b/C.test.ts"])?
+            ""
+        } catch {
+            Error { kind, message, .. } => {
+                assert kind == Error.Kind.DifferentApps
+                message
+            },
+        }
+        assert different == "all paths passed to `nsh test` must belong to the same app (/a vs /b)"
+
+        let no_paths: Vec<str> = []
+        let empty: str = try {
+            let _ = app_entry_for_paths(no_paths)?
+            ""
+        } catch {
+            Error { kind, message, .. } => {
+                assert kind == Error.Kind.AtLeastOnePath
+                message
+            },
+        }
+        assert empty == "at least one path is required"
+
+        seed("/none", "src/Thing.test.ts", "")?
+        let around: str = try {
+            let _ = app_entry("/none/src/Thing.test.ts")?
+            ""
+        } catch {
+            Error { kind, message, .. } => {
+                assert kind == Error.Kind.NoAppAround
+                message
+            },
+        }
+        assert around == "/none/src/Thing.test.ts: no app around it (an App.tsx or nsh.json)"
+
+        seed("/empty", "App.tsx", "")?
+        let no_tests: str = try {
+            let _ = plan(["/empty"], PlanOptions {})?
+            ""
+        } catch {
+            Error { kind, message, .. } => {
+                assert kind == Error.Kind.NoTestFiles
+                message
+            },
+        }
+        assert no_tests == "no test files in /empty: tests are `*.test.tsx` / `*.test.ts` files importing nsh/test"
+
+        let no_tests_crates: str = try {
+            let _ = plan(["/empty"], PlanOptions { has_crates: true, targeted: true })?
+            ""
+        } catch {
+            Error { kind, message, .. } => {
+                assert kind == Error.Kind.NoTestFiles
+                message
+            },
+        }
+        assert no_tests_crates == "no test files in /empty: tests are `*.test.tsx` / `*.test.ts` files importing nsh/test, and the crates' Rust tests run without --target"
+
+        let crates_only: Plan = plan(["/empty"], PlanOptions { has_crates: true })?
+        assert crates_only.files.len() == 0
+        assert crates_only.status == Status.Ready
+
+        // Duplicate paths and explicit test files deduplicate into sorted output.
+        let duplicate: Plan = plan(
+            ["/a", "/a/sub/B.test.ts", "/a"],
+            PlanOptions {},
+        )?
+        assert duplicate.files == ["/a/A.test.ts", "/a/sub/B.test.ts"]
+        assert duplicate.selections.len() == 3
+        assert duplicate.selections[0].kind == Selection.Kind.Directory
+        assert duplicate.selections[0].test_root == "/a"
+        assert duplicate.selections[0].files == ["/a/A.test.ts", "/a/sub/B.test.ts"]
+        assert duplicate.selections[1].kind == Selection.Kind.TestFile
+        assert duplicate.selections[1].files == ["/a/sub/B.test.ts"]
+        assert duplicate.selections[2].kind == Selection.Kind.Directory
+
+        let steps: Plan = plan(["/a/App.tsx"], PlanOptions {})?
+        assert steps.mode == PlanMode.AppSteps
+        assert steps.entry == "/a/App.tsx"
+        assert steps.app_dir == "/a"
+        assert steps.files.len() == 0
+        assert steps.selections.len() == 1
+        assert steps.selections[0].kind == Selection.Kind.AppEntry
+
+        let steps_failed: str = try {
+            let _ = plan(["/a/App.tsx"], PlanOptions { only_failed: true })?
+            ""
+        } catch {
+            Error { kind, message, .. } => {
+                assert kind == Error.Kind.OnlyFailedSteps
+                message
+            },
+        }
+        assert steps_failed == "--only-failed applies to test files, not an app entry or --attach"
+
+        let missing: str = try {
+            let _ = plan(["/does-not-exist"], PlanOptions {})?
+            ""
+        } catch {
+            Error { kind, message, .. } => {
+                assert kind == Error.Kind.PathResolve
+                message
+            },
+        }
+        assert missing.starts_with("/does-not-exist: ")
+    }
+}
+
+test "config entries narrow test roots and Rust root apps resolve to nsh.json" {
+    provide { std.sys.MemFs } {
+        seed("/project", "nsh.json", "{\"entry\":\"app/App.tsx\"}")?
+        seed("/project", "app/App.tsx", "export {};\n")?
+        seed("/project", "app/App.test.tsx", "import { test } from \"nsh/test\";\n")?
+        seed("/project", "app/tests/More.test.ts", "import { test } from \"nsh/test\";\n")?
+        seed("/project", "server/Server.test.ts", "import { test } from \"nsh/test\";\n")?
+
+        let planned: Plan = plan(["/project"], PlanOptions {})?
+        assert planned.entry == "/project/app/App.tsx"
+        assert planned.app_dir == "/project"
+        assert planned.files == ["/project/app/App.test.tsx", "/project/app/tests/More.test.ts"]
+        assert planned.selections.len() == 1
+        assert planned.selections[0].kind == Selection.Kind.Directory
+        assert planned.selections[0].test_root == "/project/app"
+        assert planned.selections[0].files == [
+            "/project/app/App.test.tsx",
+            "/project/app/tests/More.test.ts",
+        ]
+
+        assert app_entry("/project/app/App.test.tsx")? == "/project/app/App.tsx"
+        assert app_entry_for_paths([
+            "/project/app/App.test.tsx",
+            "/project/server/Server.test.ts",
+        ])? == "/project/app/App.tsx"
+        assert app_dir_of("/project/app/App.tsx") == "/project"
+        assert app_dir_of("/project/server/Server.test.ts") == "/project"
+        assert config_entry("/project")? == .Some("/project/app/App.tsx")
+        assert test_root("/project") == "/project/app"
+
+        seed("/rustapp", "nsh.json", "{\"rust\":\"native\",\"root\":\"Gallery\"}")?
+        seed("/rustapp", "App.tsx", "")?
+        assert resolve_entry("/rustapp")? == "/rustapp/nsh.json"
+        assert app_entry("/rustapp")? == "/rustapp/nsh.json"
+
+        seed("/lower", "app.tsx", "")?
+        assert app_entry("/lower")? == "/lower/app.tsx"
+
+        seed("/bom", "nsh.json", "\u{feff}{\"entry\":\"app/App.tsx\"}")?
+        seed("/bom", "app/App.tsx", "")?
+        assert config_entry("/bom")? == .Some("/bom/app/App.tsx")
+
+        // Another directory with its own App.tsx is its own app; without one it
+        // belongs to the configured app above it.
+        seed("/proj", "nsh.json", "{\"entry\":\"app/App.tsx\"}")?
+        seed("/proj", "app/App.tsx", "")?
+        assert app_dir_of("/proj/app/App.tsx") == "/proj"
+        seed("/proj", "src/Thing.ts", "")?
+        assert app_dir("/proj/src") == "/proj"
+        seed("/proj", "src/App.tsx", "")?
+        assert app_dir("/proj/src") == "/proj/src"
+
+        seed("/bad", "nsh.json", "{\"entry\":\"../App.tsx\"}")?
+        seed("/bad", "App.tsx", "")?
+        let message: str = try {
+            let _ = resolve_entry("/bad")?
+            ""
+        } catch {
+            Error { kind, message, .. } => {
+                assert kind == Error.Kind.InvalidEntry
+                message
+            },
+        }
+        assert message == "/bad/nsh.json: \"entry\": \"../App.tsx\" must be a path inside nsh.json's directory, e.g. \"app/App.tsx\""
+    }
+}
+
+test "only-failed selects recorded files and exact test names" {
+    provide { std.sys.MemFs } {
+        let root: str = "/app"
+        seed(root, "App.tsx", "")?
+        seed(root, "A.test.ts", "")?
+        seed(root, "B.test.ts", "")?
+        seed(root, "C.test.ts", "")?
+
+        assert last_failed_path("/app/.nsh/test") == "/app/.nsh/test/last-failed.json"
+        assert file_key(root, "/app/src/A.test.ts") == "src/A.test.ts"
+        assert file_key(root, "/outside/X.test.ts") == "/outside/X.test.ts"
+
+        let missing: Plan = plan([root.clone()], PlanOptions { only_failed: true })?
+        assert missing.status == Status.NoFailedRecorded
+        assert missing.note == "no failed tests recorded from the previous run"
+        assert missing.files.len() == 0
+
+        seed(
+            root,
+            ".nsh/test/last-failed.json",
+            "{\"version\":1,\"failures\":[{\"file\":\"A.test.ts\",\"test\":\"fails first\"},{\"file\":\"A.test.ts\",\"test\":\"fails first\"},{\"file\":\"A.test.ts\",\"test\":\"fails second\"},{\"file\":\"B.test.ts\"},{\"file\":\"missing/X.test.ts\",\"test\":\"gone\"}]}",
+        )?
+        let selected: Plan = plan([root.clone()], PlanOptions { only_failed: true })?
+        assert selected.status == Status.Ready
+        assert selected.files == ["/app/A.test.ts", "/app/B.test.ts"]
+        assert selected.only_tests.len() == 1
+        assert selected.only_tests[0].file == "/app/A.test.ts"
+        assert selected.only_tests[0].names == ["fails first", "fails second"]
+
+        let a_selection: TestSelection = selected.test_selection("/app/A.test.ts")
+        assert a_selection.wants("fails first")
+        assert a_selection.wants("fails second")
+        assert !a_selection.wants("fails third")
+        let b_selection: TestSelection = selected.test_selection("/app/B.test.ts")
+        assert b_selection.wants("anything")
+
+        let filtered: Plan = plan(
+            [root.clone()],
+            PlanOptions { only_failed: true, filters: ["first"] },
+        )?
+        let filtered_selection: TestSelection = filtered.test_selection("/app/A.test.ts")
+        assert filtered_selection.wants("fails first")
+        assert !filtered_selection.wants("fails second")
+
+        let unmatched: Plan = plan(["/app/C.test.ts"], PlanOptions { only_failed: true })?
+        assert unmatched.status == Status.NoFailedMatched
+        assert unmatched.note == "no previously failed tests matched the given paths"
+        assert unmatched.files.len() == 0
+
+        // A file-level failure reruns the whole file, regardless of named failures.
+        seed(
+            root,
+            ".nsh/test/last-failed.json",
+            "{\"version\":1,\"failures\":[{\"file\":\"A.test.ts\",\"test\":\"former\"},{\"file\":\"A.test.ts\"}]}",
+        )?
+        let whole: Plan = plan([root.clone()], PlanOptions { only_failed: true })?
+        assert whole.files == ["/app/A.test.ts"]
+        assert whole.only_tests.len() == 0
+
+        seed(root, ".nsh/test/last-failed.json", "{\"version\":2,\"failures\":[]}")?
+        let old: Plan = plan([root.clone()], PlanOptions { only_failed: true })?
+        assert old.status == Status.NoFailedRecorded
+
+        seed(root, ".nsh/test/last-failed.json", "{")?
+        let parse_message: str = try {
+            let _ = plan([root.clone()], PlanOptions { only_failed: true })?
+            ""
+        } catch {
+            Error { kind, message, .. } => {
+                assert kind == Error.Kind.LastFailedParse
+                message
+            },
+        }
+        assert parse_message.starts_with("parse /app/.nsh/test/last-failed.json: ")
+    }
+}
+
+test "suite decisions match describe and test modes" {
+    let all: TestSelection = TestSelection {}
+    let suite: TestSuite = TestSuite {
+        items: [
+            TestItem.Test(TestCase { name: "top" }),
+            TestItem.Suite(TestSuite {
+                name: "cart",
+                items: [
+                    TestItem.Test(TestCase { name: "adds" }),
+                    TestItem.Suite(TestSuite {
+                        name: "again",
+                        items: [TestItem.Test(TestCase { name: "keeps" })],
+                    }),
+                    TestItem.Test(TestCase { name: "skipped", mode: TestMode.Skip }),
+                    TestItem.Test(TestCase { name: "todo", mode: TestMode.Todo }),
+                ],
+            }),
+            TestItem.Suite(TestSuite {
+                name: "skipped block",
+                mode: TestMode.Skip,
+                items: [
+                    TestItem.Test(TestCase { name: "inside" }),
+                    TestItem.Test(TestCase { name: "later todo", mode: TestMode.Todo }),
+                ],
+            }),
+            TestItem.Suite(TestSuite {
+                name: "focused",
+                mode: TestMode.Only,
+                items: [TestItem.Test(TestCase { name: "only child" })],
+            }),
+            TestItem.Test(TestCase { name: "only top", mode: TestMode.Only }),
+        ],
+    }
+
+    assert suite.has_only()
+    assert all.any_runs(suite)
+    let planned: Vec<PlannedTest> = all.select_tests(suite)
+    assert planned.len() == 9
+    assert planned[0].name == "top" && planned[0].decision == TestDecision.Skipped
+    assert planned[1].name == "cart › adds" && planned[1].decision == TestDecision.Skipped
+    assert planned[2].name == "cart › again › keeps" && planned[2].decision == TestDecision.Skipped
+    assert planned[3].name == "cart › skipped" && planned[3].decision == TestDecision.Skipped
+    assert planned[4].name == "cart › todo" && planned[4].decision == TestDecision.Todo
+    assert planned[5].name == "skipped block › inside" && planned[5].decision == TestDecision.Skipped
+    assert planned[6].name == "skipped block › later todo" && planned[6].decision == TestDecision.Todo
+    assert planned[7].name == "focused › only child" && planned[7].decision == TestDecision.Run
+    assert planned[8].name == "only top" && planned[8].decision == TestDecision.Run
+
+    let plain: TestSuite = TestSuite {
+        items: [
+            TestItem.Suite(TestSuite {
+                name: "cart",
+                items: [
+                    TestItem.Test(TestCase { name: "adds" }),
+                    TestItem.Test(TestCase { name: "adds offline" }),
+                ],
+            }),
+            TestItem.Test(TestCase { name: "other" }),
+        ],
+    }
+    assert !plain.has_only()
+
+    let narrow: TestSelection = TestSelection.new(["adds"])
+    assert narrow.any_runs(plain)
+    let narrowed: Vec<PlannedTest> = narrow.select_tests(plain)
+    assert narrowed.len() == 3
+    assert narrowed[0].name == "cart › adds" && narrowed[0].decision == TestDecision.Run
+    assert narrowed[1].name == "cart › adds offline" && narrowed[1].decision == TestDecision.Run
+    assert narrowed[2].name == "other" && narrowed[2].decision == TestDecision.Filtered
+
+    let none: TestSelection = TestSelection.new(["missing"])
+    assert !none.any_runs(plain)
+    let omitted: Vec<PlannedTest> = none.select_tests(plain)
+    assert omitted[0].decision == TestDecision.Filtered
+    assert omitted[1].decision == TestDecision.Filtered
+    assert omitted[2].decision == TestDecision.Filtered
+
+    // Exact full names (--only-failed) intersect with substring filters.
+    let base_exact: TestSelection = TestSelection.new(["adds"])
+    let exact: TestSelection = base_exact.with_only_tests(["cart › adds"])
+    assert exact.any_runs(plain)
+    let exact_planned: Vec<PlannedTest> = exact.select_tests(plain)
+    assert exact_planned[0].name == "cart › adds" && exact_planned[0].decision == TestDecision.Run
+    assert exact_planned[1].name == "cart › adds offline" && exact_planned[1].decision == TestDecision.Filtered
+    assert exact_planned[2].name == "other" && exact_planned[2].decision == TestDecision.Filtered
+
+    // Direct decision cases: skip, only, todo, and filtered-out reporting.
+    assert all.decide(false, false, false, TestMode.Run, "x") == TestDecision.Run
+    assert all.decide(false, true, false, TestMode.Run, "x") == TestDecision.Skipped
+    assert all.decide(false, false, false, TestMode.Skip, "x") == TestDecision.Skipped
+    assert all.decide(false, false, false, TestMode.Todo, "x") == TestDecision.Todo
+    assert all.decide(false, true, false, TestMode.Todo, "x") == TestDecision.Todo
+    assert all.decide(true, false, false, TestMode.Run, "x") == TestDecision.Skipped
+    assert all.decide(true, false, true, TestMode.Run, "x") == TestDecision.Run
+    assert all.decide(true, false, false, TestMode.Only, "x") == TestDecision.Run
+    assert narrow.decide(false, false, false, TestMode.Run, "other") == TestDecision.Filtered
+    assert narrow.decide(false, false, false, TestMode.Skip, "other") == TestDecision.Filtered
+    assert narrow.decide(false, false, false, TestMode.Todo, "other") == TestDecision.Filtered
+
+    assert test_name(["cart", "", "again"], "keeps") == "cart › again › keeps"
+    let unnamed: TestSuite = TestSuite {}
+    assert unnamed.display_name("afterAll") == "afterAll"
+    let cart: TestSuite = TestSuite { name: "cart" }
+    assert cart.display_name("close") == "cart › close"
+}

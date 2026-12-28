@@ -1,0 +1,3112 @@
+/// Tailwind CSS v4 classes, compiled in Blood and applied to `bsh.render.Style`.
+///
+/// Ported from `crates/nsh-core/src/tailwind/{mod,theme,palette,utilities}.rs`
+/// and the color/length parsers in `crates/nsh-core/src/css.rs` and
+/// `crates/nsh-core/src/css_named.rs`. The default theme, palette and
+/// breakpoints are Tailwind v4's, in points (`1rem = 16pt`). Class strings
+/// are parsed into rules; later rules win at the same rank, variants follow
+/// Tailwind's rank order, `!` utilities win over later normal utilities, and
+/// utilities are rejected as unknown when they emit a style property the
+/// Blood style decoder cannot represent (`Style.set`).
+///
+/// Namespace `bsh.tailwind` also owns the shared state/deps bit constants,
+/// the condition context (environment, window, direction, states, groups,
+/// data attributes, containers) and the CSS color parser used by arbitrary
+/// classes.
+namespace bsh.tailwind
+
+/// Interaction and accessibility states (`active:`, `hover:`, ...).
+pub const STATE_PRESSED: u32 = 1
+pub const STATE_HOVERED: u32 = 2
+pub const STATE_FOCUSED: u32 = 4
+pub const STATE_DISABLED: u32 = 8
+pub const STATE_FOCUS_WITHIN: u32 = 16
+pub const STATE_SELECTED: u32 = 32
+pub const STATE_CHECKED: u32 = 64
+pub const STATE_INDETERMINATE: u32 = 128
+pub const STATE_EXPANDED: u32 = 256
+pub const STATE_ARIA_PRESSED: u32 = 512
+pub const STATE_BUSY: u32 = 1024
+pub const STATE_FOCUS_VISIBLE: u32 = 2048
+pub const STATE_INVALID: u32 = 4096
+
+/// A view's place among its siblings (`first:`, `odd:`, ...).
+pub const POSITION_FIRST: u32 = 1
+pub const POSITION_LAST: u32 = 2
+pub const POSITION_ODD: u32 = 4
+pub const POSITION_EVEN: u32 = 8
+pub const POSITION_ONLY: u32 = 16
+
+/// What resolved classes depend on.
+pub const DEP_DARK: u32 = 1
+pub const DEP_WIDTH: u32 = 2
+pub const DEP_HEIGHT: u32 = 4
+pub const DEP_RTL: u32 = 8
+pub const DEP_STATE: u32 = 16
+pub const DEP_GROUP: u32 = 32
+pub const DEP_POSITION: u32 = 64
+pub const DEP_MOTION: u32 = 128
+pub const DEP_THEME: u32 = 256
+pub const DEP_CURRENT_COLOR: u32 = 512
+pub const DEP_CH: u32 = 1024
+pub const DEP_DATA: u32 = 2048
+pub const DEP_DEVICE: u32 = 4096
+pub const DEP_PLATFORM: u32 = 8192
+pub const DEP_CONTAINER: u32 = 16384
+
+/// The platform classes run on (`ios:`, `android:`, `web:`).
+@derive(Copy, Eq)
+pub enum Platform {
+    Ios
+    Android
+    Web
+    Other
+}
+
+/// How precise the primary pointer is (`pointer-fine:`, `pointer-coarse:`).
+@derive(Copy, Eq)
+pub enum Pointer {
+    Coarse
+    Fine
+}
+
+/// Environment variants depend on.
+@derive(Copy, Eq)
+pub struct ClassEnvironment {
+    /// Dark appearance (`dark:`).
+    pub dark: bool = false
+    /// The platform (`ios:`, `android:`, `web:`).
+    pub platform: Platform = .Ios
+    /// The user asked for less motion (`motion-reduce:`).
+    pub reduce_motion: bool = false
+    /// The primary pointer's precision.
+    pub pointer: Pointer = .Coarse
+    /// Drawn in a terminal (`terminal:`).
+    pub terminal: bool = false
+}
+
+/// A nearest ancestor group's state, for `group-*:` variants.
+pub struct GroupState {
+    /// The group name (`""` is an unnamed `group`).
+    pub name: str = ""
+    /// The `STATE_*` bits of the group.
+    pub states: u32 = 0
+    /// The boolean `data-*` attributes the group shows (without `data-`).
+    pub data: Vec<str> = []
+}
+
+/// An ancestor `@container`'s content width.
+pub struct ContainerSize {
+    /// The container name (`""` is an unnamed `@container`).
+    pub name: str = ""
+    /// Its content width in points.
+    pub width: f32 = 0.0
+}
+
+/// What a node's classes are matched against.
+pub struct Context {
+    /// Appearance, platform, motion, pointer and terminal.
+    pub env: ClassEnvironment = ClassEnvironment {}
+    /// The window (root view) width in points.
+    pub window_width: f32 = 0.0
+    /// The window (root view) height in points.
+    pub window_height: f32 = 0.0
+    /// Right-to-left layout.
+    pub rtl: bool = false
+    /// The node's `STATE_*` bits.
+    pub states: u32 = 0
+    /// The node's `POSITION_*` bits.
+    pub position: u32 = 0
+    /// The advance of the node font's `0` (`1ch`), 8 points without a font.
+    pub ch: f32 = 8.0
+    /// The inherited text color (`currentColor`), packed `0xRRGGBBAA`.
+    pub current_color: Option<u32> = .None
+    /// Ancestor groups, nearest first usually; the first matching name wins.
+    pub groups: Vec<GroupState> = []
+    /// The node's boolean `data-*` attribute names (without `data-`).
+    pub data: Vec<str> = []
+    /// Ancestor containers.
+    pub containers: Vec<ContainerSize> = []
+}
+
+/// The default Tailwind v4 theme scale: points per `rem` and per spacing step.
+@derive(Copy, Eq)
+pub struct Theme {
+    /// Points per `rem` (16 by default).
+    pub rem: f32 = 16.0
+    /// Points per spacing step (`p-1`, 4 by default).
+    pub spacing: f32 = 4.0
+}
+
+/// The default Tailwind theme.
+pub fn Theme.new() -> Theme {
+    Theme { rem: 16.0, spacing: 4.0 }
+}
+
+/// The Tailwind default theme.
+pub fn default_theme() -> Theme {
+    Theme.new()
+}
+
+/// A resolved style value, in the shape `bsh.render.Style.set` consumes.
+@derive(Eq)
+pub enum AppliedValue {
+    /// A number (f64, as `StyleValue.Number`).
+    Number(f64)
+    /// A string (keyword, color, percentage or `auto`).
+    Text(str)
+    /// A boolean.
+    Bool(bool)
+}
+
+/// One resolved style property (`key` is the NSH camelCase style key).
+@derive(Eq)
+pub struct Applied {
+    /// The NSH style key (`flexDirection`, `backgroundColor`, ...).
+    pub key: str
+    /// The typed value.
+    pub value: AppliedValue
+}
+
+/// A style value before `Style.set` conversion.
+@derive(Eq)
+priv enum Value {
+    Number(f32)
+    Text(str)
+    Bool(bool)
+    Color(u32)
+}
+
+/// One declaration a utility emits.
+@derive(Eq)
+priv enum Decl {
+    /// Set the property.
+    Set(str, Value)
+    /// A value implied for another property, applied before every rule.
+    Default(str, Value)
+    /// Set the property to CSS's `currentColor`.
+    CurrentColor(str)
+    /// Set the property to `currentColor` with its alpha multiplied by `factor`.
+    SetCurrentColor(str, f32)
+    /// A physical property and value chosen by layout direction (`ltr`, `rtl`).
+    Logical(str, Value, str, Value)
+    /// A length in CSS `ch` units (`max-w-prose`, 65ch).
+    Ch(str, f32)
+    /// A window-relative length: `(key, fraction of width, fraction of height)`.
+    Screen(str, f32, f32)
+}
+
+/// The default palette colors and named colors are parsed to packed
+/// `0xRRGGBBAA` internally.
+priv fn rgba_pack(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    (r.to_u32() << 24u32) | (g.to_u32() << 16u32) | (b.to_u32() << 8u32) | a.to_u32()
+}
+
+/// A float channel in `0..=1` as a byte (clamped, scaled, rounded).
+priv fn unit_byte(v: f32) -> u8 {
+    std.f32.round(std.f32.clamp(v, 0.0, 1.0) * 255.0).to_u8()
+}
+
+/// Packs sRGB unit channels and alpha.
+priv fn from_unit(r: f32, g: f32, b: f32, a: f32) -> u32 {
+    rgba_pack(unit_byte(r), unit_byte(g), unit_byte(b), unit_byte(a))
+}
+
+/// A finite f32 parsed from trimmed text.
+pub fn css_number(s: str) -> Option<f32> {
+    let v = try { std.num.parse_f32(s.trim())? } catch { std.Malformed { .. } => return .None }
+    if std.f32.is_finite(v) { .Some(v) } else { .None }
+}
+
+/// The first occurrence of `needle`, as an `Option`.
+priv fn find_opt(s: str, needle: str) -> Option<u64> {
+    let at = try { s.find(needle)? } catch { std.NotFound { .. } => return .None }
+    .Some(at)
+}
+
+/// The last occurrence of `needle`, as an `Option`.
+priv fn rfind_opt(s: str, needle: str) -> Option<u64> {
+    let at = try { s.rfind(needle)? } catch { std.NotFound { .. } => return .None }
+    .Some(at)
+}
+
+/// `s` without its trailing `suffix`, when present.
+priv fn strip_suffix_opt(s: str, suffix: str) -> Option<str> {
+    if s.len() < suffix.len() || !s.ends_with(suffix) { return .None }
+    .Some(s[0..s.len() - suffix.len()].clone())
+}
+
+/// A CSS number or percentage as a factor (`1.2`, `120%`).
+pub fn css_amount(raw: str) -> Option<f32> {
+    let s = raw.trim()
+    let pct = strip_suffix_opt(s, "%")
+    let n = match pct {
+        .Some(p) => css_number(p)? / 100.0
+        .None => css_number(s)?
+    }
+    if std.f32.is_finite(n) { .Some(n) } else { .None }
+}
+
+/// Whether `s` ends with `unit` (ASCII case-insensitive).
+priv fn has_unit(s: str, unit: str) -> bool {
+    let ul = unit.len()
+    if s.len() < ul || !s.is_char_boundary(s.len() - ul) { return false }
+    std.text.eq_ignore_ascii_case(s[s.len() - ul..], unit)
+}
+
+/// `s` without trailing `unit`, when present.
+priv fn strip_unit_opt(s: str, unit: str) -> Option<str> {
+    if !has_unit(s, unit) { return .None }
+    .Some(s[0..s.len() - unit.len()].clone())
+}
+
+/// A CSS angle in degrees.
+pub fn css_angle(raw: str) -> Option<f32> {
+    let s = raw.trim()
+    if strip_unit_opt(s, "deg") is .Some(n) { return css_number(n) }
+    if strip_unit_opt(s, "grad") is .Some(n) {
+        let v = css_number(n)? * 0.9
+        return if std.f32.is_finite(v) { .Some(v) } else { .None }
+    }
+    if strip_unit_opt(s, "rad") is .Some(n) {
+        let v = css_number(n)? * (180.0 / std.f32.PI)
+        return if std.f32.is_finite(v) { .Some(v) } else { .None }
+    }
+    if strip_unit_opt(s, "turn") is .Some(n) {
+        let v = css_number(n)? * 360.0
+        return if std.f32.is_finite(v) { .Some(v) } else { .None }
+    }
+    let n = match css_number(s) {
+        .Some(v) => v
+        .None => return .None
+    }
+    if n == 0.0 { .Some(n) } else { .None }
+}
+
+/// A CSS length in points (`4`, `4px`, `0.5rem`, `1pt`), honoring `theme.rem`.
+pub fn css_length(theme: Theme, raw: str) -> Option<f32> {
+    let s = raw.trim()
+    if strip_unit_opt(s, "px") is .Some(n) { return css_number(n) }
+    if strip_unit_opt(s, "pt") is .Some(n) {
+        let v = css_number(n)? * 4.0 / 3.0
+        return if std.f32.is_finite(v) { .Some(v) } else { .None }
+    }
+    if strip_unit_opt(s, "rem") is .Some(n) {
+        let v = css_number(n)? * theme.rem
+        return if std.f32.is_finite(v) { .Some(v) } else { .None }
+    }
+    css_number(s)
+}
+
+/// A length typed by a utility: points, percent, or auto.
+@derive(Copy, Eq)
+priv enum LengthVal {
+    Points(f32)
+    Percent(f32)
+    Auto
+}
+
+/// Formats a finite f32 with shortest decimal text.
+priv fn fmt_f32(v: f32) -> str {
+    let out = ""
+    out.push_f32_shortest(v)
+    out
+}
+
+/// Packs `0xRRGGBBAA` as lowercase `#rrggbbaa`.
+pub fn format_color_packed(c: u32) -> str {
+    let out = "#"
+    std.text.push_hex_u64(mut out, c.to_u64(), 8)
+    out
+}
+
+/// Packs `0xRRGGBBAA` into an `Hsla`.
+pub fn hsla_from_packed(c: u32) -> bsh.color.Hsla {
+    bsh.color.Rgba.from_packed(c).to_hsla()
+}
+
+/// Parses a CSS color (`#hex`, `rgb()`, `hsl()`, `oklch()`, `oklab()`,
+/// `color-mix()` and CSS named colors).
+pub fn parse_color(raw: str) -> Option<bsh.color.Hsla> {
+    let c = parse_color_packed(raw)?
+    .Some(hsla_from_packed(c))
+}
+
+/// `c` as `#rrggbbaa`.
+pub fn color_hex(c: bsh.color.Hsla) -> str {
+    format_color_packed(c.to_rgb().to_packed())
+}
+
+/// Looks up a theme color (default palette, `black`, `white`, `transparent`).
+pub fn Theme.color(theme: Theme, name: str) -> Option<bsh.color.Hsla> {
+    let c = theme_color(theme, name)?
+    .Some(hsla_from_packed(c))
+}
+
+/// Parses a hex color body (3, 4, 6 or 8 digits) to packed RGBA.
+priv fn hex_nibble(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { .Some((b - '0').to_u32()) }
+    else if b >= 'a' && b <= 'f' { .Some((b - 'a').to_u32() + 10u32) }
+    else if b >= 'A' && b <= 'F' { .Some((b - 'A').to_u32() + 10u32) }
+    else { .None }
+}
+
+priv fn hex_byte(hi: u8, lo: u8) -> Option<u32> {
+    .Some((hex_nibble(hi)? << 4u32) | hex_nibble(lo)?)
+}
+
+priv fn parse_hex_color(hex: str) -> Option<u32> {
+    let b: [u8] = hex
+    let n = b.len()
+    if n == 3 || n == 4 {
+        let r = hex_nibble(b[0])? * 17u32
+        let g = hex_nibble(b[1])? * 17u32
+        let bl = hex_nibble(b[2])? * 17u32
+        let a = if n == 3 { 255u32 } else { hex_nibble(b[3])? * 17u32 }
+        .Some((r << 24u32) | (g << 16u32) | (bl << 8u32) | a)
+    } else if n == 6 {
+        let r = hex_byte(b[0], b[1])?
+        let g = hex_byte(b[2], b[3])?
+        let bl = hex_byte(b[4], b[5])?
+        .Some((r << 24u32) | (g << 16u32) | (bl << 8u32) | 255u32)
+    } else if n == 8 {
+        let r = hex_byte(b[0], b[1])?
+        let g = hex_byte(b[2], b[3])?
+        let bl = hex_byte(b[4], b[5])?
+        let a = hex_byte(b[6], b[7])?
+        .Some((r << 24u32) | (g << 16u32) | (bl << 8u32) | a)
+    } else {
+        .None
+    }
+}
+
+/// Splits `s` at `sep` outside parentheses/brackets.
+priv fn split_top(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = s
+    let depth: i32 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '(' || b == '[' {
+            depth += 1
+        } else if b == ')' || b == ']' {
+            depth -= 1
+        } else if b == sep && depth == 0 {
+            out.push(s[start..i].trim().clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out.push(s[start..].trim().clone())
+    out
+}
+
+/// Splits text into words outside parentheses.
+priv fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = s
+    let depth: i32 = 0
+    let start: Option<u64> = .None
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '(' || b == '[' {
+            depth += 1
+            if start is .None { start = .Some(i) }
+        } else if b == ')' || b == ']' {
+            depth -= 1
+        } else if (b == ' ' || b == '\t' || b == '\n' || b == '\r') && depth == 0 {
+            if start is .Some(st) {
+                out.push(s[st..i].clone())
+                start = .None
+            }
+        } else if start is .None {
+            start = .Some(i)
+        }
+        i += 1u64
+    }
+    if start is .Some(st) { out.push(s[st..].clone()) }
+    out
+}
+
+/// The three channel strings and alpha of a color function.
+priv struct Channels {
+    c0: str
+    c1: str
+    c2: str
+    alpha: f32
+}
+
+priv fn missing_as_zero(part: str, legacy: bool) -> str {
+    if !legacy && part == "none" { "0" } else { part.clone() }
+}
+
+priv fn parse_channels(args: str) -> Option<Channels> {
+    let slash = args.find("/") catch { std.NotFound { .. } => return parse_channels_parts(args, .None) }
+    let main = args[0..slash].clone()
+    let alpha_text = args[slash + 1u64..].trim().clone()
+    parse_channels_parts(main, .Some(alpha_text))
+}
+
+priv fn parse_channels_parts(main: str, alpha_text: Option<str>) -> Option<Channels> {
+    let legacy = main.contains(",")
+    let parts: Vec<str> = []
+    if legacy {
+        parts = main.split(",")
+    } else {
+        parts = main.split_whitespace()
+    }
+    if parts.len() != 3 && parts.len() != 4 { return .None }
+    let a_text = alpha_text.clone()
+    if parts.len() == 4 {
+        if a_text is .Some(_) { return .None }
+        a_text = .Some(parts[3].clone())
+    }
+    let c0 = missing_as_zero(parts[0].trim(), legacy)
+    let c1 = missing_as_zero(parts[1].trim(), legacy)
+    let c2 = missing_as_zero(parts[2].trim(), legacy)
+    let alpha = match a_text {
+        .None => 1.0
+        .Some(a) => std.f32.clamp(css_amount(a)?, 0.0, 1.0)
+    }
+    .Some(Channels { c0, c1, c2, alpha })
+}
+
+priv fn rgb_channel(s: str) -> Option<f32> {
+    let pct = strip_suffix_opt(s, "%")
+    match pct {
+        .Some(p) => .Some(css_number(p)? / 100.0)
+        .None => .Some(css_number(s)? / 255.0)
+    }
+}
+
+priv fn parse_rgb(args: str) -> Option<u32> {
+    let ch = parse_channels(args)?
+    let r = rgb_channel(ch.c0)?
+    let g = rgb_channel(ch.c1)?
+    let b = rgb_channel(ch.c2)?
+    .Some(from_unit(r, g, b, ch.alpha))
+}
+
+priv fn percent_component(s: str) -> Option<f32> {
+    let pct = strip_suffix_opt(s, "%")
+    let p = match pct {
+        .Some(x) => x
+        .None => s.clone()
+    }
+    .Some((css_number(p)? / 100.0).clamp(0.0, 1.0))
+}
+
+priv fn parse_hsl(args: str) -> Option<u32> {
+    let ch = parse_channels(args)?
+    let h = match css_angle(ch.c0) {
+        .Some(v) => v
+        .None => css_number(ch.c0)?
+    }
+    let h = std.f32.rem_euclid(h, 360.0)
+    let s = percent_component(ch.c1)?
+    let l = percent_component(ch.c2)?
+    let hsla = bsh.color.hsl(h, s * 100.0, l * 100.0).alpha(ch.alpha)
+    .Some(hsla.to_rgb().to_packed())
+}
+
+/// Linear-light sRGB channel to gamma-encoded sRGB (clamped).
+priv fn linear_to_srgb(x: f32) -> f32 {
+    let clamped = std.f32.clamp(x, 0.0, 1.0)
+    if clamped <= 0.003_130_8 {
+        12.92 * clamped
+    } else {
+        1.055 * std.f32.pow(clamped, 1.0 / 2.4) - 0.055
+    }
+}
+
+/// OKLab to sRGB unit channels (clamped before transfer, as CSS does).
+priv fn oklab_to_rgb(l: f32, a: f32, b: f32) -> (f32, f32, f32) {
+    let l_ = l + 0.396_337_78 * a + 0.215_803_76 * b
+    let m_ = l - 0.105_561_346 * a - 0.063_854_17 * b
+    let s_ = l - 0.089_484_18 * a - 1.291_485_5 * b
+    let l3 = l_ * l_ * l_
+    let m3 = m_ * m_ * m_
+    let s3 = s_ * s_ * s_
+    let r = 4.076_741_7 * l3 - 3.307_711_6 * m3 + 0.230_969_94 * s3
+    let g = - 1.268_438 * l3 + 2.609_757_4 * m3 - 0.341_319_38 * s3
+    let bl = - 0.004_196_086_3 * l3 - 0.703_418_6 * m3 + 1.707_614_7 * s3
+    (linear_to_srgb(r), linear_to_srgb(g), linear_to_srgb(bl))
+}
+
+priv fn parse_oklab(args: str, polar: bool) -> Option<u32> {
+    let ch = parse_channels(args)?
+    let l_pct = strip_suffix_opt(ch.c0, "%")
+    let l = match l_pct {
+        .Some(p) => css_number(p)? / 100.0
+        .None => css_number(ch.c0)?
+    }
+    let l = std.f32.clamp(l, 0.0, 1.0)
+    let a: f32 = 0.0
+    let b: f32 = 0.0
+    if polar {
+        let chroma_pct = strip_suffix_opt(ch.c1, "%")
+        let chroma = match chroma_pct {
+            .Some(p) => css_number(p)? / 100.0 * 0.4
+            .None => css_number(ch.c1)?
+        }
+        let chroma = std.f32.max(chroma, 0.0)
+        let h = match css_angle(ch.c2) {
+            .Some(v) => v
+            .None => css_number(ch.c2)?
+        }
+        let rad = h * std.f32.PI / 180.0
+        let (sn, cs) = std.f32.sin_cos(rad)
+        a = chroma * cs
+        b = chroma * sn
+    } else {
+        let a_pct = strip_suffix_opt(ch.c1, "%")
+        a = match a_pct {
+            .Some(p) => css_number(p)? / 100.0 * 0.4
+            .None => css_number(ch.c1)?
+        }
+        let b_pct = strip_suffix_opt(ch.c2, "%")
+        b = match b_pct {
+            .Some(p) => css_number(p)? / 100.0 * 0.4
+            .None => css_number(ch.c2)?
+        }
+    }
+    let (r, g, bl) = oklab_to_rgb(l, a, b)
+    .Some(from_unit(r, g, bl, ch.alpha))
+}
+
+/// `color-mix()` in sRGB or OKLab/OKLCH (other spaces are rejected).
+priv fn parse_color_mix(args: str) -> Option<u32> {
+    let parts = split_top(args, ',')
+    if parts.len() != 3 { return .None }
+    let method = parts[0].trim().ascii_lower_str()
+    let words_m = method.split_whitespace()
+    if words_m.len() < 2 || words_m[0] != "in" { return .None }
+    let space = words_m[1].clone()
+    if space != "srgb" && space != "oklab" { return .None }
+    if words_m.len() > 2 { return .None }
+    let (c1, p1) = parse_mix_color(parts[1])?
+    let (c2, p2) = parse_mix_color(parts[2])?
+    let (w1, w2): (f32, f32) = match (p1, p2) {
+        (.None, .None) => (0.5, 0.5)
+        (.Some(a), .None) => (a, 1.0 - a)
+        (.None, .Some(b)) => (1.0 - b, b)
+        (.Some(a), .Some(b)) => (a, b)
+    }
+    let sum = w1 + w2
+    if sum <= 0.0 { return .None }
+    let w1 = w1 / sum
+    let w2 = w2 / sum
+    let a1 = (c1 & 0xffu32).to_f32() / 255.0
+    let a2 = (c2 & 0xffu32).to_f32() / 255.0
+    let alpha = (a1 * w1 + a2 * w2) * std.f32.min(sum, 1.0)
+    let premul = a1 * w1 + a2 * w2
+    if space == "oklab" {
+        let ca = rgba_to_oklab(c1)
+        let cb = rgba_to_oklab(c2)
+        let l: f32 = 0.0
+        let a: f32 = 0.0
+        let b: f32 = 0.0
+        if premul <= 0.0 {
+            l = ca.0 * w1 + cb.0 * w2
+            a = ca.1 * w1 + cb.1 * w2
+            b = ca.2 * w1 + cb.2 * w2
+        } else {
+            l = (ca.0 * a1 * w1 + cb.0 * a2 * w2) / premul
+            a = (ca.1 * a1 * w1 + cb.1 * a2 * w2) / premul
+            b = (ca.2 * a1 * w1 + cb.2 * a2 * w2) / premul
+        }
+        let (r, g, bl) = oklab_to_rgb(l, a, b)
+        return .Some(from_unit(r, g, bl, alpha))
+    }
+    let r1 = ((c1 >> 24u32) & 0xffu32).to_f32() / 255.0
+    let g1 = ((c1 >> 16u32) & 0xffu32).to_f32() / 255.0
+    let b1 = ((c1 >> 8u32) & 0xffu32).to_f32() / 255.0
+    let r2 = ((c2 >> 24u32) & 0xffu32).to_f32() / 255.0
+    let g2 = ((c2 >> 16u32) & 0xffu32).to_f32() / 255.0
+    let b2 = ((c2 >> 8u32) & 0xffu32).to_f32() / 255.0
+    if premul <= 0.0 {
+        return .Some(from_unit(r1 * w1 + r2 * w2, g1 * w1 + g2 * w2, b1 * w1 + b2 * w2, alpha))
+    }
+    let r = (r1 * a1 * w1 + r2 * a2 * w2) / premul
+    let g = (g1 * a1 * w1 + g2 * a2 * w2) / premul
+    let b = (b1 * a1 * w1 + b2 * a2 * w2) / premul
+    .Some(from_unit(r, g, b, alpha))
+}
+
+priv fn parse_mix_color(s: str) -> Option<(u32, Option<f32>)> {
+    let w = words(s)
+    if w.len() == 1 {
+        return .Some((parse_color_packed(w[0])?, .None))
+    }
+    if w.len() != 2 { return .None }
+    let a = w[0].clone()
+    let b = w[1].clone()
+    if a.ends_with("%") {
+        let p = css_number(a[0..a.len() - 1u64])?
+        if p < 0.0 || p > 100.0 { return .None }
+        return .Some((parse_color_packed(b)?, .Some(p / 100.0)))
+    }
+    if !b.ends_with("%") { return .None }
+    let p = css_number(b[0..b.len() - 1u64])?
+    if p < 0.0 || p > 100.0 { return .None }
+    .Some((parse_color_packed(a)?, .Some(p / 100.0)))
+}
+
+priv fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.040_45 {
+        c / 12.92
+    } else {
+        std.f32.pow((c + 0.055) / 1.055, 2.4)
+    }
+}
+
+priv fn rgba_to_oklab(c: u32) -> (f32, f32, f32) {
+    let r = srgb_to_linear((c >> 24u32).to_f32() / 255.0)
+    let g = srgb_to_linear(((c >> 16u32) & 0xffu32).to_f32() / 255.0)
+    let b = srgb_to_linear(((c >> 8u32) & 0xffu32).to_f32() / 255.0)
+    let l = std.f32.cbrt(0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b)
+    let m = std.f32.cbrt(0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b)
+    let s = std.f32.cbrt(0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b)
+    (
+        0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
+        1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
+        0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s,
+    )
+}
+
+/// Parses a CSS color to packed `0xRRGGBBAA`.
+pub fn parse_color_packed(raw: str) -> Option<u32> {
+    let s = raw.trim()
+    if s.len() == 0 { return .None }
+    if s.starts_with("#") { return parse_hex_color(s[1..]) }
+    if s.contains("(") {
+        if !s.ends_with(")") { return .None }
+        let open = s.find("(") catch { std.NotFound { .. } => return .None }
+        let name = s[0..open].trim().ascii_lower_str()
+        let args = s[open + 1u64..s.len() - 1u64].clone()
+        return match name {
+            "rgb" | "rgba" => parse_rgb(args)
+            "hsl" | "hsla" => parse_hsl(args)
+            "oklch" => parse_oklab(args, true)
+            "oklab" => parse_oklab(args, false)
+            "color-mix" => parse_color_mix(args)
+            _ => .None
+        }
+    }
+    let name = s.ascii_lower_str()
+    if name == "transparent" { return .Some(0u32) }
+    if name == "currentcolor" { return .None }
+    css_named_color(name)
+}
+
+/// A theme color name (palette, black/white/transparent).
+priv fn theme_color(theme: Theme, name: str) -> Option<u32> {
+    match name {
+        "black" => return .Some(0x0000_00ff)
+        "white" => return .Some(0xffff_ffff)
+        "transparent" => return .Some(0u32)
+        _ => {}
+    }
+    palette_color(name)
+}
+priv fn palette_color(name: str) -> Option<u32> {
+    let last = name.rfind("-") catch { std.NotFound { .. } => return .None }
+    let base = name[0..last].clone()
+    let shade_text = name[last + 1u64..].clone()
+    let shade = match shade_text {
+        "50" => 50u32
+        "100" => 100u32
+        "200" => 200u32
+        "300" => 300u32
+        "400" => 400u32
+        "500" => 500u32
+        "600" => 600u32
+        "700" => 700u32
+        "800" => 800u32
+        "900" => 900u32
+        "950" => 950u32
+        _ => return .None
+    }
+    let index = match shade {
+        50u32 => 0u64
+        100u32 => 1u64
+        200u32 => 2u64
+        300u32 => 3u64
+        400u32 => 4u64
+        500u32 => 5u64
+        600u32 => 6u64
+        700u32 => 7u64
+        800u32 => 8u64
+        900u32 => 9u64
+        950u32 => 10u64
+        _ => return .None
+    }
+    let shades: [u32; 11] = match base {
+        "red" => [0xfef2f2ff, 0xffe2e2ff, 0xffc9c9ff, 0xffa2a2ff, 0xff6467ff, 0xfb2c36ff, 0xe7000bff, 0xc10007ff, 0x9f0712ff, 0x82181aff, 0x460809ff]
+        "orange" => [0xfff7edff, 0xffedd4ff, 0xffd6a7ff, 0xffb86aff, 0xff8904ff, 0xff6900ff, 0xf54900ff, 0xca3500ff, 0x9f2d00ff, 0x7e2a0cff, 0x441306ff]
+        "amber" => [0xfffbebff, 0xfef3c6ff, 0xfee685ff, 0xffd230ff, 0xffb900ff, 0xfe9a00ff, 0xe17100ff, 0xbb4d00ff, 0x973c00ff, 0x7b3306ff, 0x461901ff]
+        "yellow" => [0xfefce8ff, 0xfef9c2ff, 0xfff085ff, 0xffdf20ff, 0xfdc700ff, 0xf0b100ff, 0xd08700ff, 0xa65f00ff, 0x894b00ff, 0x733e0aff, 0x432004ff]
+        "lime" => [0xf7fee7ff, 0xecfccaff, 0xd8f999ff, 0xbbf451ff, 0x9ae600ff, 0x7ccf00ff, 0x5ea500ff, 0x497d00ff, 0x3c6300ff, 0x35530eff, 0x192e03ff]
+        "green" => [0xf0fdf4ff, 0xdcfce7ff, 0xb9f8cfff, 0x7bf1a8ff, 0x05df72ff, 0x00c950ff, 0x00a63eff, 0x008236ff, 0x016630ff, 0x0d542bff, 0x032e15ff]
+        "emerald" => [0xecfdf5ff, 0xd0fae5ff, 0xa4f4cfff, 0x5ee9b5ff, 0x00d492ff, 0x00bc7dff, 0x009966ff, 0x007a55ff, 0x006045ff, 0x004f3bff, 0x002c22ff]
+        "teal" => [0xf0fdfaff, 0xcbfbf1ff, 0x96f7e4ff, 0x46ecd5ff, 0x00d5beff, 0x00bba7ff, 0x009689ff, 0x00786fff, 0x005f5aff, 0x0b4f4aff, 0x022f2eff]
+        "cyan" => [0xecfeffff, 0xcefafeff, 0xa2f4fdff, 0x53eafdff, 0x00d3f2ff, 0x00b8dbff, 0x0092b8ff, 0x007595ff, 0x005f78ff, 0x104e64ff, 0x053345ff]
+        "sky" => [0xf0f9ffff, 0xdff2feff, 0xb8e6feff, 0x74d4ffff, 0x00bcffff, 0x00a6f4ff, 0x0084d1ff, 0x0069a8ff, 0x00598aff, 0x024a70ff, 0x052f4aff]
+        "blue" => [0xeff6ffff, 0xdbeafeff, 0xbedbffff, 0x8ec5ffff, 0x51a2ffff, 0x2b7fffff, 0x155dfcff, 0x1447e6ff, 0x193cb8ff, 0x1c398eff, 0x162456ff]
+        "indigo" => [0xeef2ffff, 0xe0e7ffff, 0xc6d2ffff, 0xa3b3ffff, 0x7c86ffff, 0x615fffff, 0x4f39f6ff, 0x432dd7ff, 0x372aacff, 0x312c85ff, 0x1e1a4dff]
+        "violet" => [0xf5f3ffff, 0xede9feff, 0xddd6ffff, 0xc4b4ffff, 0xa684ffff, 0x8e51ffff, 0x7f22feff, 0x7008e7ff, 0x5d0ec0ff, 0x4d179aff, 0x2f0d68ff]
+        "purple" => [0xfaf5ffff, 0xf3e8ffff, 0xe9d4ffff, 0xdab2ffff, 0xc27affff, 0xad46ffff, 0x9810faff, 0x8200dbff, 0x6e11b0ff, 0x59168bff, 0x3c0366ff]
+        "fuchsia" => [0xfdf4ffff, 0xfae8ffff, 0xf6cfffff, 0xf4a8ffff, 0xed6affff, 0xe12afbff, 0xc800deff, 0xa800b7ff, 0x8a0194ff, 0x721378ff, 0x4b004fff]
+        "pink" => [0xfdf2f8ff, 0xfce7f3ff, 0xfccee8ff, 0xfda5d5ff, 0xfb64b6ff, 0xf6339aff, 0xe60076ff, 0xc6005cff, 0xa3004cff, 0x861043ff, 0x510424ff]
+        "rose" => [0xfff1f2ff, 0xffe4e6ff, 0xffccd3ff, 0xffa1adff, 0xff637eff, 0xff2056ff, 0xec003fff, 0xc70036ff, 0xa50036ff, 0x8b0836ff, 0x4d0218ff]
+        "slate" => [0xf8fafcff, 0xf1f5f9ff, 0xe2e8f0ff, 0xcad5e2ff, 0x90a1b9ff, 0x62748eff, 0x45556cff, 0x314158ff, 0x1d293dff, 0x0f172bff, 0x020618ff]
+        "gray" => [0xf9fafbff, 0xf3f4f6ff, 0xe5e7ebff, 0xd1d5dcff, 0x99a1afff, 0x6a7282ff, 0x4a5565ff, 0x364153ff, 0x1e2939ff, 0x101828ff, 0x030712ff]
+        "zinc" => [0xfafafaff, 0xf4f4f5ff, 0xe4e4e7ff, 0xd4d4d8ff, 0x9f9fa9ff, 0x71717bff, 0x52525cff, 0x3f3f46ff, 0x27272aff, 0x18181bff, 0x09090bff]
+        "neutral" => [0xfafafaff, 0xf5f5f5ff, 0xe5e5e5ff, 0xd4d4d4ff, 0xa1a1a1ff, 0x737373ff, 0x525252ff, 0x404040ff, 0x262626ff, 0x171717ff, 0x0a0a0aff]
+        "stone" => [0xfafaf9ff, 0xf5f5f4ff, 0xe7e5e4ff, 0xd6d3d1ff, 0xa6a09bff, 0x79716bff, 0x57534dff, 0x44403bff, 0x292524ff, 0x1c1917ff, 0x0c0a09ff]
+        "mauve" => [0xfafafaff, 0xf3f1f3ff, 0xe7e4e7ff, 0xd7d0d7ff, 0xa89ea9ff, 0x79697bff, 0x594c5bff, 0x463947ff, 0x2a212cff, 0x1d161eff, 0x0c090cff]
+        "olive" => [0xfbfbf9ff, 0xf4f4f0ff, 0xe8e8e3ff, 0xd8d8d0ff, 0xabab9cff, 0x7c7c67ff, 0x5b5b4bff, 0x474739ff, 0x2b2b22ff, 0x1d1d16ff, 0x0c0c09ff]
+        "mist" => [0xf9fbfbff, 0xf1f3f3ff, 0xe3e7e8ff, 0xd0d6d8ff, 0x9ca8abff, 0x67787cff, 0x4b585bff, 0x394447ff, 0x22292bff, 0x161b1dff, 0x090b0cff]
+        "taupe" => [0xfbfaf9ff, 0xf3f1f1ff, 0xe8e4e3ff, 0xd8d2d0ff, 0xaba09cff, 0x7c6d67ff, 0x5b4f4bff, 0x473c39ff, 0x2b2422ff, 0x1d1816ff, 0x0c0a09ff]
+        _ => return .None
+    }
+    .Some(shades[index])
+}
+priv fn css_named_color(name: str) -> Option<u32> {
+    let color: u32 = match name {
+        "aliceblue" => 0xf0f8ffff
+        "antiquewhite" => 0xfaebd7ff
+        "aqua" => 0x00ffffff
+        "aquamarine" => 0x7fffd4ff
+        "azure" => 0xf0ffffff
+        "beige" => 0xf5f5dcff
+        "bisque" => 0xffe4c4ff
+        "black" => 0x000000ff
+        "blanchedalmond" => 0xffebcdff
+        "blue" => 0x0000ffff
+        "blueviolet" => 0x8a2be2ff
+        "brown" => 0xa52a2aff
+        "burlywood" => 0xdeb887ff
+        "cadetblue" => 0x5f9ea0ff
+        "chartreuse" => 0x7fff00ff
+        "chocolate" => 0xd2691eff
+        "coral" => 0xff7f50ff
+        "cornflowerblue" => 0x6495edff
+        "cornsilk" => 0xfff8dcff
+        "crimson" => 0xdc143cff
+        "cyan" => 0x00ffffff
+        "darkblue" => 0x00008bff
+        "darkcyan" => 0x008b8bff
+        "darkgoldenrod" => 0xb8860bff
+        "darkgray" => 0xa9a9a9ff
+        "darkgreen" => 0x006400ff
+        "darkgrey" => 0xa9a9a9ff
+        "darkkhaki" => 0xbdb76bff
+        "darkmagenta" => 0x8b008bff
+        "darkolivegreen" => 0x556b2fff
+        "darkorange" => 0xff8c00ff
+        "darkorchid" => 0x9932ccff
+        "darkred" => 0x8b0000ff
+        "darksalmon" => 0xe9967aff
+        "darkseagreen" => 0x8fbc8fff
+        "darkslateblue" => 0x483d8bff
+        "darkslategray" => 0x2f4f4fff
+        "darkslategrey" => 0x2f4f4fff
+        "darkturquoise" => 0x00ced1ff
+        "darkviolet" => 0x9400d3ff
+        "deeppink" => 0xff1493ff
+        "deepskyblue" => 0x00bfffff
+        "dimgray" => 0x696969ff
+        "dimgrey" => 0x696969ff
+        "dodgerblue" => 0x1e90ffff
+        "firebrick" => 0xb22222ff
+        "floralwhite" => 0xfffaf0ff
+        "forestgreen" => 0x228b22ff
+        "fuchsia" => 0xff00ffff
+        "gainsboro" => 0xdcdcdcff
+        "ghostwhite" => 0xf8f8ffff
+        "gold" => 0xffd700ff
+        "goldenrod" => 0xdaa520ff
+        "gray" => 0x808080ff
+        "green" => 0x008000ff
+        "greenyellow" => 0xadff2fff
+        "grey" => 0x808080ff
+        "honeydew" => 0xf0fff0ff
+        "hotpink" => 0xff69b4ff
+        "indianred" => 0xcd5c5cff
+        "indigo" => 0x4b0082ff
+        "ivory" => 0xfffff0ff
+        "khaki" => 0xf0e68cff
+        "lavender" => 0xe6e6faff
+        "lavenderblush" => 0xfff0f5ff
+        "lawngreen" => 0x7cfc00ff
+        "lemonchiffon" => 0xfffacdff
+        "lightblue" => 0xadd8e6ff
+        "lightcoral" => 0xf08080ff
+        "lightcyan" => 0xe0ffffff
+        "lightgoldenrodyellow" => 0xfafad2ff
+        "lightgray" => 0xd3d3d3ff
+        "lightgreen" => 0x90ee90ff
+        "lightgrey" => 0xd3d3d3ff
+        "lightpink" => 0xffb6c1ff
+        "lightsalmon" => 0xffa07aff
+        "lightseagreen" => 0x20b2aaff
+        "lightskyblue" => 0x87cefaff
+        "lightslategray" => 0x778899ff
+        "lightslategrey" => 0x778899ff
+        "lightsteelblue" => 0xb0c4deff
+        "lightyellow" => 0xffffe0ff
+        "lime" => 0x00ff00ff
+        "limegreen" => 0x32cd32ff
+        "linen" => 0xfaf0e6ff
+        "magenta" => 0xff00ffff
+        "maroon" => 0x800000ff
+        "mediumaquamarine" => 0x66cdaaff
+        "mediumblue" => 0x0000cdff
+        "mediumorchid" => 0xba55d3ff
+        "mediumpurple" => 0x9370dbff
+        "mediumseagreen" => 0x3cb371ff
+        "mediumslateblue" => 0x7b68eeff
+        "mediumspringgreen" => 0x00fa9aff
+        "mediumturquoise" => 0x48d1ccff
+        "mediumvioletred" => 0xc71585ff
+        "midnightblue" => 0x191970ff
+        "mintcream" => 0xf5fffaff
+        "mistyrose" => 0xffe4e1ff
+        "moccasin" => 0xffe4b5ff
+        "navajowhite" => 0xffdeadff
+        "navy" => 0x000080ff
+        "oldlace" => 0xfdf5e6ff
+        "olive" => 0x808000ff
+        "olivedrab" => 0x6b8e23ff
+        "orange" => 0xffa500ff
+        "orangered" => 0xff4500ff
+        "orchid" => 0xda70d6ff
+        "palegoldenrod" => 0xeee8aaff
+        "palegreen" => 0x98fb98ff
+        "paleturquoise" => 0xafeeeeff
+        "palevioletred" => 0xdb7093ff
+        "papayawhip" => 0xffefd5ff
+        "peachpuff" => 0xffdab9ff
+        "peru" => 0xcd853fff
+        "pink" => 0xffc0cbff
+        "plum" => 0xdda0ddff
+        "powderblue" => 0xb0e0e6ff
+        "purple" => 0x800080ff
+        "rebeccapurple" => 0x663399ff
+        "red" => 0xff0000ff
+        "rosybrown" => 0xbc8f8fff
+        "royalblue" => 0x4169e1ff
+        "saddlebrown" => 0x8b4513ff
+        "salmon" => 0xfa8072ff
+        "sandybrown" => 0xf4a460ff
+        "seagreen" => 0x2e8b57ff
+        "seashell" => 0xfff5eeff
+        "sienna" => 0xa0522dff
+        "silver" => 0xc0c0c0ff
+        "skyblue" => 0x87ceebff
+        "slateblue" => 0x6a5acdff
+        "slategray" => 0x708090ff
+        "slategrey" => 0x708090ff
+        "snow" => 0xfffafaff
+        "springgreen" => 0x00ff7fff
+        "steelblue" => 0x4682b4ff
+        "tan" => 0xd2b48cff
+        "teal" => 0x008080ff
+        "thistle" => 0xd8bfd8ff
+        "tomato" => 0xff6347ff
+        "turquoise" => 0x40e0d0ff
+        "violet" => 0xee82eeff
+        "wheat" => 0xf5deb3ff
+        "white" => 0xffffffff
+        "whitesmoke" => 0xf5f5f5ff
+        "yellow" => 0xffff00ff
+        "yellowgreen" => 0x9acd32ff
+        _ => return .None
+    }
+    .Some(color)
+}
+
+// --- Arbitrary values and CSS lengths --------------------------------------
+
+/// `[...]` contents with `_` as spaces and `\_` as a literal underscore.
+pub fn arbitrary(v: str) -> Option<str> {
+    if !v.starts_with("[") || !v.ends_with("]") || v.len() < 3u64 { return .None }
+    let inner = v[1u64..v.len() - 1u64].clone()
+    if inner.len() == 0 { return .None }
+    let out = ""
+    let escaped = false
+    for c in inner.chars() {
+        if escaped {
+            if c != '_' { out.push_byte('\\') }
+            std.text.push_scalar(mut out, c)
+            escaped = false
+        } else if c == '\\' {
+            escaped = true
+        } else if c == '_' {
+            out.push_byte(' ')
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    if escaped { out.push_byte('\\') }
+    .Some(out)
+}
+
+/// An arbitrary value's type hint and value (`[length:2px]` -> `2px`).
+priv fn hint(a: str) -> (Option<str>, str) {
+    let colon = a.find(":") catch { std.NotFound { .. } => return (.None, a.clone()) }
+    if colon == 0u64 { return (.None, a.clone()) }
+    let h = a[0..colon].clone()
+    let bytes: [u8] = h
+    for b in bytes {
+        if !(std.text.is_ascii_lower(b) || b == '-') {
+            return (.None, a.clone())
+        }
+    }
+    (.Some(h), a[colon + 1u64..].clone())
+}
+
+/// The value without its type hint.
+priv fn unhinted(a: str) -> str {
+    let (_, v) = hint(a)
+    v
+}
+
+/// `v` after `name:` when it starts with that hint.
+priv fn arbitrary_hinted(v: str, name: str) -> Option<str> {
+    if !v.starts_with(name) { return .None }
+    let tail = v[name.len()..].clone()
+    if !tail.starts_with(":") { return .None }
+    .Some(tail[1u64..].clone())
+}
+
+/// Splits a bracketed value and optional `/modifier`, rejecting trailing text.
+priv fn bracketed_with_modifier(v: str) -> Option<(str, Option<str>)> {
+    if !v.starts_with("[") { return .None }
+    let end = v.find("]") catch { std.NotFound { .. } => return .None }
+    let base = v[0..end + 1u64].clone()
+    let rest = v[end + 1u64..].clone()
+    if rest.len() == 0 { return .Some((base, .None)) }
+    if !rest.starts_with("/") || rest.len() <= 1u64 { return .None }
+    .Some((base, .Some(rest[1u64..].clone())))
+}
+
+/// Number text as Tailwind accepts it: non-negative, digits with one dot.
+priv fn num(v: str) -> Option<f32> {
+    if v.len() == 0 { return .None }
+    let bytes: [u8] = v
+    let dots: u64 = 0
+    let digits: u64 = 0
+    for b in bytes {
+        if b == '.' {
+            dots += 1u64
+            if dots > 1u64 { return .None }
+        } else if b >= '0' && b <= '9' {
+            digits += 1u64
+        } else {
+            return .None
+        }
+    }
+    if digits == 0 || bytes[0] == '.' || bytes[bytes.len() - 1u64] == '.' { return .None }
+    let n = css_number(v)?
+    if n < 0.0 { return .None }
+    .Some(n)
+}
+
+priv fn int(v: str) -> Option<f32> {
+    let n = num(v)?
+    if std.f32.floor(n) == n { .Some(n) } else { .None }
+}
+
+priv fn arbitrary_num(v: str) -> Option<f32> {
+    let n = css_number(v)?
+    if n < 0.0 { return .None }
+    .Some(n)
+}
+
+/// A spacing step count (`4`, `1.5`; quarter steps, as Tailwind v4).
+priv fn steps(v: str) -> Option<f32> {
+    let n = num(v)?
+    let quarter = n * 4.0
+    if std.f32.floor(quarter) == quarter { .Some(n) } else { .None }
+}
+
+/// `a/b` as a fraction.
+priv fn fraction(v: str) -> Option<f32> {
+    let slash = v.find("/") catch { std.NotFound { .. } => return .None }
+    let a = int(v[0..slash].clone())?
+    let b = int(v[slash + 1u64..].clone())?
+    if b <= 0.0 { return .None }
+    .Some(a / b)
+}
+
+priv fn arbitrary_ratio(v: str) -> Option<f32> {
+    let slash = v.find("/") catch { std.NotFound { .. } => return .None }
+    let a = css_number(v[0..slash].trim())?
+    let b = css_number(v[slash + 1u64..].trim())?
+    if a <= 0.0 || b <= 0.0 { return .None }
+    let r = a / b
+    if std.f32.is_finite(r) && r > 0.0 { .Some(r) } else { .None }
+}
+
+/// A CSS length in points, honoring `theme.rem`.
+priv fn theme_length(theme: Theme, value: str) -> Option<f32> {
+    let s = value.trim()
+    if s.ends_with("rem") && s.len() > 3u64 {
+        let n = css_number(s[0..s.len() - 3u64].clone())? * theme.rem
+        if std.f32.is_finite(n) { return .Some(n) }
+        return .None
+    }
+    css_length(theme, s)
+}
+
+/// A literal class length: arbitrary lengths with units, or zero.
+priv fn class_length_literal(theme: Theme, value: str) -> Option<f32> {
+    let s = value.trim()
+    match css_number(s) {
+        .Some(n) if n != 0.0 => return .None
+        _ => {}
+    }
+    theme_length(theme, s)
+}
+
+/// A class length, including a restricted `calc()`.
+priv fn class_length(theme: Theme, value: str) -> Option<f32> {
+    let s = value.trim()
+    if !s.starts_with("calc(") || !s.ends_with(")") {
+        return class_length_literal(theme, s)
+    }
+    let inner = s[5u64..s.len() - 1u64].clone()
+    if inner.contains("(") || inner.contains(")") { return .None }
+    let tokens: Vec<str> = []
+    let bytes: [u8] = inner
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            i += 1u64
+            continue
+        }
+        if b == '+' || b == '-' || b == '*' || b == '/' {
+            tokens.push(inner[i..i + 1u64].clone())
+            i += 1u64
+            continue
+        }
+        let start = i
+        while i < bytes.len() {
+            let c = bytes[i]
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r'
+                || c == '+' || c == '-' || c == '*' || c == '/' {
+                break
+            }
+            i += 1u64
+        }
+        tokens.push(inner[start..i].clone())
+    }
+    if tokens.len() == 0 { return .None }
+    let first = tokens[0].clone()
+    let acc: f32 = 0.0
+    let is_len: bool = false
+    match class_length_literal(theme, first) {
+        .Some(l) => {
+            acc = l
+            is_len = true
+        }
+        .None => {
+            acc = css_number(first)?
+            is_len = false
+        }
+    }
+    if tokens.len() == 1 {
+        if is_len { return .Some(acc) }
+        return .None
+    }
+    let op = tokens[1].clone()
+    if op == "+" || op == "-" {
+        if !is_len || tokens.len() != 3u64 { return .None }
+        let rhs = class_length_literal(theme, tokens[2].clone())?
+        let out = if op == "+" { acc + rhs } else { acc - rhs }
+        if !std.f32.is_finite(out) { return .None }
+        return .Some(out)
+    }
+    if op != "*" && op != "/" { return .None }
+    // length * number, number * length, or length / number, with optional
+    // further * / number factors.
+    let val = acc
+    let len = is_len
+    let pos: u64 = 1
+    while pos + 1u64 < tokens.len() {
+        let o = tokens[pos].clone()
+        let raw = tokens[pos + 1u64].clone()
+        if o != "*" && o != "/" { return .None }
+        match class_length_literal(theme, raw) {
+            .Some(l) => {
+                if o == "/" || len { return .None }
+                val = l
+                len = true
+            }
+            .None => {
+                let n = css_number(raw)?
+                if o == "/" && n == 0.0 { return .None }
+                val = if o == "*" { val * n } else { val / n }
+            }
+        }
+        if !std.f32.is_finite(val) { return .None }
+        pos += 2u64
+    }
+    if pos != tokens.len() || !len { return .None }
+    if val == 0.0 { return .Some(0.0) }
+    .Some(val)
+}
+
+/// Rejects a negative length for utilities whose CSS property cannot be negative.
+priv fn non_negative_len(l: LengthVal) -> Option<LengthVal> {
+    match l {
+        .Points(n) => {
+            if n < 0.0 { .None } else { .Some(.Points(n)) }
+        }
+        .Percent(p) => {
+            if p < 0.0 { .None } else { .Some(.Percent(p)) }
+        }
+        .Auto => .Some(.Auto),
+    }
+}
+
+/// A spacing-like length: steps, `px`, fractions, `full`, `auto` or arbitrary.
+priv fn length_value(theme: Theme, v: str, neg: bool, auto: bool) -> Option<LengthVal> {
+    let sign: f32 = if neg { -1.0 } else { 1.0 }
+    match steps(v) {
+        .Some(n) => return .Some(.Points(sign * n * theme.spacing))
+        .None => {}
+    }
+    if v == "px" { return .Some(.Points(sign)) }
+    if v == "0" { return .Some(.Points(0.0)) }
+    if v == "full" { return .Some(.Percent(sign * 100.0)) }
+    if v.contains("/") && !v.starts_with("[") {
+        let f = fraction(v)?
+        return .Some(.Percent(sign * f * 100.0))
+    }
+    if v == "auto" && auto && !neg { return .Some(.Auto) }
+    let a0 = arbitrary(v)?
+    let a = match arbitrary_hinted(a0, "length") {
+        .Some(x) => x
+        .None => a0
+    }
+    if a.ends_with("%") {
+        let n = css_number(a[0..a.len() - 1u64])?
+        return .Some(.Percent(sign * n))
+    }
+    let l = class_length(theme, a)?
+    .Some(.Points(sign * l))
+}
+
+/// A spacing length: no fractions or `full` (padding, margin, gaps).
+priv fn spacing_value(theme: Theme, v: str, neg: bool, auto: bool) -> Option<LengthVal> {
+    if v == "full" || (v.contains("/") && !v.starts_with("[")) { return .None }
+    let l = length_value(theme, v, neg, auto)?
+    if auto { .Some(l) } else { non_negative_len(l) }
+}
+
+/// Converts a length to a style value (`Number` points, `Text` percentage/auto).
+priv fn length_to_value(l: LengthVal) -> Value {
+    match l {
+        .Points(n) => .Number(n)
+        .Percent(p) => {
+            let out = fmt_f32(p)
+            out.push_byte('%')
+            .Text(out)
+        }
+        .Auto => .Text("auto")
+    }
+}
+
+/// Replaces a color's alpha by rounding `alpha * factor`.
+priv fn color_with_alpha(c: u32, factor: f32) -> u32 {
+    let a = std.f32.round((c & 0xffu32).to_f32() * std.f32.clamp(factor, 0.0, 1.0)).to_u32()
+    (c & 0xffff_ff00u32) | a
+}
+
+/// A percentage or arbitrary alpha modifier (`/50`, `/[0.5]`, `/[50%]`).
+priv fn alpha_modifier(m: str) -> Option<f32> {
+    match arbitrary(m) {
+        .Some(a) => css_amount(a),
+        .None => .Some(num(m)? / 100.0)
+    }
+}
+
+/// A color with optional `/alpha` modifier, and whether its alpha was explicit.
+priv fn color_value(theme: Theme, v: str) -> Option<(u32, bool)> {
+    if v.starts_with("[") {
+        let (base, modifier) = bracketed_with_modifier(v)?
+        return color_value_base(theme, base, modifier)
+    }
+    let slash = rfind_opt(v, "/")
+    match slash {
+        .Some(i) => {
+            let base = v[0..i].clone()
+            let m = v[i + 1u64..].clone()
+            color_value_base(theme, base, .Some(m))
+        }
+        .None => color_value_base(theme, v, .None)
+    }
+}
+
+priv fn color_value_base(theme: Theme, base: str, modifier: Option<str>) -> Option<(u32, bool)> {
+    let c: u32 = 0u32
+    let own_alpha: bool = false
+    if base.starts_with("[") {
+        let a0 = arbitrary(base)?
+        let a = match arbitrary_hinted(a0, "color") {
+            .Some(x) => x
+            .None => a0
+        }
+        c = parse_color_packed(a)?
+        own_alpha = (c & 0xffu32) != 255u32
+    } else {
+        c = theme_color(theme, base)?
+        own_alpha = false
+    }
+    match modifier {
+        .None => .Some((c, own_alpha))
+        .Some(m) => {
+            let a = alpha_modifier(m)?
+            .Some((color_with_alpha(c, a), true))
+        }
+    }
+}
+
+/// `current`, `current/50`, `[currentColor]` or `[currentColor]/50`.
+priv fn current_value(v: str) -> Option<f32> {
+    if v.starts_with("[") {
+        let (base, modifier) = bracketed_with_modifier(v)?
+        let a0 = arbitrary(base)?
+        let a = match arbitrary_hinted(a0, "color") {
+            .Some(x) => x
+            .None => a0
+        }
+        if !std.text.eq_ignore_ascii_case(a, "currentcolor") { return .None }
+        return match modifier {
+            .None => .Some(1.0)
+            .Some(m) => alpha_modifier(m)
+        }
+    }
+    let slash = find_opt(v, "/")
+    match slash {
+        .None => {
+            if v == "current" { .Some(1.0) } else { .None }
+        }
+        .Some(i) => {
+            let base = v[0..i].clone()
+            if base != "current" { return .None }
+            alpha_modifier(v[i + 1u64..].clone())
+        }
+    }
+}
+
+// --- Theme scales -----------------------------------------------------------
+
+priv fn breakpoint(name: str) -> Option<(f32, bool)> {
+    match name {
+        "sm" => .Some((40.0 * 16.0, true))
+        "md" => .Some((48.0 * 16.0, true))
+        "lg" => .Some((64.0 * 16.0, true))
+        "xl" => .Some((80.0 * 16.0, true))
+        "2xl" => .Some((96.0 * 16.0, true))
+        _ => .None
+    }
+}
+
+priv fn container_size(name: str) -> Option<f32> {
+    let rem: f32 = 16.0
+    match name {
+        "3xs" => .Some(16.0 * rem)
+        "2xs" => .Some(18.0 * rem)
+        "xs" => .Some(20.0 * rem)
+        "sm" => .Some(24.0 * rem)
+        "md" => .Some(28.0 * rem)
+        "lg" => .Some(32.0 * rem)
+        "xl" => .Some(36.0 * rem)
+        "2xl" => .Some(42.0 * rem)
+        "3xl" => .Some(48.0 * rem)
+        "4xl" => .Some(56.0 * rem)
+        "5xl" => .Some(64.0 * rem)
+        "6xl" => .Some(72.0 * rem)
+        "7xl" => .Some(80.0 * rem)
+        _ => .None
+    }
+}
+
+priv fn text_size(name: str) -> Option<(f32, Option<f32>)> {
+    let rem: f32 = 16.0
+    match name {
+        "xs" => .Some((0.75 * rem, .Some(1.0 / 0.75)))
+        "sm" => .Some((0.875 * rem, .Some(1.25 / 0.875)))
+        "base" => .Some((rem, .Some(1.5)))
+        "lg" => .Some((1.125 * rem, .Some(1.75 / 1.125)))
+        "xl" => .Some((1.25 * rem, .Some(1.75 / 1.25)))
+        "2xl" => .Some((1.5 * rem, .Some(2.0 / 1.5)))
+        "3xl" => .Some((1.875 * rem, .Some(2.25 / 1.875)))
+        "4xl" => .Some((2.25 * rem, .Some(2.5 / 2.25)))
+        "5xl" => .Some((3.0 * rem, .Some(1.0)))
+        "6xl" => .Some((3.75 * rem, .Some(1.0)))
+        "7xl" => .Some((4.5 * rem, .Some(1.0)))
+        "8xl" => .Some((6.0 * rem, .Some(1.0)))
+        "9xl" => .Some((8.0 * rem, .Some(1.0)))
+        _ => .None
+    }
+}
+
+priv fn font_weight(name: str) -> Option<f32> {
+    match name {
+        "thin" => .Some(100.0)
+        "extralight" => .Some(200.0)
+        "light" => .Some(300.0)
+        "normal" => .Some(400.0)
+        "medium" => .Some(500.0)
+        "semibold" => .Some(600.0)
+        "bold" => .Some(700.0)
+        "extrabold" => .Some(800.0)
+        "black" => .Some(900.0)
+        _ => .None
+    }
+}
+
+priv fn leading_value(name: str) -> Option<f32> {
+    match name {
+        "none" => .Some(1.0)
+        "tight" => .Some(1.25)
+        "snug" => .Some(1.375)
+        "normal" => .Some(1.5)
+        "relaxed" => .Some(1.625)
+        "loose" => .Some(2.0)
+        _ => .None
+    }
+}
+
+priv fn radius_value(name: str) -> Option<f32> {
+    let rem: f32 = 16.0
+    match name {
+        "xs" => .Some(0.125 * rem)
+        "sm" => .Some(0.25 * rem)
+        "md" => .Some(0.375 * rem)
+        "lg" => .Some(0.5 * rem)
+        "xl" => .Some(0.75 * rem)
+        "2xl" => .Some(rem)
+        "3xl" => .Some(1.5 * rem)
+        "4xl" => .Some(2.0 * rem)
+        _ => .None
+    }
+}
+
+priv fn aspect_value(name: str) -> Option<f32> {
+    match name {
+        "square" => .Some(1.0)
+        "video" => .Some(16.0 / 9.0)
+        _ => .None
+    }
+}
+
+// --- Declarations and supported properties ---------------------------------
+
+priv fn set(key: str, value: Value) -> Decl {
+    .Set(key.clone(), value.clone())
+}
+
+priv fn set_num(key: str, n: f32) -> Decl {
+    .Set(key.clone(), .Number(n))
+}
+
+priv fn set_text(key: str, s: str) -> Decl {
+    .Set(key.clone(), .Text(s.clone()))
+}
+
+priv fn set_color(key: str, c: u32) -> Decl {
+    .Set(key.clone(), .Color(c))
+}
+
+priv fn logical(a: str, av: Value, b: str, bv: Value) -> Decl {
+    .Logical(a.clone(), av.clone(), b.clone(), bv.clone())
+}
+
+priv fn one(d: Decl) -> Vec<Decl> {
+    let out: Vec<Decl> = []
+    out.push(d.clone())
+    out
+}
+
+priv fn key_supported(key: str) -> bool {
+    match key {
+        "display" | "flexDirection" | "flexWrap" | "position" | "alignItems"
+        | "alignSelf" | "justifyContent" | "flexGrow" | "flexShrink" | "flexBasis"
+        | "width" | "height" | "minWidth" | "minHeight" | "maxWidth" | "maxHeight"
+        | "aspectRatio" | "top" | "right" | "bottom" | "left"
+        | "margin" | "marginHorizontal" | "marginVertical" | "marginTop"
+        | "marginRight" | "marginBottom" | "marginLeft"
+        | "padding" | "paddingHorizontal" | "paddingVertical" | "paddingTop"
+        | "paddingRight" | "paddingBottom" | "paddingLeft"
+        | "gap" | "rowGap" | "columnGap"
+        | "fontSize" | "fontWeight" | "color" | "lineHeight" | "letterSpacing"
+        | "fontStyle" | "textAlign"
+        | "backgroundColor" | "borderRadius" | "borderWidth" | "borderColor"
+        | "opacity" | "overflow" | "zIndex" => true
+        _ => false
+    }
+}
+
+priv fn decl_supported(d: Decl) -> bool {
+    match d {
+        .Set(k, _) | .Default(k, _) | .CurrentColor(k) | .SetCurrentColor(k, _)
+        | .Ch(k, _) | .Screen(k, _, _) => key_supported(k),
+        .Logical(a, _, b, _) => key_supported(a) && key_supported(b),
+    }
+}
+
+/// Rejects the whole utility when any declaration is not representable by the
+/// Blood style decoder (never applies a partial utility).
+priv fn supported(decls: Vec<Decl>) -> Option<Vec<Decl>> {
+    for d in decls {
+        if !decl_supported(d) { return .None }
+    }
+    .Some(decls.clone())
+}
+
+/// Whether a utility name is supported by this pipeline (and the Blood style
+/// decoder). Variants and `!` are not part of `utility`.
+pub fn utility_supported(utility: str) -> bool {
+    let theme = Theme.new()
+    let u = utility.trim()
+    let u2: str = u.clone()
+    if u.starts_with("!") {
+        u2 = u[1u64..].clone()
+    } else if u.ends_with("!") {
+        u2 = u[0..u.len() - 1u64].clone()
+    } else {
+        u2 = u.clone()
+    }
+    if ignored(u2) { return true }
+    match parse_utility(theme, u2) {
+        .Some(decls) => match supported(decls) {
+            .Some(_) => true
+            .None => false
+        }
+        .None => false
+    }
+}
+
+// --- Utility parsing --------------------------------------------------------
+
+/// Utilities accepted and ignored: rendering hints or what every native view
+/// already is.
+pub fn ignored(utility: str) -> bool {
+    match utility {
+        "isolation-auto" | "appearance-none" | "appearance-auto"
+        | "will-change-auto" | "will-change-scroll" | "will-change-contents"
+        | "will-change-transform" => true,
+        _ => utility.starts_with("will-change-[") && utility.ends_with("]")
+            && utility.len() > 14u64,
+    }
+}
+
+/// One utility (without variants) as declarations, `None` when unknown or
+/// unsupported.
+priv fn parse_utility(theme: Theme, utility: str) -> Option<Vec<Decl>> {
+    match keyword(theme, utility) {
+        .Some(d) => return .Some(d)
+        .None => {}
+    }
+    let neg = utility.starts_with("-")
+    let u = if neg { utility[1u64..].clone() } else { utility.clone() }
+    if neg && !negative_allowed(u) { return .None }
+    match prefixed(theme, u, neg) {
+        .Some(d) => return .Some(d)
+        .None => {}
+    }
+    if !neg {
+        match bare(theme, u) {
+            .Some(d) => return .Some(d)
+            .None => {}
+        }
+    }
+    .None
+}
+
+/// Prefixes CSS/Tailwind allow a leading `-` on, among the supported set.
+priv fn negative_allowed(u: str) -> bool {
+    match find_opt(u, "-") {
+        .Some(i) => {
+            let p = u[0..i].clone()
+            match p {
+                "mx" | "my" | "mt" | "mr" | "mb" | "ml" | "ms" | "me" | "m"
+                | "inset-s" | "inset-e" | "inset-x" | "inset-y" | "inset"
+                | "top" | "right" | "bottom" | "left" | "start" | "end" | "z" => true,
+                _ => false,
+            }
+        }
+        .None => false,
+    }
+}
+
+/// `u` after `prefix-`, when present.
+priv fn prefixed_rest(u: str, prefix: str) -> Option<str> {
+    if !u.starts_with(prefix) { return .None }
+    let tail = u[prefix.len()..].clone()
+    if !tail.starts_with("-") || tail.len() <= 1u64 { return .None }
+    .Some(tail[1u64..].clone())
+}
+
+/// Keyword utilities (no value), each mapping to the generated CSS's NSH
+/// equivalent.
+priv fn keyword(theme: Theme, u: str) -> Option<Vec<Decl>> {
+    if u == "flex" || u == "inline-flex" {
+        let out: Vec<Decl> = []
+        out.push(set_text("display", "flex"))
+        out.push(.Default("flexDirection", .Text("row")))
+        return .Some(out)
+    }
+    if u == "grid" || u == "inline-grid" { return .Some(one(set_text("display", "grid"))) }
+    if u == "hidden" { return .Some(one(set_text("display", "none"))) }
+    if u == "relative" || u == "absolute" || u == "sticky" {
+        return .Some(one(set_text("position", u)))
+    }
+    if u == "flex-row" { return .Some(one(set_text("flexDirection", "row"))) }
+    if u == "flex-row-reverse" { return .Some(one(set_text("flexDirection", "row-reverse"))) }
+    if u == "flex-col" { return .Some(one(set_text("flexDirection", "column"))) }
+    if u == "flex-col-reverse" { return .Some(one(set_text("flexDirection", "column-reverse"))) }
+    if u == "flex-wrap" { return .Some(one(set_text("flexWrap", "wrap"))) }
+    if u == "flex-wrap-reverse" { return .Some(one(set_text("flexWrap", "wrap-reverse"))) }
+    if u == "flex-nowrap" { return .Some(one(set_text("flexWrap", "nowrap"))) }
+    if u == "flex-1" {
+        let out: Vec<Decl> = []
+        out.push(set_num("flexGrow", 1.0))
+        out.push(set_num("flexShrink", 1.0))
+        out.push(set_num("flexBasis", 0.0))
+        return .Some(out)
+    }
+    if u == "flex-auto" {
+        let out: Vec<Decl> = []
+        out.push(set_num("flexGrow", 1.0))
+        out.push(set_num("flexShrink", 1.0))
+        out.push(set_text("flexBasis", "auto"))
+        return .Some(out)
+    }
+    if u == "flex-initial" {
+        let out: Vec<Decl> = []
+        out.push(set_num("flexGrow", 0.0))
+        out.push(set_num("flexShrink", 1.0))
+        out.push(set_text("flexBasis", "auto"))
+        return .Some(out)
+    }
+    if u == "flex-none" {
+        let out: Vec<Decl> = []
+        out.push(set_num("flexGrow", 0.0))
+        out.push(set_num("flexShrink", 0.0))
+        out.push(set_text("flexBasis", "auto"))
+        return .Some(out)
+    }
+    if u == "grow" { return .Some(one(set_num("flexGrow", 1.0))) }
+    if u == "shrink" { return .Some(one(set_num("flexShrink", 1.0))) }
+    if u == "justify-start" { return .Some(one(set_text("justifyContent", "flex-start"))) }
+    if u == "justify-end" { return .Some(one(set_text("justifyContent", "flex-end"))) }
+    if u == "justify-center" { return .Some(one(set_text("justifyContent", "center"))) }
+    if u == "justify-between" { return .Some(one(set_text("justifyContent", "space-between"))) }
+    if u == "justify-around" { return .Some(one(set_text("justifyContent", "space-around"))) }
+    if u == "justify-evenly" { return .Some(one(set_text("justifyContent", "space-evenly"))) }
+    if u == "items-start" { return .Some(one(set_text("alignItems", "flex-start"))) }
+    if u == "items-end" { return .Some(one(set_text("alignItems", "flex-end"))) }
+    if u == "items-center" { return .Some(one(set_text("alignItems", "center"))) }
+    if u == "items-baseline" { return .Some(one(set_text("alignItems", "baseline"))) }
+    if u == "items-stretch" { return .Some(one(set_text("alignItems", "stretch"))) }
+    if u == "self-auto" { return .Some(one(set_text("alignSelf", "auto"))) }
+    if u == "self-start" { return .Some(one(set_text("alignSelf", "flex-start"))) }
+    if u == "self-end" { return .Some(one(set_text("alignSelf", "flex-end"))) }
+    if u == "self-center" { return .Some(one(set_text("alignSelf", "center"))) }
+    if u == "self-stretch" { return .Some(one(set_text("alignSelf", "stretch"))) }
+    if u == "self-baseline" { return .Some(one(set_text("alignSelf", "baseline"))) }
+    if u == "aspect-auto" { return .Some(one(set_text("aspectRatio", "auto"))) }
+    if u == "italic" { return .Some(one(set_text("fontStyle", "italic"))) }
+    if u == "not-italic" { return .Some(one(set_text("fontStyle", "normal"))) }
+    if u == "text-left" { return .Some(one(set_text("textAlign", "left"))) }
+    if u == "text-center" { return .Some(one(set_text("textAlign", "center"))) }
+    if u == "text-right" { return .Some(one(set_text("textAlign", "right"))) }
+    if u == "text-justify" { return .Some(one(set_text("textAlign", "justify"))) }
+    if u == "text-start" {
+        return .Some(one(logical("textAlign", .Text("left"), "textAlign", .Text("right"))))
+    }
+    if u == "text-end" {
+        return .Some(one(logical("textAlign", .Text("right"), "textAlign", .Text("left"))))
+    }
+    if u == "overflow-hidden" || u == "overflow-clip" || u == "overflow-x-hidden"
+        || u == "overflow-y-hidden" {
+        return .Some(one(set_text("overflow", "hidden")))
+    }
+    if u == "overflow-visible" { return .Some(one(set_text("overflow", "visible"))) }
+    .None
+}
+
+/// Prefix utilities (`p-4`, `bg-red-500`, ...).
+priv fn prefixed(theme: Theme, u: str, neg: bool) -> Option<Vec<Decl>> {
+    // Spacing.
+    if prefixed_rest(u, "px") is .Some(v) {
+        let l = spacing_value(theme, v, neg, false)?
+        return .Some(one(set("paddingHorizontal", length_to_value(l))))
+    }
+    if prefixed_rest(u, "py") is .Some(v) {
+        let l = spacing_value(theme, v, neg, false)?
+        return .Some(one(set("paddingVertical", length_to_value(l))))
+    }
+    if prefixed_rest(u, "pt") is .Some(v) {
+        let l = spacing_value(theme, v, neg, false)?
+        return .Some(one(set("paddingTop", length_to_value(l))))
+    }
+    if prefixed_rest(u, "pr") is .Some(v) {
+        let l = spacing_value(theme, v, neg, false)?
+        return .Some(one(set("paddingRight", length_to_value(l))))
+    }
+    if prefixed_rest(u, "pb") is .Some(v) {
+        let l = spacing_value(theme, v, neg, false)?
+        return .Some(one(set("paddingBottom", length_to_value(l))))
+    }
+    if prefixed_rest(u, "pl") is .Some(v) {
+        let l = spacing_value(theme, v, neg, false)?
+        return .Some(one(set("paddingLeft", length_to_value(l))))
+    }
+    if prefixed_rest(u, "ps") is .Some(v) {
+        let l = spacing_value(theme, v, neg, false)?
+        let lv = length_to_value(l)
+        return .Some(one(logical("paddingLeft", lv.clone(), "paddingRight", lv)))
+    }
+    if prefixed_rest(u, "pe") is .Some(v) {
+        let l = spacing_value(theme, v, neg, false)?
+        let lv = length_to_value(l)
+        return .Some(one(logical("paddingRight", lv.clone(), "paddingLeft", lv)))
+    }
+    if prefixed_rest(u, "p") is .Some(v) {
+        let l = spacing_value(theme, v, neg, false)?
+        return .Some(one(set("padding", length_to_value(l))))
+    }
+    if prefixed_rest(u, "mx") is .Some(v) {
+        let l = spacing_value(theme, v, neg, true)?
+        return .Some(one(set("marginHorizontal", length_to_value(l))))
+    }
+    if prefixed_rest(u, "my") is .Some(v) {
+        let l = spacing_value(theme, v, neg, true)?
+        return .Some(one(set("marginVertical", length_to_value(l))))
+    }
+    if prefixed_rest(u, "mt") is .Some(v) {
+        let l = spacing_value(theme, v, neg, true)?
+        return .Some(one(set("marginTop", length_to_value(l))))
+    }
+    if prefixed_rest(u, "mr") is .Some(v) {
+        let l = spacing_value(theme, v, neg, true)?
+        return .Some(one(set("marginRight", length_to_value(l))))
+    }
+    if prefixed_rest(u, "mb") is .Some(v) {
+        let l = spacing_value(theme, v, neg, true)?
+        return .Some(one(set("marginBottom", length_to_value(l))))
+    }
+    if prefixed_rest(u, "ml") is .Some(v) {
+        let l = spacing_value(theme, v, neg, true)?
+        return .Some(one(set("marginLeft", length_to_value(l))))
+    }
+    if prefixed_rest(u, "ms") is .Some(v) {
+        let l = spacing_value(theme, v, neg, true)?
+        let lv = length_to_value(l)
+        return .Some(one(logical("marginLeft", lv.clone(), "marginRight", lv)))
+    }
+    if prefixed_rest(u, "me") is .Some(v) {
+        let l = spacing_value(theme, v, neg, true)?
+        let lv = length_to_value(l)
+        return .Some(one(logical("marginRight", lv.clone(), "marginLeft", lv)))
+    }
+    if prefixed_rest(u, "m") is .Some(v) {
+        let l = spacing_value(theme, v, neg, true)?
+        return .Some(one(set("margin", length_to_value(l))))
+    }
+    // Gaps.
+    if prefixed_rest(u, "gap-x") is .Some(v) {
+        let l = spacing_value(theme, v, false, false)?
+        return .Some(one(set("columnGap", length_to_value(l))))
+    }
+    if prefixed_rest(u, "gap-y") is .Some(v) {
+        let l = spacing_value(theme, v, false, false)?
+        return .Some(one(set("rowGap", length_to_value(l))))
+    }
+    if prefixed_rest(u, "gap") is .Some(v) {
+        let l = spacing_value(theme, v, false, false)?
+        let lv = length_to_value(l)
+        let out: Vec<Decl> = []
+        out.push(set("rowGap", lv.clone()))
+        out.push(set("columnGap", lv))
+        return .Some(out)
+    }
+    // Insets.
+    if prefixed_rest(u, "inset-x") is .Some(v) {
+        let l = length_value(theme, v, neg, true)?
+        let lv = length_to_value(l)
+        let out: Vec<Decl> = []
+        out.push(set("left", lv.clone()))
+        out.push(set("right", lv))
+        return .Some(out)
+    }
+    if prefixed_rest(u, "inset-y") is .Some(v) {
+        let l = length_value(theme, v, neg, true)?
+        let lv = length_to_value(l)
+        let out: Vec<Decl> = []
+        out.push(set("top", lv.clone()))
+        out.push(set("bottom", lv))
+        return .Some(out)
+    }
+    if prefixed_rest(u, "inset-s") is .Some(v) {
+        let l = length_value(theme, v, neg, true)?
+        let lv = length_to_value(l)
+        return .Some(one(logical("left", lv.clone(), "right", lv)))
+    }
+    if prefixed_rest(u, "inset-e") is .Some(v) {
+        let l = length_value(theme, v, neg, true)?
+        let lv = length_to_value(l)
+        return .Some(one(logical("right", lv.clone(), "left", lv)))
+    }
+    if prefixed_rest(u, "inset") is .Some(v) {
+        let l = length_value(theme, v, neg, true)?
+        let lv = length_to_value(l)
+        let out: Vec<Decl> = []
+        out.push(set("top", lv.clone()))
+        out.push(set("right", lv.clone()))
+        out.push(set("bottom", lv.clone()))
+        out.push(set("left", lv))
+        return .Some(out)
+    }
+    if prefixed_rest(u, "top") is .Some(v) {
+        let l = length_value(theme, v, neg, true)?
+        return .Some(one(set("top", length_to_value(l))))
+    }
+    if prefixed_rest(u, "right") is .Some(v) {
+        let l = length_value(theme, v, neg, true)?
+        return .Some(one(set("right", length_to_value(l))))
+    }
+    if prefixed_rest(u, "bottom") is .Some(v) {
+        let l = length_value(theme, v, neg, true)?
+        return .Some(one(set("bottom", length_to_value(l))))
+    }
+    if prefixed_rest(u, "left") is .Some(v) {
+        let l = length_value(theme, v, neg, true)?
+        return .Some(one(set("left", length_to_value(l))))
+    }
+    if prefixed_rest(u, "start") is .Some(v) {
+        let l = length_value(theme, v, neg, true)?
+        let lv = length_to_value(l)
+        return .Some(one(logical("left", lv.clone(), "right", lv)))
+    }
+    if prefixed_rest(u, "end") is .Some(v) {
+        let l = length_value(theme, v, neg, true)?
+        let lv = length_to_value(l)
+        return .Some(one(logical("right", lv.clone(), "left", lv)))
+    }
+    // z-index.
+    if prefixed_rest(u, "z") is .Some(v) {
+        if v == "auto" && !neg { return .Some(one(set_num("zIndex", 0.0))) }
+        let z: f32 = 0.0
+        match arbitrary(v.clone()) {
+            .Some(a) => {
+                let text = unhinted(a).trim().clone()
+                let n: i64 = std.num.parse_i64(text) ?? return .None
+                z = n.to_f32()
+            }
+            .None => z = int(v)?
+        }
+        let out = if neg { -z } else { z }
+        return .Some(one(set_num("zIndex", out)))
+    }
+    // Sizing.
+    if prefixed_rest(u, "min-w") is .Some(v) {
+        return size_utility(theme, v, "minWidth", true, true)
+    }
+    if prefixed_rest(u, "max-w") is .Some(v) {
+        return size_utility(theme, v, "maxWidth", true, false)
+    }
+    if prefixed_rest(u, "min-h") is .Some(v) {
+        return size_utility(theme, v, "minHeight", false, true)
+    }
+    if prefixed_rest(u, "max-h") is .Some(v) {
+        return size_utility(theme, v, "maxHeight", false, false)
+    }
+    if prefixed_rest(u, "size") is .Some(v) {
+        if v == "screen" { return .None }
+        let w = size_utility(theme, v.clone(), "width", true, true)?
+        let h = size_utility(theme, v, "height", false, true)?
+        let out: Vec<Decl> = []
+        for d in w { out.push(d.clone()) }
+        for d in h { out.push(d.clone()) }
+        return .Some(out)
+    }
+    if prefixed_rest(u, "w") is .Some(v) {
+        return size_utility(theme, v, "width", true, true)
+    }
+    if prefixed_rest(u, "h") is .Some(v) {
+        return size_utility(theme, v, "height", false, true)
+    }
+    if prefixed_rest(u, "basis") is .Some(v) {
+        match container_size(v.clone()) {
+            .Some(w) => return .Some(one(set_num("flexBasis", w))),
+            .None => {}
+        }
+        let l = length_value(theme, v, false, true)?
+        let l = non_negative_len(l)?
+        return .Some(one(set("flexBasis", length_to_value(l))))
+    }
+    if prefixed_rest(u, "aspect") is .Some(v) {
+        let r: f32 = 0.0
+        match aspect_value(v.clone()) {
+            .Some(x) => r = x,
+            .None => match arbitrary(v.clone()) {
+                .Some(a) => match arbitrary_ratio(a.clone()) {
+                    .Some(x) => r = x,
+                    .None => r = arbitrary_num(unhinted(a))?
+                }
+                .None => r = fraction(v)?
+            }
+        }
+        if !(r > 0.0) || !std.f32.is_finite(r) { return .None }
+        return .Some(one(set_num("aspectRatio", r)))
+    }
+    // Flex factors.
+    if prefixed_rest(u, "flex") is .Some(v) {
+        match int(v.clone()) {
+            .Some(n) => {
+                let out: Vec<Decl> = []
+                out.push(set_num("flexGrow", n))
+                out.push(set_num("flexShrink", 1.0))
+                out.push(set_num("flexBasis", 0.0))
+                return .Some(out)
+            }
+            .None => {}
+        }
+        let a = arbitrary(v)?
+        let parts = words(a)
+        let (grow, shrink, basis_text) = css_flex(parts)?
+        let out: Vec<Decl> = []
+        out.push(set_num("flexGrow", grow))
+        out.push(set_num("flexShrink", shrink))
+        // Basis in `flex-[...]` is parsed as a length (unless auto/0).
+        let btext: str = match basis_text {
+            .None => "0"
+            .Some(b) => b
+        }
+        if btext == "0" {
+            out.push(set_num("flexBasis", 0.0))
+        } else if btext == "auto" {
+            out.push(set_text("flexBasis", "auto"))
+        } else {
+            let bracketed = "["
+            bracketed.push(btext)
+            bracketed.push("]")
+            let l = length_value(theme, bracketed, false, true)?
+            out.push(set("flexBasis", length_to_value(l)))
+        }
+        return .Some(out)
+    }
+    if prefixed_rest(u, "grow") is .Some(v) {
+        let n = match int(v.clone()) {
+            .Some(x) => x,
+            .None => {
+                let a = arbitrary(v)?
+                arbitrary_num(unhinted(a))?
+            }
+        }
+        return .Some(one(set_num("flexGrow", n)))
+    }
+    if prefixed_rest(u, "shrink") is .Some(v) {
+        let n = match int(v.clone()) {
+            .Some(x) => x,
+            .None => {
+                let a = arbitrary(v)?
+                arbitrary_num(unhinted(a))?
+            }
+        }
+        return .Some(one(set_num("flexShrink", n)))
+    }
+    // Typography.
+    if prefixed_rest(u, "font") is .Some(v) {
+        match font_weight(v.clone()) {
+            .Some(w) => return .Some(one(set_num("fontWeight", w))),
+            .None => {}
+        }
+        let a = arbitrary(v)?
+        if arbitrary_hinted(a.clone(), "family-name") is .Some(_) { return .None }
+        if arbitrary_hinted(a.clone(), "generic-name") is .Some(_) { return .None }
+        match arbitrary_hinted(a.clone(), "number") {
+            .Some(w) => return .Some(one(set_num("fontWeight", arbitrary_num(w)?))),
+            .None => {}
+        }
+        // A bare arbitrary number is a weight; a family name is unsupported.
+        match arbitrary_num(unhinted(a)) {
+            .Some(w) => return .Some(one(set_num("fontWeight", w))),
+            .None => return .None,
+        }
+    } else if prefixed_rest(u, "text") is .Some(v) {
+        return text_utility(theme, v)
+    } else if prefixed_rest(u, "leading") is .Some(v) {
+        match line_height(theme, v) {
+            .Some(d) => return .Some(one(d)),
+            .None => return .None,
+        }
+    } else if prefixed_rest(u, "tracking") is .Some(_) {
+        return .None
+    } else if prefixed_rest(u, "decoration") is .Some(_) {
+        return .None
+    } else if prefixed_rest(u, "underline-offset") is .Some(_) {
+        return .None
+    } else if prefixed_rest(u, "line-clamp") is .Some(_) {
+        return .None
+    }
+    // Backgrounds.
+    if prefixed_rest(u, "bg") is .Some(v) {
+        if current_value(v.clone()) is .Some(a) {
+            return .Some(one(.SetCurrentColor("backgroundColor", a)))
+        }
+        let (c, _) = color_value(theme, v)?
+        return .Some(one(set_color("backgroundColor", c)))
+    }
+    // Borders.
+    if prefixed_rest(u, "border") is .Some(v) {
+        if current_value(v.clone()) is .Some(a) {
+            return .Some(one(.SetCurrentColor("borderColor", a)))
+        }
+        match int(v.clone()) {
+            .Some(n) => {
+                let out: Vec<Decl> = []
+                out.push(set_num("borderWidth", n))
+                out.push(.CurrentColor("borderColor"))
+                return .Some(out)
+            }
+            .None => {}
+        }
+        match arbitrary(v.clone()) {
+            .Some(a0) => {
+                let a = match arbitrary_hinted(a0.clone(), "length") {
+                    .Some(x) => x,
+                    .None => a0
+                }
+                match class_length(theme, a) {
+                    .Some(w) => {
+                        if w < 0.0 { return .None }
+                        let out: Vec<Decl> = []
+                        out.push(set_num("borderWidth", w))
+                        out.push(.CurrentColor("borderColor"))
+                        return .Some(out)
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        let (c, _) = color_value(theme, v)?
+        return .Some(one(set_color("borderColor", c)))
+    }
+    // Corners.
+    if prefixed_rest(u, "rounded") is .Some(v) {
+        let r: f32 = 0.0
+        if v == "none" { r = 0.0 }
+        else if v == "full" { r = 9999.0 }
+        else {
+            match radius_value(v.clone()) {
+                .Some(x) => r = x,
+                .None => {
+                    let a = arbitrary(v)?
+                    let value = class_length(theme, a)?
+                    if value < 0.0 { return .None }
+                    r = value
+                }
+            }
+        }
+        return .Some(one(set_num("borderRadius", r)))
+    }
+    // Opacity.
+    if prefixed_rest(u, "opacity") is .Some(v) {
+        let f = match arbitrary(v.clone()) {
+            .Some(a) => css_amount(a)?,
+            .None => num(v)? / 100.0
+        }
+        if !std.f32.is_finite(f) { return .None }
+        return .Some(one(set_num("opacity", std.f32.clamp(f, 0.0, 1.0))))
+    }
+    .None
+}
+
+/// `w-*`, `h-*`, `min-*`, `max-*`, `size-*`.
+priv fn size_utility(theme: Theme, v: str, key: str, width: bool, min: bool) -> Option<Vec<Decl>> {
+    if key == "maxWidth" || key == "maxHeight" {
+        if v == "none" { return .Some(one(set_text(key, "auto"))) }
+    }
+    if v == "screen" {
+        if width { return .Some(one(.Screen(key.clone(), 1.0, 0.0))) }
+        return .Some(one(.Screen(key.clone(), 0.0, 1.0)))
+    }
+    if v == "dvw" || v == "svw" || v == "lvw" { return .Some(one(.Screen(key.clone(), 1.0, 0.0))) }
+    if v == "dvh" || v == "svh" || v == "lvh" { return .Some(one(.Screen(key.clone(), 0.0, 1.0))) }
+    if (width && (key == "width" || key == "minWidth" || key == "maxWidth"))
+        || (!width && (key == "height" || key == "minHeight" || key == "maxHeight")) {
+        // Intrinsic keywords are unsupported by the Blood length type.
+        if v == "min" || v == "max" || v == "fit" { return .None }
+        if key == "width" || key == "minWidth" || key == "maxWidth" {
+            match container_size(v.clone()) {
+                .Some(w) => return .Some(one(set_num(key, w))),
+                .None => {}
+            }
+            if v == "prose" && key == "maxWidth" {
+                return .Some(one(.Ch(key.clone(), 65.0)))
+            }
+        }
+    }
+    let auto = key == "width" || key == "height" || key == "minWidth" || key == "minHeight"
+    let l = length_value(theme, v, false, auto)?
+    let l = non_negative_len(l)?
+    .Some(one(set(key, length_to_value(l))))
+}
+
+/// A line height (`leading-*`, `text-sm/<line>`).
+priv fn line_height(theme: Theme, v: str) -> Option<Decl> {
+    match leading_value(v.clone()) {
+        .Some(m) => return .Some(set_text("lineHeight", fmt_f32(m))),
+        .None => {}
+    }
+    match arbitrary(v.clone()) {
+        .Some(a0) => {
+            let a = a0.trim().clone()
+            if a.ends_with("%") || (a.ends_with("em") && !a.ends_with("rem")) { return .None }
+            match css_number(a) {
+                .Some(m) => {
+                    if m >= 0.0 { return .Some(set_text("lineHeight", fmt_f32(m))) }
+                    return .None
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let l = length_value(theme, v, false, false)?
+    match l {
+        .Points(n) => if n >= 0.0 { .Some(set_num("lineHeight", n)) } else { .None }
+        _ => .None
+    }
+}
+
+/// `text-*`: sizes (with an optional line height) and colors.
+priv fn text_utility(theme: Theme, v: str) -> Option<Vec<Decl>> {
+    let base: str = v.clone()
+    let line: Option<str> = .None
+    if v.starts_with("[") {
+        let (b, m) = bracketed_with_modifier(v.clone())?
+        if m is .Some(_) && !b.contains("#") {
+            base = b
+            line = m
+        } else {
+            base = v.clone()
+            line = .None
+        }
+    } else {
+        let slash = rfind_opt(v, "/")
+        match slash {
+            .Some(i) => {
+                let b = v[0..i].clone()
+                if text_size(b.clone()) is .Some(_) {
+                    base = b
+                    line = .Some(v[i + 1u64..].clone())
+                } else {
+                    base = v.clone()
+                    line = .None
+                }
+            }
+            .None => {
+                base = v.clone()
+                line = .None
+            }
+        }
+    }
+    if text_size(base.clone()) is .Some(step) {
+        let (size, multiple) = step
+        let out: Vec<Decl> = []
+        out.push(set_num("fontSize", size))
+        match line {
+            .Some(l) => out.push(line_height(theme, l)?),
+            .None => match multiple {
+                .Some(m) => out.push(.Default("lineHeight", .Text(fmt_f32(m)))),
+                .None => {}
+            }
+        }
+        return .Some(out)
+    }
+    if base.starts_with("[") {
+        match arbitrary(base.clone()) {
+            .Some(a0) => {
+                let a = match arbitrary_hinted(a0.clone(), "length") {
+                    .Some(x) => x,
+                    .None => a0
+                }
+                match class_length(theme, a.clone()) {
+                    .Some(l) => {
+                        if l < 0.0 { return .None }
+                        let out: Vec<Decl> = []
+                        out.push(set_num("fontSize", l))
+                        match line {
+                            .Some(ln) => out.push(line_height(theme, ln)?),
+                            .None => {}
+                        }
+                        return .Some(out)
+                    }
+                    .None => {}
+                }
+                if line is .None {
+                    if arbitrary_hinted(a, "color") is .Some(c) {
+                        match parse_color_packed(c) {
+                            .Some(cc) => return .Some(one(set_color("color", cc))),
+                            .None => {}
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    match current_value(v.clone()) {
+        .Some(a) => return .Some(one(.SetCurrentColor("color", a))),
+        .None => {}
+    }
+    let (c, _) = color_value(theme, v)?
+    .Some(one(set_color("color", c)))
+}
+
+/// CSS `flex` shorthand factors and optional basis text.
+priv fn css_flex(parts: Vec<str>) -> Option<(f32, f32, Option<str>)> {
+    if parts.len() == 0 { return .None }
+    if parts.len() == 1 {
+        let a = parts[0].clone()
+        if a == "none" { return .Some((0.0, 0.0, .Some("auto"))) }
+        if a == "auto" { return .Some((1.0, 1.0, .Some("auto"))) }
+        if a == "initial" { return .Some((0.0, 1.0, .Some("auto"))) }
+        match css_number(a.clone()) {
+            .Some(g) => {
+                if g < 0.0 { return .None }
+                return .Some((g, 1.0, .None))
+            }
+            .None => {}
+        }
+        if a.starts_with("-") { return .None }
+        return .Some((1.0, 1.0, .Some(a)))
+    }
+    if parts.len() == 2 {
+        let a = parts[0].clone()
+        let b = parts[1].clone()
+        let fa = css_number(a.clone())
+        let fb = css_number(b)
+        let ga: Option<f32> = match fa {
+            .Some(x) if x >= 0.0 => .Some(x)
+            _ => .None
+        }
+        let gb: Option<f32> = match fb {
+            .Some(x) if x >= 0.0 => .Some(x)
+            _ => .None
+        }
+        match (ga, gb) {
+            (.Some(g), .Some(sh)) => return .Some((g, sh, .None)),
+            (.Some(g), .None) => {
+                if b.starts_with("-") { return .None }
+                return .Some((g, 1.0, .Some(b)))
+            }
+            (.None, .Some(g)) => {
+                if a.starts_with("-") { return .None }
+                return .Some((g, 1.0, .Some(a)))
+            }
+            (.None, .None) => return .None
+        }
+    }
+    if parts.len() == 3 {
+        let a = parts[0].clone()
+        let b = parts[1].clone()
+        let c = parts[2].clone()
+        let fa = css_number(a.clone())
+        let fb = css_number(b)
+        let fc = css_number(c.clone())
+        let ga: Option<f32> = match fa {
+            .Some(x) if x >= 0.0 => .Some(x)
+            _ => .None
+        }
+        let gb: Option<f32> = match fb {
+            .Some(x) if x >= 0.0 => .Some(x)
+            _ => .None
+        }
+        let gc: Option<f32> = match fc {
+            .Some(x) if x >= 0.0 => .Some(x)
+            _ => .None
+        }
+        if ga is .Some(_) && gb is .Some(_) {
+            let g = ga?
+            let sh = gb?
+            if gc is .Some(_) && gc? == 0.0 { return .Some((g, sh, .None)) }
+            if c.starts_with("-") { return .None }
+            return .Some((g, sh, .Some(c)))
+        }
+        if ga is .None && gb is .Some(_) && gc is .Some(_) {
+            if a.starts_with("-") { return .None }
+            return .Some((gb?, gc?, .Some(a)))
+        }
+    }
+    .None
+}
+
+/// Bare utility forms (`border`, `rounded`, ...).
+priv fn bare(theme: Theme, u: str) -> Option<Vec<Decl>> {
+    if u == "border" {
+        let out: Vec<Decl> = []
+        out.push(set_num("borderWidth", 1.0))
+        out.push(.CurrentColor("borderColor"))
+        return .Some(out)
+    }
+    if u == "rounded" {
+        let r = radius_value("sm")?
+        return .Some(one(set_num("borderRadius", r)))
+    }
+    .None
+}
+
+// --- Conditions, ranks and compiled classes --------------------------------
+
+@derive(Eq)
+priv struct GroupCondition {
+    name: str = ""
+    states: u32 = 0
+}
+
+@derive(Eq)
+priv struct Condition {
+    dark: Option<bool> = .None
+    min_width: Option<f32> = .None
+    max_width: Option<f32> = .None
+    landscape: Option<bool> = .None
+    platform: Option<Platform> = .None
+    rtl: Option<bool> = .None
+    reduce_motion: Option<bool> = .None
+    pointer: Option<Pointer> = .None
+    terminal: Option<bool> = .None
+    states: u32 = 0
+    not_states: u32 = 0
+    group: Option<GroupCondition> = .None
+    data: Vec<str> = []
+    container: Option<str> = .None
+    container_min: Option<f32> = .None
+    container_max: Option<f32> = .None
+    group_data: Vec<str> = []
+    position: u32 = 0
+    placeholder: bool = false
+    selection: bool = false
+}
+
+@derive(Eq)
+priv struct Key {
+    order: u16
+    unit: u8 = 0
+    value: i64 = 0
+    name: Option<str> = .None
+}
+
+@derive(Eq)
+priv struct Rank {
+    keys: Vec<Key> = []
+}
+
+@derive(Eq)
+priv struct Rule {
+    cond: Condition
+    decls: Vec<Decl>
+    rank: Rank
+    important: bool = false
+}
+
+priv enum Token {
+    Rule(Rule)
+    Group(str)
+    Container(str)
+    Ignored
+    Unknown
+}
+
+/// A parsed class string: rules in Tailwind's application order, plus the
+/// unknown/unsupported tokens it rejected.
+pub struct Compiled {
+    priv rules: Vec<Rule>
+    priv unknown: Vec<str>
+    priv groups: Vec<str>
+    priv containers: Vec<str>
+}
+
+/// Classes rejected as unknown or unsupported, in token order.
+pub fn Compiled.unknown_classes(compiled: Compiled) -> Vec<str> {
+    compiled.unknown.clone()
+}
+
+/// Whether no rule applies.
+pub fn Compiled.is_empty(compiled: Compiled) -> bool {
+    compiled.rules.len() == 0u64
+}
+
+/// The number of compiled rules.
+pub fn Compiled.rule_count(compiled: Compiled) -> u64 {
+    compiled.rules.len()
+}
+
+/// The group names the classes define (`""` is the unnamed `group`).
+pub fn Compiled.groups(compiled: Compiled) -> Vec<str> {
+    compiled.groups.clone()
+}
+
+/// The container names the classes define (`""` is the unnamed `@container`).
+pub fn Compiled.containers(compiled: Compiled) -> Vec<str> {
+    compiled.containers.clone()
+}
+
+/// Compiles `classes` with the default Tailwind theme.
+pub fn compile(classes: str) -> Compiled {
+    compile_with(classes, Theme.new())
+}
+
+/// Compiles `classes` with `theme`.
+pub fn compile_with(classes: str, theme: Theme) -> Compiled {
+    let out = Compiled { rules: [], unknown: [], groups: [], containers: [] }
+    let tokens = classes.split_whitespace()
+    for token in tokens {
+        match parse_token(theme, token) {
+            .Rule(rule) => out.rules.push(rule)
+            .Group(name) => {
+                if !out.groups.contains(name.clone()) {
+                    out.groups.push(name)
+                }
+            }
+            .Container(name) => {
+                if !out.containers.contains(name.clone()) {
+                    out.containers.push(name)
+                }
+            }
+            .Ignored => {}
+            .Unknown => out.unknown.push(token.clone())
+        }
+    }
+    out.rules.sort_by { a, b => rule_compare(a, b) }
+    out
+}
+
+/// Parses a class string with the default theme (alias of [`compile`]).
+pub fn parse(classes: str) -> Compiled {
+    compile(classes)
+}
+
+/// Splits a token into its variants (before `:` outside brackets) and utility.
+priv fn split_variants(token: str) -> (Vec<str>, str, bool) {
+    let variants: Vec<str> = []
+    let bytes: [u8] = token
+    let depth: i32 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '[' || b == '(' {
+            depth += 1
+        } else if b == ']' || b == ')' {
+            depth -= 1
+        } else if b == ':' && depth == 0 {
+            variants.push(token[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let utility = token[start..].clone()
+    (variants, utility, variants.len() > 0u64)
+}
+
+priv fn strip_important(utility: str) -> (str, bool) {
+    if utility.starts_with("!") && utility.len() > 1u64 {
+        return (utility[1u64..].clone(), true)
+    }
+    if utility.ends_with("!") && utility.len() > 1u64 {
+        return (utility[0..utility.len() - 1u64].clone(), true)
+    }
+    (utility.clone(), false)
+}
+
+priv fn parse_token(theme: Theme, token: str) -> Token {
+    let (variants, raw_utility, has_variants) = split_variants(token)
+    let (utility, important) = strip_important(raw_utility)
+    if !has_variants {
+        if utility == "group" { return .Group("") }
+        if utility.starts_with("group/") {
+            return .Group(utility[6u64..].clone())
+        }
+        if utility == "@container" { return .Container("") }
+        if utility.starts_with("@container/") {
+            let name = utility[11u64..].clone()
+            if name.len() > 0u64 { return .Container(name) }
+        }
+    }
+    let cond = Condition {}
+    let rank = Rank {}
+    for v in variants {
+        match parse_variant(theme, v, mut cond) {
+            .Some(key) => rank_add(mut rank, key),
+            .None => return .Unknown
+        }
+    }
+    if cond.placeholder || cond.selection {
+        // The Blood style decoder has no placeholderColor/selectionColor yet:
+        // reject pseudo-element color rules rather than applying them to the
+        // element itself.
+        return .Unknown
+    }
+    if cond.states & (STATE_PRESSED | STATE_HOVERED | STATE_FOCUSED
+        | STATE_FOCUS_WITHIN | STATE_FOCUS_VISIBLE) != 0 {
+        cond.not_states |= STATE_DISABLED
+    }
+    if ignored(utility) { return .Ignored }
+    match parse_utility(theme, utility) {
+        .None => .Unknown
+        .Some(decls) => match supported(decls) {
+            .None => .Unknown
+            .Some(ok) => .Rule(Rule {
+                cond,
+                decls: ok,
+                rank,
+                important,
+            }),
+        }
+    }
+}
+
+/// Applies variant `v` to `cond`, returning its place in Tailwind's rank.
+priv fn parse_variant(theme: Theme, v: str, mut cond: Condition) -> Option<Key> {
+    if v == "selection" {
+        cond.selection = true
+        return .Some(key_new(10))
+    }
+    if v == "placeholder" {
+        cond.placeholder = true
+        return .Some(key_new(11))
+    }
+    if v == "first" {
+        cond.position |= POSITION_FIRST
+        return .Some(key_new(20))
+    }
+    if v == "last" {
+        cond.position |= POSITION_LAST
+        return .Some(key_new(21))
+    }
+    if v == "only" {
+        cond.position |= POSITION_ONLY
+        return .Some(key_new(22))
+    }
+    if v == "odd" {
+        cond.position |= POSITION_ODD
+        return .Some(key_new(23))
+    }
+    if v == "even" {
+        cond.position |= POSITION_EVEN
+        return .Some(key_new(24))
+    }
+    if v == "checked" {
+        cond.states |= STATE_CHECKED
+        return .Some(key_new(30))
+    }
+    if v == "indeterminate" {
+        cond.states |= STATE_INDETERMINATE
+        return .Some(key_new(31))
+    }
+    if v == "selected" {
+        cond.states |= STATE_SELECTED
+        return .Some(key_new(32))
+    }
+    if v == "focus-within" {
+        cond.states |= STATE_FOCUS_WITHIN
+        return .Some(key_new(33))
+    }
+    if v == "hover" {
+        cond.states |= STATE_HOVERED
+        return .Some(key_new(34))
+    }
+    if v == "focus" {
+        cond.states |= STATE_FOCUSED
+        return .Some(key_new(35))
+    }
+    if v == "focus-visible" {
+        cond.states |= STATE_FOCUS_VISIBLE
+        return .Some(key_new(36))
+    }
+    if v == "active" {
+        cond.states |= STATE_PRESSED
+        return .Some(key_new(37))
+    }
+    if v == "enabled" {
+        cond.not_states |= STATE_DISABLED
+        return .Some(key_new(38))
+    }
+    if v == "disabled" {
+        cond.states |= STATE_DISABLED
+        return .Some(key_new(39))
+    }
+    if v == "aria-busy" {
+        cond.states |= STATE_BUSY
+        return .Some(key_new(40))
+    }
+    if v == "aria-checked" {
+        cond.states |= STATE_CHECKED
+        return .Some(key_new(41))
+    }
+    if v == "aria-expanded" {
+        cond.states |= STATE_EXPANDED
+        return .Some(key_new(42))
+    }
+    if v == "aria-invalid" {
+        cond.states |= STATE_INVALID
+        return .Some(key_new(43))
+    }
+    if v == "aria-pressed" {
+        cond.states |= STATE_ARIA_PRESSED
+        return .Some(key_new(44))
+    }
+    if v == "aria-selected" {
+        cond.states |= STATE_SELECTED
+        return .Some(key_new(45))
+    }
+    if v == "motion-safe" {
+        cond.reduce_motion = .Some(false)
+        return .Some(key_new(47))
+    }
+    if v == "motion-reduce" {
+        cond.reduce_motion = .Some(true)
+        return .Some(key_new(48))
+    }
+    if v == "portrait" {
+        cond.landscape = .Some(false)
+        return .Some(key_new(60))
+    }
+    if v == "landscape" {
+        cond.landscape = .Some(true)
+        return .Some(key_new(61))
+    }
+    if v == "ltr" {
+        cond.rtl = .Some(false)
+        return .Some(key_new(62))
+    }
+    if v == "rtl" {
+        cond.rtl = .Some(true)
+        return .Some(key_new(63))
+    }
+    if v == "dark" {
+        cond.dark = .Some(true)
+        return .Some(key_new(64))
+    }
+    if v == "ios" {
+        cond.platform = .Some(.Ios)
+        return .Some(key_new(70))
+    }
+    if v == "android" {
+        cond.platform = .Some(.Android)
+        return .Some(key_new(71))
+    }
+    if v == "web" {
+        cond.platform = .Some(.Web)
+        return .Some(key_new(72))
+    }
+    if v == "pointer-coarse" {
+        cond.pointer = .Some(.Coarse)
+        return .Some(key_new(65))
+    }
+    if v == "pointer-fine" {
+        cond.pointer = .Some(.Fine)
+        return .Some(key_new(66))
+    }
+    if v == "terminal" {
+        cond.terminal = .Some(true)
+        return .Some(key_new(73))
+    }
+    if v.starts_with("data-") {
+        let name = v[5u64..].clone()
+        if !data_name(name.clone()) { return .None }
+        if !cond.data.contains(name.clone()) { cond.data.push(name.clone()) }
+        return .Some(key_data(name))
+    }
+    if v.starts_with("group-") {
+        return parse_group_variant(v[6u64..].clone(), mut cond)
+    }
+    if v.starts_with("@") {
+        return parse_container_variant(theme, v[1u64..].clone(), mut cond)
+    }
+    // Breakpoints: `md:`, `max-md:`, `min-[600px]:`, `max-[600px]:`.
+    return parse_breakpoint_variant(theme, v, mut cond)
+}
+
+priv fn parse_group_variant(rest: str, mut cond: Condition) -> Option<Key> {
+    let slash = find_opt(rest, "/")
+    let s: str = rest.clone()
+    let name: str = ""
+    match slash {
+        .Some(i) => {
+            s = rest[0..i].clone()
+            name = rest[i + 1u64..].clone()
+        }
+        .None => {
+            s = rest.clone()
+            name = ""
+        }
+    }
+    if s.starts_with("data-") {
+        let data = s[5u64..].clone()
+        if !data_name(data.clone()) { return .None }
+        let group = match cond.group.clone() {
+            .Some(g) => {
+                if g.name != name { return .None }
+                g
+            }
+            .None => GroupCondition { name: name.clone(), states: 0 }
+        }
+        cond.group = .Some(group)
+        if !cond.group_data.contains(data.clone()) { cond.group_data.push(data.clone()) }
+        let rank = Rank {}
+        rank_add_group(mut rank, key_data(data), name)
+        if rank.keys.len() == 0u64 { return .None }
+        return .Some(rank.keys[0].clone())
+    }
+    let bit: u32 = 0
+    let inner_order: u16 = 0
+    if s == "hover" { bit = STATE_HOVERED; inner_order = 34 }
+    else if s == "active" { bit = STATE_PRESSED; inner_order = 37 }
+    else if s == "focus" { bit = STATE_FOCUSED; inner_order = 35 }
+    else if s == "focus-visible" { bit = STATE_FOCUS_VISIBLE; inner_order = 36 }
+    else if s == "focus-within" { bit = STATE_FOCUS_WITHIN; inner_order = 33 }
+    else if s == "disabled" { bit = STATE_DISABLED; inner_order = 39 }
+    else if s == "selected" { bit = STATE_SELECTED; inner_order = 32 }
+    else if s == "checked" { bit = STATE_CHECKED; inner_order = 30 }
+    else if s == "indeterminate" { bit = STATE_INDETERMINATE; inner_order = 31 }
+    else if s == "aria-busy" { bit = STATE_BUSY; inner_order = 40 }
+    else if s == "aria-checked" { bit = STATE_CHECKED; inner_order = 41 }
+    else if s == "aria-expanded" { bit = STATE_EXPANDED; inner_order = 42 }
+    else if s == "aria-invalid" { bit = STATE_INVALID; inner_order = 43 }
+    else if s == "aria-pressed" { bit = STATE_ARIA_PRESSED; inner_order = 44 }
+    else if s == "aria-selected" { bit = STATE_SELECTED; inner_order = 45 }
+    else { return .None }
+    let group = match cond.group.clone() {
+        .Some(g) => {
+            if g.name != name { return .None }
+            GroupCondition { name: g.name, states: g.states | bit }
+        }
+        .None => GroupCondition { name: name.clone(), states: bit }
+    }
+    cond.group = .Some(group)
+    let rank = Rank {}
+    rank_add_group(mut rank, key_new(inner_order), name)
+    if rank.keys.len() == 0u64 { return .None }
+    .Some(rank.keys[0].clone())
+}
+
+priv fn parse_breakpoint_variant(theme: Theme, v: str, mut cond: Condition) -> Option<Key> {
+    let max = v.starts_with("max-")
+    let name = if max { v[4u64..].clone() } else if v.starts_with("min-") { v[4u64..].clone() } else { v.clone() }
+    let q = width_query(theme, name, false)?
+    let width = q.0
+    let unit = q.1
+    let value = q.2
+    let thousandths = (value * 1000.0).round().to_i64()
+    if max {
+        match cond.max_width {
+            .Some(old) => { if width < old { cond.max_width = .Some(width) } }
+            .None => cond.max_width = .Some(width)
+        }
+        return .Some(Key { order: 50, unit, value: -thousandths, name: .None })
+    }
+    match cond.min_width {
+        .Some(old) => { if width > old { cond.min_width = .Some(width) } }
+        .None => cond.min_width = .Some(width)
+    }
+    .Some(Key { order: 51, unit, value: thousandths, name: .None })
+}
+
+/// A breakpoint/container width, its unit index (`""`, `pt`, `px`, `rem`)
+/// and its value in that unit.
+priv fn width_query(theme: Theme, name: str, container: bool) -> Option<(f32, u8, f32)> {
+    if name.starts_with("[") && name.ends_with("]") {
+        let arbitrary = name[1u64..name.len() - 1u64].trim().clone()
+        let digits: u64 = 0
+        let bytes: [u8] = arbitrary
+        while digits < bytes.len() {
+            let c = bytes[digits]
+            if (c >= '0' && c <= '9') || c == '.' {
+                digits += 1u64
+            } else {
+                break
+            }
+        }
+        if digits == 0 { return .None }
+        let number = css_number(arbitrary[0..digits].clone())?
+        let unit_text = arbitrary[digits..].clone()
+        let unit: u8 = 0
+        if std.text.eq_ignore_ascii_case(unit_text.clone(), "") { unit = 0 }
+        else if std.text.eq_ignore_ascii_case(unit_text.clone(), "pt") { unit = 1 }
+        else if std.text.eq_ignore_ascii_case(unit_text.clone(), "px") { unit = 2 }
+        else if std.text.eq_ignore_ascii_case(unit_text.clone(), "rem") { unit = 3 }
+        else { return .None }
+        if unit == 3u8 {
+            let width = number * theme.rem
+            if !std.f32.is_finite(width) || width < 0.0 { return .None }
+            return .Some((width, unit, number))
+        }
+        let width = css_length(theme, arbitrary)?
+        if width < 0.0 { return .None }
+        return .Some((width, unit, number))
+    }
+    if container {
+        let width = container_size(name)?
+        return .Some((width, 3u8, width / theme.rem))
+    }
+    let (width, rem) = breakpoint(name)?
+    if rem {
+        .Some((width, 3u8, width / theme.rem))
+    } else {
+        .Some((width, 2u8, width))
+    }
+}
+
+priv fn parse_container_variant(theme: Theme, query: str, mut cond: Condition) -> Option<Key> {
+    let slash = rfind_opt(query, "/")
+    let q: str = query.clone()
+    let name: str = ""
+    match slash {
+        .Some(i) => {
+            if query[i..].contains("]") { q = query.clone(); name = "" }
+            else {
+                q = query[0..i].clone()
+                name = query[i + 1u64..].clone()
+            }
+        }
+        .None => {
+            q = query.clone()
+            name = ""
+        }
+    }
+    if name.contains("[") || name.contains("]") || q.ends_with("/") { return .None }
+    match cond.container.clone() {
+        .Some(existing) => { if existing != name { return .None } }
+        .None => {}
+    }
+    let max = q.starts_with("max-")
+    let size = if max || q.starts_with("min-") { q[4u64..].clone() } else { q.clone() }
+    if size.len() == 0u64 { return .None }
+    let t = width_query(theme, size, true)?
+    let width = t.0
+    let unit = t.1
+    let value = t.2
+    let thousandths = (value * 1000.0).round().to_i64()
+    cond.container = .Some(name.clone())
+    let key_name: Option<str> = if name.len() > 0u64 { .Some(name.clone()) } else { .None }
+    if max {
+        match cond.container_max {
+            .Some(old) => { if width < old { cond.container_max = .Some(width) } }
+            .None => cond.container_max = .Some(width)
+        }
+        return .Some(Key { order: 52, unit, value: -thousandths, name: key_name })
+    }
+    match cond.container_min {
+        .Some(old) => { if width > old { cond.container_min = .Some(width) } }
+        .None => cond.container_min = .Some(width)
+    }
+    .Some(Key { order: 53, unit, value: thousandths, name: key_name })
+}
+
+priv fn data_name(name: str) -> bool {
+    if name.len() == 0u64 { return false }
+    let bytes: [u8] = name
+    for b in bytes {
+        if !(std.text.is_ascii_lower(b) || (b >= '0' && b <= '9') || b == '-') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn key_new(order: u16) -> Key {
+    Key { order, unit: 0, value: 0, name: .None }
+}
+
+priv fn key_data(name: str) -> Key {
+    Key { order: 46, unit: 0, value: 0, name: .Some(name.clone()) }
+}
+
+priv fn compare_opt_name(a: Option<str>, b: Option<str>) -> std.Ordering {
+    match (a, b) {
+        (.None, .None) => .Equal
+        (.None, .Some(_)) => .Less
+        (.Some(_), .None) => .Greater
+        (.Some(x), .Some(y)) => std.text.cmp(x, y)
+    }
+}
+
+priv fn key_compare(a: Key, b: Key) -> std.Ordering {
+    let c = a.order.cmp(b.order)
+    if !(c is .Equal) { return c }
+    let c = a.unit.cmp(b.unit)
+    if !(c is .Equal) { return c }
+    let c = a.value.cmp(b.value)
+    if !(c is .Equal) { return c }
+    compare_opt_name(a.name, b.name)
+}
+
+priv fn rank_compare(a: Rank, b: Rank) -> std.Ordering {
+    let n = if a.keys.len() < b.keys.len() { a.keys.len() } else { b.keys.len() }
+    let i: u64 = 0
+    while i < n {
+        let c = key_compare(a.keys[i].clone(), b.keys[i].clone())
+        if !(c is .Equal) { return c }
+        i += 1u64
+    }
+    a.keys.len().cmp(b.keys.len())
+}
+
+priv fn rule_compare(a: Rule, b: Rule) -> std.Ordering {
+    if a.important && !b.important { return .Greater }
+    if !a.important && b.important { return .Less }
+    rank_compare(a.rank, b.rank)
+}
+
+/// Adds `key`, keeping keys highest first (duplicates ignored).
+priv fn rank_add(mut rank: Rank, key: Key) {
+    let i: u64 = 0
+    while i < rank.keys.len() {
+        let c = key_compare(key, rank.keys[i].clone())
+        if c is .Equal { return }
+        if c is .Greater {
+            rank.keys.insert(i, key.clone()) ?? ()
+            return
+        }
+        i += 1u64
+    }
+    rank.keys.push(key.clone())
+}
+
+/// The group variant of `inner` on group `name`.
+priv fn rank_add_group(mut rank: Rank, inner: Key, name: str) {
+    let n: Option<str> = if name.len() > 0u64 { .Some(name.clone()) } else { .None }
+    rank_add(mut rank, Key {
+        order: 1,
+        unit: 0,
+        value: inner.order.to_i64(),
+        name: n,
+    })
+}
+
+// --- Matching and applying --------------------------------------------------
+
+priv fn contains_name(xs: Vec<str>, name: str) -> bool {
+    for x in xs {
+        if x == name { return true }
+    }
+    false
+}
+
+priv fn find_group(cx: Context, name: str) -> Option<GroupState> {
+    for g in cx.groups {
+        if g.name == name { return .Some(g.clone()) }
+    }
+    .None
+}
+
+priv fn find_container(cx: Context, name: str) -> Option<ContainerSize> {
+    for c in cx.containers {
+        if name.len() == 0u64 || c.name == name { return .Some(c.clone()) }
+    }
+    .None
+}
+
+priv fn condition_matches(c: Condition, cx: Context) -> bool {
+    if c.dark is .Some(d) && d != cx.env.dark { return false }
+    if c.platform is .Some(p) && p != cx.env.platform { return false }
+    if c.pointer is .Some(p) && p != cx.env.pointer { return false }
+    if c.terminal is .Some(t) && t != cx.env.terminal { return false }
+    if c.rtl is .Some(r) && r != cx.rtl { return false }
+    if c.reduce_motion is .Some(r) && r != cx.env.reduce_motion { return false }
+    if c.min_width is .Some(w) && cx.window_width < w { return false }
+    if c.max_width is .Some(w) && cx.window_width >= w { return false }
+    if c.landscape is .Some(l) && l != (cx.window_width > cx.window_height) { return false }
+    if cx.states & c.states != c.states { return false }
+    if cx.states & c.not_states != 0 { return false }
+    if cx.position & c.position != c.position { return false }
+    for d in c.data {
+        if !contains_name(cx.data, d) { return false }
+    }
+    if c.group is .Some(g) {
+        let group = find_group(cx, g.name)
+        match group {
+            .None => {
+                if g.states != 0 || c.group_data.len() > 0u64 { return false }
+            }
+            .Some(gs) => {
+                if gs.states & g.states != g.states { return false }
+                for d in c.group_data {
+                    if !contains_name(gs.data, d) { return false }
+                }
+            }
+        }
+    }
+    if c.container is .Some(name) {
+        let container = find_container(cx, name)
+        match container {
+            .None => return false,
+            .Some(cs) => {
+                if c.container_min is .Some(m) && cs.width < m { return false }
+                if c.container_max is .Some(m) && cs.width >= m { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Converts an internal value to the public applied shape.
+priv fn applied_value(v: Value) -> AppliedValue {
+    match v.clone() {
+        .Number(n) => .Number(n.to_f64())
+        .Text(s) => .Text(s)
+        .Bool(b) => .Bool(b)
+        .Color(c) => .Text(format_color_packed(c))
+    }
+}
+
+/// The node's `currentColor`: its `!` text color, its text color, what it
+/// inherits, else black.
+priv fn current_color_of(compiled: Compiled, cx: Context) -> u32 {
+    let plain: Option<u32> = .None
+    let important: Option<u32> = .None
+    let rules = compiled.rules.clone()
+    for rule in rules {
+        if rule.cond.placeholder || rule.cond.selection { continue }
+        if !condition_matches(rule.cond, cx) { continue }
+        for d in rule.decls {
+            match d.clone() {
+                .Set(key, .Color(c)) => {
+                    if key == "color" {
+                        if rule.important { important = .Some(c) } else { plain = .Some(c) }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    match important {
+        .Some(c) => c
+        .None => match plain {
+            .Some(c) => c
+            .None => match cx.current_color {
+                .Some(c) => c
+                .None => 0x0000_00ffu32
+            }
+        }
+    }
+}
+
+priv fn resolved_put(mut props: Vec<Applied>, key: str, value: AppliedValue) {
+    let i: u64 = 0
+    while i < props.len() {
+        if props[i].key == key {
+            props[i].value = value.clone()
+            return
+        }
+        i += 1u64
+    }
+    props.push(Applied { key: key.clone(), value: value.clone() })
+}
+
+priv fn apply_value_decl(
+    mut props: Vec<Applied>, key: str, value: Value,
+) {
+    let v = applied_value(value)
+    resolved_put(mut props, key, v)
+}
+
+priv fn apply_decl(
+    d: Decl, cx: Context, current: u32, mut props: Vec<Applied>,
+) {
+    match d.clone() {
+        .Set(key, value) => apply_value_decl(mut props, key, value),
+        .Default(_, _) => {}
+        .CurrentColor(_) => {}
+        .SetCurrentColor(key, a) => {
+            resolved_put(mut props, key, .Text(format_color_packed(color_with_alpha(current, a))))
+        }
+        .Logical(a, av, b, bv) => {
+            if cx.rtl {
+                apply_value_decl(mut props, b, bv)
+            } else {
+                apply_value_decl(mut props, a, av)
+            }
+        }
+        .Ch(key, n) => resolved_put(mut props, key, .Number((n * cx.ch).to_f64())),
+        .Screen(key, fw, fh) => {
+            let v = fw * cx.window_width + fh * cx.window_height
+            resolved_put(mut props, key, .Number(v.to_f64()))
+        }
+    }
+}
+
+priv fn apply_default_decl(
+    d: Decl, current: u32, mut props: Vec<Applied>,
+) {
+    match d.clone() {
+        .Default(key, value) => apply_value_decl(mut props, key, value),
+        .CurrentColor(key) => resolved_put(mut props, key, .Text(format_color_packed(current))),
+        _ => {}
+    }
+}
+
+/// Resolves the classes to their final typed style properties in order.
+pub fn Compiled.resolved(compiled: Compiled, cx: Context) -> Vec<Applied> {
+    let props: Vec<Applied> = []
+    let current = current_color_of(compiled, cx)
+    let rules = compiled.rules.clone()
+    // Defaults (display: flex's row, text steps' line height, border widths'
+    // currentColor) apply before every rule.
+    for rule in rules {
+        if rule.cond.placeholder || rule.cond.selection { continue }
+        if !condition_matches(rule.cond, cx) { continue }
+        for d in rule.decls {
+            apply_default_decl(d, current, mut props)
+        }
+    }
+    for rule in rules {
+        if rule.cond.placeholder || rule.cond.selection { continue }
+        if !condition_matches(rule.cond, cx) { continue }
+        for d in rule.decls {
+            apply_decl(d, cx, current, mut props)
+        }
+    }
+    props
+}
+
+/// Applies the classes to a Blood style through `Style.set`.
+pub fn Compiled.apply(
+    compiled: Compiled, mut style: bsh.render.Style, cx: Context,
+) fails { bsh.render.StyleError } {
+    let props = compiled.resolved(cx)
+    for p in props {
+        let value: bsh.render.StyleValue = match p.value.clone() {
+            .Number(n) => .Number(n)
+            .Text(s) => .Text(s.clone())
+            .Bool(b) => .Bool(b)
+        }
+        style.set(p.key.clone(), value)?
+    }
+}
+
+/// Compiles and applies `classes` with the default theme.
+pub fn apply(
+    classes: str, mut style: bsh.render.Style, cx: Context,
+) fails { bsh.render.StyleError } {
+    let compiled = compile(classes)
+    compiled.apply(mut style, cx)?
+}

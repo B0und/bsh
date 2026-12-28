@@ -1,0 +1,103 @@
+/// Bundle a TSX or TS entry with an explicitly selected esbuild executable and
+/// lower its preserved JSX to `nsh:rt` calls.
+///
+/// esbuild runs directly from argv, never through a shell. NSH modules stay
+/// external, and JSX is preserved for [[lower]] so the final ESM bundle keeps
+/// `nsh` and `nsh:*` imports for the runtime.
+namespace bsh.compiler
+
+pub struct BundleError {
+    message: str
+}
+
+const ESBUILD_ARGS: [str; 6] = [
+    "--bundle",
+    "--format=esm",
+    "--external:nsh",
+    "--external:nsh/*",
+    "--jsx=preserve",
+    "--legal-comments=none",
+]
+
+pub fn bundle(tool: str, entry: str) -> str needs { std.sys.Process, Parser } fails { BundleError } {
+    if tool.len() == 0u64 {
+        fail BundleError { message: "esbuild executable path is empty" }
+    }
+    if entry.len() == 0u64 {
+        fail BundleError { message: "bundle entry path is empty" }
+    }
+
+    let cmd: std.sys.Command = std.sys.command(tool)
+    std.sys.arg(mut cmd, entry_arg(entry))
+    for arg in ESBUILD_ARGS {
+        std.sys.arg(mut cmd, arg)
+    }
+
+    let output: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let reason: str = if path.len() > 0u64 {
+                "${path}: ${std.sys.IoKind.message(kind)}"
+            } else {
+                std.sys.IoKind.message(kind)
+            }
+            fail BundleError {
+                message: "could not run esbuild at ${tool} for ${entry}: $reason"
+            }
+        },
+    }
+
+    if !(output.status is std.sys.Exit.Code { code: 0u8 }) {
+        let stderr_text: str = std.text.trim(output.stderr)
+        let stdout_text: str = std.text.trim(output.stdout)
+        let detail: str = if stderr_text.len() > 0u64 {
+            stderr_text
+        } else if stdout_text.len() > 0u64 {
+            stdout_text
+        } else {
+            "esbuild produced no diagnostic output"
+        }
+        fail BundleError {
+            message: "esbuild failed for ${entry} (${std.text.show(output.status)}): $detail"
+        }
+    }
+
+    let bundled: str = output.stdout
+    try {
+        lower(bundled)?
+    } catch {
+        CompileError { message, offset } => {
+            let (line, column) = line_column(bundled, offset)
+            fail BundleError { message: "${entry}:${line}:${column}: ${message}" }
+        },
+    }
+}
+
+/// Keep an option- or response-file-like entry path positional without
+/// altering normal paths.
+priv fn entry_arg(entry: str) -> str {
+    if entry.starts_with("-") || entry.starts_with("@") {
+        return std.text.concat("./", entry)
+    }
+    entry.clone()
+}
+
+/// One-based line and UTF-8 scalar column for a byte offset in `src`.
+priv fn line_column(src: str, offset: u64) -> (u64, u64) {
+    let limit: u64 = if offset < src.len() { offset } else { src.len() }
+    let line: u64 = 1u64
+    let column: u64 = 1u64
+    let i: u64 = 0u64
+    while i < limit {
+        let b: u8 = src.byte(i)
+        if b == '\n' {
+            line += 1u64
+            column = 1u64
+        } else if (b & 0xc0u8) != 0x80u8 {
+            column += 1u64
+        }
+        i += 1u64
+    }
+    (line, column)
+}

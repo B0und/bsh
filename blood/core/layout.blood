@@ -1,0 +1,3037 @@
+/// Headless flex layout with Native Shell / Taffy semantics.
+///
+/// `Tree.layout` assigns a frame relative to each node's parent. Percentages,
+/// intrinsic text measurement, wrapping, absolute positioning and the flex
+/// sizing algorithm follow Taffy's flexbox implementation with NSH's defaults
+/// (column direction, `flexShrink: 0`, `alignContent: flex-start`). Frames are
+/// rounded per absolute edge, as Taffy's rounding pass does at one pixel per
+/// point.
+namespace bsh.render
+
+@derive(Copy, Eq)
+priv enum LaySpace {
+    Definite(f32)
+    Min
+    Max
+}
+
+@derive(Copy)
+priv struct LayEdges {
+    left: f32 = 0.0
+    right: f32 = 0.0
+    top: f32 = 0.0
+    bottom: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct LayMargins {
+    left: f32 = 0.0
+    right: f32 = 0.0
+    top: f32 = 0.0
+    bottom: f32 = 0.0
+    auto_l: bool = false
+    auto_r: bool = false
+    auto_t: bool = false
+    auto_b: bool = false
+}
+
+@derive(Copy)
+priv struct LayInput {
+    known_w: Option<f32> = .None
+    known_h: Option<f32> = .None
+    def_w: bool = true
+    def_h: bool = true
+    parent_w: Option<f32> = .None
+    parent_h: Option<f32> = .None
+    avail_w: LaySpace = .Max
+    avail_h: LaySpace = .Max
+    inherent: bool = true
+    no_settle: bool = false
+    settle_depth: u8 = 0
+}
+
+@derive(Copy)
+priv struct LayOut {
+    width: f32 = 0.0
+    height: f32 = 0.0
+    baseline: Option<f32> = .None
+}
+
+@derive(Copy)
+priv struct LayBox {
+    x: f32 = 0.0
+    y: f32 = 0.0
+    w: f32 = 0.0
+    h: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct LayOrigin {
+    at_x: f32 = 0.0
+    at_y: f32 = 0.0
+    back_x: bool = false
+    back_y: bool = false
+}
+
+@derive(Copy)
+priv struct LayLineRect {
+    start: f32 = 0.0
+    end: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct LayItem {
+    node: u32 = 0
+    size_w: Option<f32> = .None
+    size_h: Option<f32> = .None
+    min_w: Option<f32> = .None
+    min_h: Option<f32> = .None
+    max_w: Option<f32> = .None
+    max_h: Option<f32> = .None
+    aspect: Option<f32> = .None
+    align: Align = .Stretch
+    grow: f32 = 0.0
+    shrink: f32 = 0.0
+    basis_auto: bool = true
+    basis_resolved: Option<f32> = .None
+    margin: LayEdges = LayEdges {}
+    auto_l: bool = false
+    auto_r: bool = false
+    auto_t: bool = false
+    auto_b: bool = false
+    padding: LayEdges = LayEdges {}
+    border: LayEdges = LayEdges {}
+    rel_x: f32 = 0.0
+    rel_y: f32 = 0.0
+    flex_basis: f32 = 0.0
+    inner_flex_basis: f32 = 0.0
+    resolved_min_main: f32 = 0.0
+    hypot_w: f32 = 0.0
+    hypot_h: f32 = 0.0
+    hypot_outer_w: f32 = 0.0
+    hypot_outer_h: f32 = 0.0
+    target_w: f32 = 0.0
+    target_h: f32 = 0.0
+    outer_target_w: f32 = 0.0
+    outer_target_h: f32 = 0.0
+    frozen: bool = false
+    violation: f32 = 0.0
+    baseline: f32 = 0.0
+    offset_main: f32 = 0.0
+    offset_cross: f32 = 0.0
+    flex_basis_def: bool = false
+    content_flex_fraction: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct LayLine {
+    start: u64 = 0
+    end: u64 = 0
+    cross_size: f32 = 0.0
+    offset_cross: f32 = 0.0
+}
+
+/// The layout fields of a node's style, read by value from the scene style.
+priv struct LayStyle {
+    display: Display
+    direction: Direction
+    position: Position
+    wrap: Wrap
+    align_items: Align
+    align_self: Option<Align>
+    justify: Justify
+    grow: f32
+    shrink: f32
+    basis: bsh.geometry.Length
+    width: bsh.geometry.Length
+    height: bsh.geometry.Length
+    min_width: bsh.geometry.Length
+    min_height: bsh.geometry.Length
+    max_width: bsh.geometry.Length
+    max_height: bsh.geometry.Length
+    aspect_ratio: Option<f32>
+    padding: Edges
+    margin: Edges
+    inset: Edges
+    row_gap: bsh.geometry.Length
+    column_gap: bsh.geometry.Length
+    border_width: bsh.geometry.Points
+}
+
+priv fn lay_style(s: Style) -> LayStyle {
+    LayStyle {
+        display: s.display,
+        direction: s.direction,
+        position: s.position,
+        wrap: s.wrap,
+        align_items: s.align_items,
+        align_self: s.align_self,
+        justify: s.justify,
+        grow: s.grow,
+        shrink: s.shrink,
+        basis: s.basis,
+        width: s.width,
+        height: s.height,
+        min_width: s.min_width,
+        min_height: s.min_height,
+        max_width: s.max_width,
+        max_height: s.max_height,
+        aspect_ratio: s.aspect_ratio,
+        padding: s.padding,
+        margin: s.margin,
+        inset: s.inset,
+        row_gap: s.row_gap,
+        column_gap: s.column_gap,
+        border_width: s.paint.border_width,
+    }
+}
+
+priv fn lay_abs_len(a: bsh.geometry.AbsoluteLength) -> f32 {
+    match a {
+        bsh.geometry.AbsoluteLength.Points(p) => p.value,
+        bsh.geometry.AbsoluteLength.Rems(r) => r.value * bsh.geometry.REM_SIZE.value,
+    }
+}
+
+priv fn lay_resolve_len(l: bsh.geometry.Length, base: Option<f32>) -> Option<f32> {
+    match l {
+        bsh.geometry.Length.Auto => .None,
+        bsh.geometry.Length.Definite(bsh.geometry.DefiniteLength.Absolute(a)) => .Some(lay_abs_len(a)),
+        bsh.geometry.Length.Definite(bsh.geometry.DefiniteLength.Fraction(f)) => match base {
+            .Some(b) => .Some(f.value * b),
+            .None => .None,
+        },
+    }
+}
+
+priv fn lay_lp(l: bsh.geometry.Length, base: Option<f32>) -> f32 {
+    match lay_resolve_len(l, base) {
+        .Some(v) => v,
+        .None => 0.0,
+    }
+}
+
+priv fn lay_edges(e: Edges, base: Option<f32>) -> LayEdges {
+    let out = LayEdges {}
+    out.left = lay_lp(e.left, base)
+    out.right = lay_lp(e.right, base)
+    out.top = lay_lp(e.top, base)
+    out.bottom = lay_lp(e.bottom, base)
+    out
+}
+
+priv fn lay_margin_edge(l: bsh.geometry.Length, base: Option<f32>) -> (f32, bool) {
+    match l {
+        bsh.geometry.Length.Auto => (0.0, true),
+        bsh.geometry.Length.Definite(bsh.geometry.DefiniteLength.Absolute(a)) => (lay_abs_len(a), false),
+        bsh.geometry.Length.Definite(bsh.geometry.DefiniteLength.Fraction(f)) => match base {
+            .Some(b) => (f.value * b, false),
+            .None => (0.0, false),
+        },
+    }
+}
+
+priv fn lay_margins(e: Edges, base: Option<f32>) -> LayMargins {
+    let out = LayMargins {}
+    let (lv, la) = lay_margin_edge(e.left, base)
+    let (rv, ra) = lay_margin_edge(e.right, base)
+    let (tv, ta) = lay_margin_edge(e.top, base)
+    let (bv, ba) = lay_margin_edge(e.bottom, base)
+    out.left = lv
+    out.right = rv
+    out.top = tv
+    out.bottom = bv
+    out.auto_l = la
+    out.auto_r = ra
+    out.auto_t = ta
+    out.auto_b = ba
+    out
+}
+
+priv fn lay_border(p: bsh.geometry.Points) -> LayEdges {
+    let v = if p.value > 0.0 && std.f32.is_finite(p.value) { p.value } else { 0.0 }
+    LayEdges { left: v, right: v, top: v, bottom: v }
+}
+
+priv fn lay_add_edges(a: LayEdges, b: LayEdges) -> LayEdges {
+    LayEdges {
+        left: a.left + b.left,
+        right: a.right + b.right,
+        top: a.top + b.top,
+        bottom: a.bottom + b.bottom,
+    }
+}
+
+priv fn lay_h(e: LayEdges) -> f32 { e.left + e.right }
+priv fn lay_v(e: LayEdges) -> f32 { e.top + e.bottom }
+
+priv fn lay_clamp(v: f32, mn: Option<f32>, mx: Option<f32>) -> f32 {
+    let out = v
+    match mx {
+        .Some(hi) => if out > hi { out = hi },
+        .None => {}
+    }
+    match mn {
+        .Some(lo) => if out < lo { out = lo },
+        .None => {}
+    }
+    out
+}
+
+priv fn lay_clamp_opt(v: Option<f32>, mn: Option<f32>, mx: Option<f32>) -> Option<f32> {
+    match v {
+        .Some(x) => .Some(lay_clamp(x, mn, mx)),
+        .None => .None,
+    }
+}
+
+priv fn lay_max_opt(v: Option<f32>, floor: f32) -> Option<f32> {
+    match v {
+        .Some(x) => .Some(std.f32.max(x, floor)),
+        .None => .None,
+    }
+}
+
+priv fn lay_ratio_pair(w: Option<f32>, h: Option<f32>, ratio: Option<f32>) -> (Option<f32>, Option<f32>) {
+    match ratio {
+        .Some(r) if r > 0.0 => match (w, h) {
+            (.Some(wv), .None) => (.Some(wv), .Some(wv / r)),
+            (.None, .Some(hv)) => (.Some(hv * r), .Some(hv)),
+            _ => (w, h),
+        },
+        _ => (w, h),
+    }
+}
+
+priv fn lay_space_sub(s: LaySpace, amount: f32) -> LaySpace {
+    match s {
+        .Definite(v) => .Definite(std.f32.max(v - amount, 0.0)),
+        _ => s,
+    }
+}
+
+priv fn lay_space_opt(s: LaySpace) -> Option<f32> {
+    match s {
+        .Definite(v) => .Some(v),
+        _ => .None,
+    }
+}
+
+priv fn lay_space_maybe_set(s: LaySpace, v: Option<f32>) -> LaySpace {
+    match v {
+        .Some(x) => .Definite(x),
+        .None => s,
+    }
+}
+
+priv fn lay_space_clamp(s: LaySpace, mn: Option<f32>, mx: Option<f32>) -> LaySpace {
+    match s {
+        .Definite(v) => .Definite(lay_clamp(v, mn, mx)),
+        _ => s,
+    }
+}
+
+priv fn lay_space_max(s: LaySpace, lo: Option<f32>) -> LaySpace {
+    match s {
+        .Definite(v) => .Definite(match lo {
+            .Some(x) => std.f32.max(v, x),
+            .None => v,
+        }),
+        _ => s,
+    }
+}
+
+priv fn lay_main_of(w: f32, h: f32, row: bool) -> f32 {
+    if row { w } else { h }
+}
+
+priv fn lay_item_main_hypot(it: LayItem, row: bool) -> f32 {
+    if row { it.hypot_outer_w } else { it.hypot_outer_h }
+}
+
+priv fn lay_item_main_target(it: LayItem, row: bool) -> f32 {
+    if row { it.target_w } else { it.target_h }
+}
+
+priv fn lay_item_main_outer(it: LayItem, row: bool) -> f32 {
+    if row { it.outer_target_w } else { it.outer_target_h }
+}
+
+priv fn lay_item_main_size(it: LayItem, row: bool) -> Option<f32> {
+    if row { it.size_w } else { it.size_h }
+}
+
+priv fn lay_item_cross_size(it: LayItem, row: bool) -> Option<f32> {
+    if row { it.size_h } else { it.size_w }
+}
+
+priv fn lay_item_min_main(it: LayItem, row: bool) -> Option<f32> {
+    if row { it.min_w } else { it.min_h }
+}
+
+priv fn lay_item_max_main(it: LayItem, row: bool) -> Option<f32> {
+    if row { it.max_w } else { it.max_h }
+}
+
+priv fn lay_item_min_cross(it: LayItem, row: bool) -> Option<f32> {
+    if row { it.min_h } else { it.min_w }
+}
+
+priv fn lay_item_max_cross(it: LayItem, row: bool) -> Option<f32> {
+    if row { it.max_h } else { it.max_w }
+}
+
+priv fn lay_margin_main_sum(it: LayItem, row: bool) -> f32 {
+    if row { it.margin.left + it.margin.right } else { it.margin.top + it.margin.bottom }
+}
+
+priv fn lay_margin_cross_sum(it: LayItem, row: bool) -> f32 {
+    if row { it.margin.top + it.margin.bottom } else { it.margin.left + it.margin.right }
+}
+
+priv fn lay_margin_main_start(it: LayItem, row: bool) -> f32 {
+    if row { it.margin.left } else { it.margin.top }
+}
+
+priv fn lay_margin_cross_start(it: LayItem, row: bool) -> f32 {
+    if row { it.margin.top } else { it.margin.left }
+}
+
+priv fn lay_auto_main_start(it: LayItem, row: bool) -> bool {
+    if row { it.auto_l } else { it.auto_t }
+}
+
+priv fn lay_auto_main_end(it: LayItem, row: bool) -> bool {
+    if row { it.auto_r } else { it.auto_b }
+}
+
+priv fn lay_auto_cross_start(it: LayItem, row: bool) -> bool {
+    if row { it.auto_t } else { it.auto_l }
+}
+
+priv fn lay_auto_cross_end(it: LayItem, row: bool) -> bool {
+    if row { it.auto_b } else { it.auto_r }
+}
+
+priv fn lay_pb_main_sum(it: LayItem, row: bool) -> f32 {
+    let p = if row { lay_h(it.padding) } else { lay_v(it.padding) }
+    let b = if row { lay_h(it.border) } else { lay_v(it.border) }
+    p + b
+}
+
+priv fn lay_pb_cross_sum(it: LayItem, row: bool) -> f32 {
+    let p = if row { lay_v(it.padding) } else { lay_h(it.padding) }
+    let b = if row { lay_v(it.border) } else { lay_h(it.border) }
+    p + b
+}
+
+priv fn lay_is_stretched(it: LayItem, row: bool) -> bool {
+    let cross_auto = match lay_item_cross_size(it, row) {
+        .None => true,
+        .Some(_) => false,
+    }
+    it.align == .Stretch
+        && cross_auto
+        && !lay_auto_cross_start(it, row)
+        && !lay_auto_cross_end(it, row)
+}
+
+priv fn lay_participates_baseline(it: LayItem, row: bool) -> bool {
+    it.align == .Baseline && !lay_auto_cross_start(it, row) && !lay_auto_cross_end(it, row)
+}
+
+priv fn lay_text_style(f: Font, base: bsh.measure.TextStyle) -> bsh.measure.TextStyle {
+    let size = match f.size {
+        .Some(v) => v,
+        .None => base.font_size,
+    }
+    let lh = match f.line_height {
+        .Some(v) => v,
+        .None => base.line_height,
+    }
+    let lm = match f.line_height_multiple {
+        .Some(v) => v,
+        .None => base.line_height_multiple,
+    }
+    bsh.measure.TextStyle {
+        font_size: size,
+        line_height: lh,
+        line_height_multiple: lm,
+    }
+}
+
+priv fn lay_prepare_text(tree: Tree, idx: u64) -> bsh.measure.Prepared {
+    let base = bsh.measure.TextStyle {
+        font_size: bsh.measure.DEFAULT_FONT_SIZE,
+        line_height: 0.0,
+        line_height_multiple: 0.0,
+    }
+    let outer = lay_text_style(tree.nodes[idx].style.font, base)
+    let runs: Vec<bsh.measure.TextRun> = Vec.new()
+    if tree.nodes[idx].spans.len() == 0 {
+        runs.push(bsh.measure.TextRun.with_style(tree.nodes[idx].content, outer))
+    } else {
+        let si: u64 = 0
+        while si < tree.nodes[idx].spans.len() {
+            let st = lay_text_style(tree.nodes[idx].spans[si].font, outer)
+            runs.push(bsh.measure.TextRun.with_style(tree.nodes[idx].spans[si].text, st))
+            si += 1
+        }
+    }
+    let options = bsh.measure.TextOptions.new().with_max_lines(tree.nodes[idx].max_lines)
+    bsh.measure.prepare_styled(runs, options)
+}
+
+priv fn lay_min_content(content: str, font_size: f32) -> f32 {
+    let longest: u32 = 0
+    let cur: u32 = 0
+    for c in content.chars() {
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0b || c == 0x0c || c == 0x85
+            || c == 0x2028 || c == 0x2029
+        {
+            if cur > longest { longest = cur }
+            cur = 0
+        } else {
+            cur += 1
+        }
+    }
+    if cur > longest { longest = cur }
+    longest.to_f32() * font_size * bsh.measure.CHARACTER_ADVANCE_FACTOR
+}
+
+priv fn lay_ceil_pixel(v: f32) -> f32 {
+    let up = std.f32.max(std.f32.ceil(v - 1.0e-3), 0.0)
+    if up < v { up + 1.0 } else { up }
+}
+
+priv fn lay_ceil_f64(x: f64) -> f64 {
+    -lay_floor_f64(-x)
+}
+
+priv fn lay_snap_pixel(v: f32) -> f32 {
+    if !std.f32.is_finite(v) || v <= 0.0 {
+        return v
+    }
+    let pixels = v.to_f64()
+    let whole = lay_ceil_f64(pixels)
+    if whole - pixels < 1.0e-3 {
+        let snapped = whole.to_f32()
+        if snapped > v { snapped } else { v }
+    } else {
+        v
+    }
+}
+
+priv fn lay_justify_mode(j: Justify, free_space: f32, count: u64) -> u32 {
+    let mode: u32 = match j {
+        .Start => 0
+        .End => 1
+        .Center => 2
+        .SpaceBetween => 3
+        .SpaceAround => 4
+        .SpaceEvenly => 5
+    }
+    let out = mode
+    let safe = false
+    if count <= 1 || free_space <= 0.0 {
+        if out == 3 {
+            out = 0
+            safe = true
+        } else if out == 4 || out == 5 {
+            out = 2
+            safe = true
+        }
+    }
+    if free_space <= 0.0 && safe { out = 6 }
+    out
+}
+
+priv fn lay_align_offset(
+    mode: u32,
+    free_space: f32,
+    count: u64,
+    gap: f32,
+    reversed: bool,
+    first: bool,
+) -> f32 {
+    if first {
+        match mode {
+            0 => if reversed { free_space } else { 0.0 },
+            1 => if reversed { 0.0 } else { free_space },
+            2 => free_space / 2.0,
+            3 => 0.0,
+            4 => if free_space >= 0.0 {
+                (free_space / count.to_f32()) / 2.0
+            } else {
+                free_space / 2.0
+            },
+            5 => if free_space >= 0.0 {
+                free_space / (count + 1).to_f32()
+            } else {
+                free_space / 2.0
+            },
+            _ => 0.0,
+        }
+    } else {
+        let fs = std.f32.max(free_space, 0.0)
+        let extra = match mode {
+            3 => if count > 1 { fs / (count - 1).to_f32() } else { 0.0 },
+            4 => fs / count.to_f32(),
+            5 => fs / (count + 1).to_f32(),
+            _ => 0.0,
+        }
+        gap + extra
+    }
+}
+
+priv fn lay_cross_offset(
+    align: Align,
+    row: bool,
+    wrap_reverse: bool,
+    free_space: f32,
+    max_baseline: f32,
+    max_baseline_to_bottom: f32,
+    item_baseline: f32,
+    item_outer_cross: f32,
+) -> f32 {
+    match align {
+        .Start => if wrap_reverse { free_space } else { 0.0 },
+        .End => if wrap_reverse { 0.0 } else { free_space },
+        .Center => free_space / 2.0,
+        .Baseline => {
+            if row {
+                if wrap_reverse {
+                    let line_cross = free_space + item_outer_cross
+                    line_cross - max_baseline_to_bottom - item_baseline
+                } else {
+                    max_baseline - item_baseline
+                }
+            } else {
+                if wrap_reverse { free_space } else { 0.0 }
+            }
+        }
+        .Stretch => if wrap_reverse { free_space } else { 0.0 },
+    }
+}
+
+priv fn lay_round_half_away(x: f64) -> f64 {
+    if x >= 0.0 {
+        lay_floor_f64(x + 0.5)
+    } else {
+        -lay_floor_f64(-x + 0.5)
+    }
+}
+
+priv fn lay_floor_f64(x: f64) -> f64 {
+    let i = x.to_i64()
+    let f = i.to_f64()
+    if f > x { (i - 1).to_f64() } else { f }
+}
+
+priv fn lay_snapped(v: f32) -> f64 {
+    lay_round_half_away(v.to_f64() * 64.0) / 64.0
+}
+
+priv fn lay_pixel(v: f32) -> f64 {
+    lay_floor_f64(lay_snapped(v) + 0.5)
+}
+
+priv fn lay_edges_px(start: f32, len: f32) -> (f64, f64) {
+    let end = start + len
+    let from = lay_pixel(start)
+    let to = lay_pixel(end)
+    let a = lay_snapped(start)
+    let b = lay_snapped(end)
+    if from != to || b <= a {
+        (from, to)
+    } else if a + b < 2.0 * from {
+        (from - 1.0, from)
+    } else {
+        (from, from + 1.0)
+    }
+}
+
+priv fn lay_leads_back(start: f32, len: f32) -> bool {
+    match lay_edges_px(start, len) {
+        (x0, _) => x0 < lay_pixel(start),
+    }
+}
+
+priv fn lay_origin_of(x: f32, y: f32, w: f32, h: f32) -> LayOrigin {
+    LayOrigin {
+        at_x: x,
+        at_y: y,
+        back_x: lay_leads_back(x, w),
+        back_y: lay_leads_back(y, h),
+    }
+}
+
+priv fn lay_round_box(u: LayBox, o: LayOrigin) -> LayBox {
+    let x = o.at_x + u.x
+    let y = o.at_y + u.y
+    let (x0, x1) = lay_edges_px(x, u.w)
+    let (y0, y1) = lay_edges_px(y, u.h)
+    let lead_x = lay_pixel(o.at_x) - if o.back_x { 1.0 } else { 0.0 }
+    let lead_y = lay_pixel(o.at_y) - if o.back_y { 1.0 } else { 0.0 }
+    LayBox {
+        x: (x0 - lead_x).to_f32(),
+        y: (y0 - lead_y).to_f32(),
+        w: (x1 - x0).to_f32(),
+        h: (y1 - y0).to_f32(),
+    }
+}
+
+priv fn lay_round_pass(
+    tree: Tree,
+    layouts: Vec<LayBox>,
+    mut out: Vec<LayBox>,
+    id: u32,
+    parent_abs_x: f32,
+    parent_abs_y: f32,
+    parent_origin: LayOrigin,
+    parent_hidden: bool,
+) {
+    let idx = id.to_u64()
+    let hidden = parent_hidden || tree.nodes[idx].style.display == .None
+    if hidden {
+        out[idx] = LayBox {}
+        let count = tree.nodes[idx].children.len()
+        let ci: u64 = 0
+        while ci < count {
+            let child = tree.nodes[idx].children[ci]
+            lay_round_pass(tree, layouts, mut out, child, parent_abs_x, parent_abs_y, parent_origin, true)
+            ci += 1
+        }
+        return
+    }
+    let u = layouts[idx]
+    out[idx] = lay_round_box(u, parent_origin)
+    let own_abs_x = parent_abs_x + u.x
+    let own_abs_y = parent_abs_y + u.y
+    let child_origin = lay_origin_of(own_abs_x, own_abs_y, u.w, u.h)
+    if tree.nodes[idx].kind == .Text {
+        return
+    }
+    let count = tree.nodes[idx].children.len()
+    let ci: u64 = 0
+    while ci < count {
+        let child = tree.nodes[idx].children[ci]
+        lay_round_pass(tree, layouts, mut out, child, own_abs_x, own_abs_y, child_origin, false)
+        ci += 1
+    }
+}
+
+priv fn lay_abs_line(cb: f32, start: Option<f32>, end: Option<f32>) -> LayLineRect {
+    let s: f32 = 0.0
+    let e: f32 = cb
+    let weaker_end = true
+    match (start, end) {
+        (.Some(sv), .Some(ev)) => {
+            s = sv
+            e = cb - ev
+            weaker_end = true
+        }
+        (.Some(sv), .None) => {
+            s = sv
+            e = cb
+            weaker_end = true
+        }
+        (.None, .Some(ev)) => {
+            s = 0.0
+            e = cb - ev
+            weaker_end = false
+        }
+        (.None, .None) => {
+            s = 0.0
+            e = cb
+            weaker_end = true
+        }
+    }
+    if e < s {
+        if weaker_end {
+            e = s
+        } else {
+            s = e
+        }
+    }
+    LayLineRect { start: s, end: e }
+}
+
+priv fn lay_abs_margins(
+    ms: Option<f32>,
+    me: Option<f32>,
+    both_insets: bool,
+    free_space: f32,
+    is_inline: bool,
+) -> (f32, f32) {
+    if !both_insets {
+        let a = match ms { .Some(v) => v, .None => 0.0 }
+        let b = match me { .Some(v) => v, .None => 0.0 }
+        return (a, b)
+    }
+    match (ms, me) {
+        (.Some(a), .Some(b)) => (a, b),
+        (.Some(a), .None) => (a, free_space - a),
+        (.None, .Some(b)) => (free_space - b, b),
+        (.None, .None) => if free_space < 0.0 && is_inline {
+            (0.0, free_space)
+        } else {
+            (free_space / 2.0, free_space / 2.0)
+        },
+    }
+}
+
+priv fn lay_align_in_line(area: LayLineRect, size: f32, edge: u32) -> f32 {
+    match edge {
+        1 => area.end - size,
+        2 => (area.start + area.end - size) / 2.0,
+        _ => area.start,
+    }
+}
+
+priv fn lay_abs_position(
+    start: Option<f32>,
+    end: Option<f32>,
+    line: LayLineRect,
+    ms: f32,
+    me: f32,
+    ms_auto: bool,
+    me_auto: bool,
+    size: f32,
+    edge: u32,
+    static_area: LayLineRect,
+    static_edge: u32,
+) -> f32 {
+    let both = match (start, end) {
+        (.Some(_), .Some(_)) => true,
+        _ => false,
+    }
+    if !both {
+        match (start, end) {
+            (.None, .None) => {
+                let mbox = size + ms + me
+                lay_align_in_line(static_area, mbox, static_edge) + ms
+            }
+            (.Some(_), .None) => line.start + ms,
+            (.None, .Some(_)) => line.end - size - me,
+            _ => line.start + ms,
+        }
+    } else if ms_auto || me_auto {
+        line.start + ms
+    } else {
+        let mbox = size + ms + me
+        lay_align_in_line(line, mbox, edge) + ms
+    }
+}
+
+priv fn lay_main_edge(justify: Justify, reverse: bool) -> u32 {
+    match justify {
+        .Start => if reverse { 1 } else { 0 },
+        .End => if reverse { 0 } else { 1 },
+        .Center => 2,
+        .SpaceBetween => if reverse { 1 } else { 0 },
+        .SpaceAround => 2,
+        .SpaceEvenly => 2,
+    }
+}
+
+priv fn lay_cross_edge(align: Align, wrap_reverse: bool) -> u32 {
+    match align {
+        .Stretch => if wrap_reverse { 1 } else { 0 },
+        .Start => if wrap_reverse { 1 } else { 0 },
+        .End => if wrap_reverse { 0 } else { 1 },
+        .Center => 2,
+        .Baseline => 0,
+    }
+}
+
+priv fn lay_align_self_of(style: LayStyle, parent_align: Align) -> Align {
+    match style.align_self {
+        .Some(a) => a,
+        .None => parent_align,
+    }
+}
+
+priv fn lay_layout_absolute(
+    tree: Tree,
+    prepareds: Vec<bsh.measure.Prepared>,
+    text_index: Vec<u64>,
+    mut layouts: Vec<LayBox>,
+    child_id: u32,
+    parent_w: f32,
+    parent_h: f32,
+    parent_border: LayEdges,
+    parent_padding: LayEdges,
+    is_row: bool,
+    is_reverse: bool,
+    is_wrap_reverse: bool,
+    justify: Justify,
+    align_items: Align,
+) {
+    let ci = child_id.to_u64()
+    if tree.nodes[ci].style.display == .None {
+        layouts[ci] = LayBox {}
+        return
+    }
+    let area_w = std.f32.max(parent_w - parent_border.left - parent_border.right, 0.0)
+    let area_h = std.f32.max(parent_h - parent_border.top - parent_border.bottom, 0.0)
+    let base_w = Option.Some(area_w)
+    let base_h = Option.Some(area_h)
+    let cstyle = lay_style(tree.nodes[ci].style)
+    let pad = lay_edges(cstyle.padding, base_w)
+    let border = lay_border(cstyle.border_width)
+    let pb = lay_add_edges(pad, border)
+    let pb_w = lay_h(pb)
+    let pb_h = lay_v(pb)
+    let aspect: Option<f32> = match cstyle.aspect_ratio {
+        .Some(r) if r > 0.0 && std.f32.is_finite(r) => .Some(r),
+        _ => .None,
+    }
+    let min_w0 = lay_resolve_len(cstyle.min_width, base_w)
+    let min_h0 = lay_resolve_len(cstyle.min_height, base_h)
+    let max_w0 = lay_resolve_len(cstyle.max_width, base_w)
+    let max_h0 = lay_resolve_len(cstyle.max_height, base_h)
+    let (min_wr, min_hr) = lay_ratio_pair(min_w0, min_h0, aspect)
+    let (max_wr, max_hr) = lay_ratio_pair(max_w0, max_h0, aspect)
+    let min_w = lay_max_opt(match min_wr { .Some(v) => .Some(v), .None => .Some(0.0) }, pb_w)
+    let min_h = lay_max_opt(match min_hr { .Some(v) => .Some(v), .None => .Some(0.0) }, pb_h)
+    let max_w = max_wr
+    let max_h = max_hr
+    let sw0 = lay_resolve_len(cstyle.width, base_w)
+    let sh0 = lay_resolve_len(cstyle.height, base_h)
+    let (swr, shr) = lay_ratio_pair(sw0, sh0, aspect)
+    let style_w = lay_clamp_opt(swr, min_w, max_w)
+    let style_h = lay_clamp_opt(shr, min_h, max_h)
+
+    let margins = lay_margins(cstyle.margin, base_w)
+    let ml_opt: Option<f32> = if margins.auto_l { .None } else { .Some(margins.left) }
+    let mr_opt: Option<f32> = if margins.auto_r { .None } else { .Some(margins.right) }
+    let mt_opt: Option<f32> = if margins.auto_t { .None } else { .Some(margins.top) }
+    let mb_opt: Option<f32> = if margins.auto_b { .None } else { .Some(margins.bottom) }
+
+    let left = lay_resolve_len(cstyle.inset.left, base_w)
+    let right = lay_resolve_len(cstyle.inset.right, base_w)
+    let top = lay_resolve_len(cstyle.inset.top, base_h)
+    let bottom = lay_resolve_len(cstyle.inset.bottom, base_h)
+    let both_w = match (left, right) {
+        (.Some(_), .Some(_)) => true,
+        _ => false,
+    }
+    let both_h = match (top, bottom) {
+        (.Some(_), .Some(_)) => true,
+        _ => false,
+    }
+    let line_x0 = lay_abs_line(area_w, left, right)
+    let line_y0 = lay_abs_line(area_h, top, bottom)
+    let non_auto_mw = match ml_opt { .Some(v) => v, .None => 0.0 }
+        + match mr_opt { .Some(v) => v, .None => 0.0 }
+    let non_auto_mh = match mt_opt { .Some(v) => v, .None => 0.0 }
+        + match mb_opt { .Some(v) => v, .None => 0.0 }
+    let stretch_w = std.f32.max(line_x0.end - line_x0.start - non_auto_mw, 0.0)
+    let stretch_h = std.f32.max(line_y0.end - line_y0.start - non_auto_mh, 0.0)
+
+    let h_align: Align = match cstyle.align_self {
+        .Some(a) => a,
+        .None => .Stretch,
+    }
+    let h_stretch = h_align == .Stretch
+    let known_w0 = style_w
+    let known_h0 = style_h
+    let known_w = known_w0
+    let known_h = known_h0
+    if both_w && known_w.is_none() {
+        known_w = .Some(lay_clamp(stretch_w, min_w, max_w))
+    }
+    if both_h && h_stretch && known_h.is_none() {
+        known_h = .Some(lay_clamp(stretch_h, min_h, max_h))
+    }
+    let height_is_definite = known_h.is_some()
+    let final_w = known_w
+    let final_h = known_h
+    let avail_w: LaySpace = .Definite(lay_clamp(stretch_w, min_w, max_w))
+    let avail_h: LaySpace = .Definite(lay_clamp(stretch_h, min_h, max_h))
+    if final_w.is_none() || final_h.is_none() {
+        let inp = LayInput {
+            known_w: final_w,
+            known_h: final_h,
+            def_w: true,
+            def_h: true,
+            parent_w: base_w,
+            parent_h: base_h,
+            avail_w: avail_w,
+            avail_h: avail_h,
+            inherent: false,
+        }
+        let measured = lay_run_node(tree, prepareds, text_index, mut layouts, child_id, inp, false)
+        if final_w.is_none() { final_w = .Some(measured.width) }
+        if final_h.is_none() { final_h = .Some(measured.height) }
+    }
+    let fw = std.f32.max(lay_clamp(match final_w { .Some(v) => v, .None => 0.0 }, min_w, max_w), pb_w)
+    let fh = std.f32.max(lay_clamp(match final_h { .Some(v) => v, .None => 0.0 }, min_h, max_h), pb_h)
+    let inp2 = LayInput {
+        known_w: .Some(fw),
+        known_h: .Some(fh),
+        def_w: true,
+        def_h: height_is_definite,
+        parent_w: base_w,
+        parent_h: base_h,
+        avail_w: avail_w,
+        avail_h: avail_h,
+        inherent: false,
+    }
+    let child_out = lay_run_node(tree, prepareds, text_index, mut layouts, child_id, inp2, true)
+    let size_w = child_out.width
+    let size_h = child_out.height
+
+    let line_xm = lay_abs_line(area_w, left, right)
+    let line_ym = lay_abs_line(area_h, top, bottom)
+    let line_x_use = line_xm
+    let line_y_use = line_ym
+    let free_w = line_xm.end - line_xm.start - size_w
+    let free_h = line_ym.end - line_ym.start - size_h
+    let (ml, mr) = lay_abs_margins(ml_opt, mr_opt, both_w, free_w, true)
+    let (mt, mb) = lay_abs_margins(mt_opt, mb_opt, both_h, free_h, false)
+
+    let x_content = LayLineRect {
+        start: parent_padding.left,
+        end: std.f32.max(area_w - parent_padding.right, parent_padding.left),
+    }
+    let y_content = LayLineRect {
+        start: parent_padding.top,
+        end: std.f32.max(area_h - parent_padding.bottom, parent_padding.top),
+    }
+    let main_area = if is_row { x_content } else { y_content }
+    let cross_area = if is_row { y_content } else { x_content }
+    let main_edge = lay_main_edge(justify, is_reverse)
+    let cross_edge = lay_cross_edge(lay_align_self_of(cstyle, align_items), is_wrap_reverse)
+    let static_x = if is_row { main_area } else { cross_area }
+    let static_y = if is_row { cross_area } else { main_area }
+    let static_edge_x = if is_row { main_edge } else { cross_edge }
+    let static_edge_y = if is_row { cross_edge } else { main_edge }
+    let align_edge_x: u32 = 0
+    let align_edge_y = match h_align {
+        .Center => 2,
+        .End => 1,
+        _ => 0,
+    }
+    let px = lay_abs_position(
+        left, right, line_x_use, ml, mr, margins.auto_l, margins.auto_r,
+        size_w, align_edge_x, static_x, static_edge_x,
+    )
+    let py = lay_abs_position(
+        top, bottom, line_y_use, mt, mb, margins.auto_t, margins.auto_b,
+        size_h, align_edge_y, static_y, static_edge_y,
+    )
+    layouts[ci] = LayBox {
+        x: parent_border.left + px,
+        y: parent_border.top + py,
+        w: size_w,
+        h: size_h,
+    }
+}
+
+priv fn lay_len_percent(l: bsh.geometry.Length) -> bool {
+    match l {
+        bsh.geometry.Length.Definite(bsh.geometry.DefiniteLength.Fraction(_)) => true,
+        _ => false,
+    }
+}
+
+priv fn lay_edges_percent(e: Edges) -> bool {
+    lay_len_percent(e.left) || lay_len_percent(e.right)
+        || lay_len_percent(e.top) || lay_len_percent(e.bottom)
+}
+
+priv fn lay_child_reads_width(s: LayStyle, row: bool) -> bool {
+    if lay_len_percent(s.width) || lay_len_percent(s.min_width) || lay_len_percent(s.max_width) {
+        return true
+    }
+    if lay_edges_percent(s.padding) || lay_edges_percent(s.margin) {
+        return true
+    }
+    if lay_len_percent(s.inset.left) || lay_len_percent(s.inset.right) {
+        return true
+    }
+    if row && (lay_len_percent(s.basis) || lay_len_percent(s.column_gap)
+        || lay_len_percent(s.row_gap))
+    {
+        return true
+    }
+    false
+}
+
+priv fn lay_children_read_width(tree: Tree, idx: u64, row: bool) -> bool {
+    let count = tree.nodes[idx].children.len()
+    let i: u64 = 0
+    while i < count {
+        let child = tree.nodes[idx].children[i]
+        let cidx = child.to_u64()
+        let cs = lay_style(tree.nodes[cidx].style)
+        if cs.position != .Absolute && cs.display != .None && lay_child_reads_width(cs, row) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn lay_run_node(
+    tree: Tree,
+    prepareds: Vec<bsh.measure.Prepared>,
+    text_index: Vec<u64>,
+    mut layouts: Vec<LayBox>,
+    id: u32,
+    inp: LayInput,
+    write: bool,
+) -> LayOut {
+    let idx = id.to_u64()
+    if tree.nodes[idx].style.display == .None {
+        return LayOut {}
+    }
+    let parent_w = inp.parent_w
+    let parent_h = inp.parent_h
+    let style = lay_style(tree.nodes[idx].style)
+    let pad = lay_edges(style.padding, parent_w)
+    let border = lay_border(style.border_width)
+    let pb = lay_add_edges(pad, border)
+    let pb_w = lay_h(pb)
+    let pb_h = lay_v(pb)
+    let aspect: Option<f32> = match style.aspect_ratio {
+        .Some(r) if r > 0.0 && std.f32.is_finite(r) => .Some(r),
+        _ => .None,
+    }
+    let min_w0 = lay_resolve_len(style.min_width, parent_w)
+    let min_h0 = lay_resolve_len(style.min_height, parent_h)
+    let max_w0 = lay_resolve_len(style.max_width, parent_w)
+    let max_h0 = lay_resolve_len(style.max_height, parent_h)
+    let (min_wr, min_hr) = lay_ratio_pair(min_w0, min_h0, aspect)
+    let (max_wr, max_hr) = lay_ratio_pair(max_w0, max_h0, aspect)
+    let min_w = min_wr
+    let min_h = min_hr
+    let max_w = max_wr
+    let max_h = max_hr
+    let child_count = tree.nodes[idx].children.len()
+    let is_text = tree.nodes[idx].kind == .Text
+
+    if is_text || child_count == 0 {
+        let l_min_w: Option<f32> = if inp.inherent { min_w } else { .None }
+        let l_min_h: Option<f32> = if inp.inherent { min_h } else { .None }
+        let l_max_w: Option<f32> = if inp.inherent { max_w } else { .None }
+        let l_max_h: Option<f32> = if inp.inherent { max_h } else { .None }
+        let l_aspect: Option<f32> = if inp.inherent { aspect } else { .None }
+        let style_w_raw: Option<f32> = if inp.inherent { lay_resolve_len(style.width, parent_w) } else { .None }
+        let style_h_raw: Option<f32> = if inp.inherent { lay_resolve_len(style.height, parent_h) } else { .None }
+        let pref_w: Option<f32> = match inp.known_w {
+            .Some(v) => .Some(v),
+            .None => style_w_raw,
+        }
+        let pref_h: Option<f32> = match inp.known_h {
+            .Some(v) => .Some(v),
+            .None => style_h_raw,
+        }
+        match l_aspect {
+            .Some(r) => match (pref_w, pref_h) {
+                (.Some(w), .None) => {
+                    if style_w_raw.is_some() {
+                        pref_h = .Some(lay_clamp(w, l_min_w, l_max_w) / r)
+                    }
+                }
+                (.None, .Some(h)) => {
+                    if style_h_raw.is_some() {
+                        let hc = lay_clamp(h, l_min_h, l_max_h)
+                        pref_w = .Some(hc * r)
+                    }
+                }
+                _ => {}
+            },
+            .None => {}
+        }
+        let avail_cw: LaySpace = match pref_w {
+            .Some(w) => .Definite(std.f32.max(lay_clamp(w, l_min_w, l_max_w) - pb_w, 0.0)),
+            .None => lay_space_sub(inp.avail_w, pb_w),
+        }
+        let max_content_w: Option<f32> = match l_max_w {
+            .Some(m) => .Some(std.f32.max(m - pb_w, 0.0)),
+            .None => .None,
+        }
+        let max_content_h: Option<f32> = match l_max_h {
+            .Some(m) => .Some(std.f32.max(m - pb_h, 0.0)),
+            .None => .None,
+        }
+        let pi = text_index[idx]
+        let measured_w = 0.0
+        let measured_h = 0.0
+        if pi != std.u64.MAX && (pref_w.is_none() || pref_h.is_none()) {
+            let mw: Option<f32> = match pref_w {
+                .Some(w) => .Some(lay_snap_pixel(std.f32.max(
+                    lay_clamp(w, l_min_w, l_max_w) - pb_w,
+                    0.0,
+                ))),
+                .None => match avail_cw {
+                    .Definite(aw) => {
+                        let avail = lay_snap_pixel(std.f32.max(aw, 0.0))
+                        let fs = prepareds[pi].font_size()
+                        let min_c = lay_ceil_pixel(lay_min_content(tree.nodes[idx].content, fs))
+                        let selected = std.f32.max(avail, match max_content_w {
+                            .Some(limit) => std.f32.min(min_c, limit),
+                            .None => min_c,
+                        })
+                        match max_content_w {
+                            .Some(limit) => .Some(std.f32.min(selected, limit)),
+                            .None => .Some(selected),
+                        }
+                    }
+                    .Min => {
+                        let fs = prepareds[pi].font_size()
+                        let min_c = lay_min_content(tree.nodes[idx].content, fs)
+                        match max_content_w {
+                            .Some(limit) => .Some(std.f32.min(min_c, limit)),
+                            .None => .Some(min_c),
+                        }
+                    }
+                    .Max => match max_content_w {
+                        .Some(limit) => .Some(limit),
+                        .None => .None,
+                    },
+                },
+            }
+            let measured = prepareds[pi].measure(mw)
+            measured_w = lay_ceil_pixel(measured.width)
+            measured_h = measured.height
+            match max_content_h {
+                .Some(limit) => if measured_h > limit { measured_h = limit },
+                .None => {}
+            }
+            if pref_w.is_none() {
+                match max_content_w {
+                    .Some(limit) => if measured_w > limit { measured_w = limit },
+                    .None => {}
+                }
+            }
+        }
+        let w_candidate = match pref_w {
+            .Some(w) => w,
+            .None => measured_w + pb_w,
+        }
+        let width = std.f32.max(lay_clamp(w_candidate, l_min_w, l_max_w), pb_w)
+        let h_candidate = match pref_h {
+            .Some(h) => h,
+            .None => match l_aspect {
+                .Some(r) => std.f32.max(measured_h + pb_h, width / r),
+                .None => measured_h + pb_h,
+            },
+        }
+        let height = std.f32.max(lay_clamp(h_candidate, l_min_h, l_max_h), pb_h)
+        let baseline: Option<f32> = if is_text && pi != std.u64.MAX {
+            .Some(pad.top + border.top + prepareds[pi].first_baseline(0.0))
+        } else {
+            .None
+        }
+        return LayOut { width: width, height: height, baseline: baseline }
+    }
+
+    // Flex container.
+    let direction = style.direction
+    let is_row = direction == .Row || direction == .RowReverse
+    let is_reverse = direction == .RowReverse || direction == .ColumnReverse
+    if inp.known_w.is_none() && !inp.no_settle {
+        let gap_reads = is_row && lay_len_percent(style.column_gap)
+        let reads_w = gap_reads || lay_children_read_width(tree, idx, is_row)
+        let space_w = lay_space_opt(inp.avail_w)
+        let vertical_probe = match (is_row, space_w) {
+            (false, .Some(_)) => true,
+            _ => false,
+        }
+        if (reads_w || vertical_probe) && inp.settle_depth < 3 {
+            let probe_in = LayInput {
+                known_w: .None,
+                known_h: inp.known_h,
+                def_w: inp.def_w,
+                def_h: inp.def_h,
+                parent_w: inp.parent_w,
+                parent_h: inp.parent_h,
+                avail_w: inp.avail_w,
+                avail_h: inp.avail_h,
+                inherent: inp.inherent,
+                no_settle: true,
+                settle_depth: inp.settle_depth + 1,
+            }
+            let probe = lay_run_node(tree, prepareds, text_index, mut layouts, id, probe_in, false)
+            let wide = match space_w {
+                .Some(sp) => probe.width > sp,
+                .None => false,
+            }
+            if reads_w || wide {
+                let fixed = LayInput {
+                    known_w: .Some(probe.width),
+                    known_h: inp.known_h,
+                    def_w: true,
+                    def_h: inp.def_h,
+                    parent_w: inp.parent_w,
+                    parent_h: inp.parent_h,
+                    avail_w: inp.avail_w,
+                    avail_h: inp.avail_h,
+                    inherent: inp.inherent,
+                    no_settle: true,
+                    settle_depth: inp.settle_depth + 1,
+                }
+                return lay_run_node(tree, prepareds, text_index, mut layouts, id, fixed, write)
+            }
+        }
+    }
+    let flex_wrap = style.wrap
+    let is_wrap = flex_wrap != .NoWrap
+    let is_wrap_reverse = flex_wrap == .WrapReverse
+    let align_items = style.align_items
+    let justify = style.justify
+    let style_w_raw: Option<f32> = if inp.inherent { lay_resolve_len(style.width, parent_w) } else { .None }
+    let style_h_raw: Option<f32> = if inp.inherent { lay_resolve_len(style.height, parent_h) } else { .None }
+    let (swr, shr) = lay_ratio_pair(style_w_raw, style_h_raw, aspect)
+    let clamped_style_w = lay_clamp_opt(swr, min_w, max_w)
+    let clamped_style_h = lay_clamp_opt(shr, min_h, max_h)
+    let minmax_def_w: Option<f32> = match (min_w, max_w) {
+        (.Some(lo), .Some(hi)) if hi <= lo => .Some(lo),
+        _ => .None,
+    }
+    let minmax_def_h: Option<f32> = match (min_h, max_h) {
+        (.Some(lo), .Some(hi)) if hi <= lo => .Some(lo),
+        _ => .None,
+    }
+    let styled_known_w: Option<f32> = match inp.known_w {
+        .Some(v) => .Some(v),
+        .None => {
+            let from_style: Option<f32> = match minmax_def_w {
+                .Some(v) => .Some(v),
+                .None => clamped_style_w,
+            }
+            lay_max_opt(from_style, pb_w)
+        }
+    }
+    let styled_known_h: Option<f32> = match inp.known_h {
+        .Some(v) => .Some(v),
+        .None => {
+            let from_style: Option<f32> = match minmax_def_h {
+                .Some(v) => .Some(v),
+                .None => clamped_style_h,
+            }
+            lay_max_opt(from_style, pb_h)
+        }
+    }
+    let kw_def = inp.def_w || inp.known_w.is_none()
+    let kh_def = inp.def_h || inp.known_h.is_none()
+    let main_def_flag = if is_row { kw_def } else { kh_def }
+    let cross_def_flag = if is_row { kh_def } else { kw_def }
+    let has_def_main = main_def_flag && (if is_row { styled_known_w.is_some() } else { styled_known_h.is_some() })
+    let has_def_cross = cross_def_flag && (if is_row { styled_known_h.is_some() } else { styled_known_w.is_some() })
+    let node_inner_w: Option<f32> = match styled_known_w {
+        .Some(v) => .Some(v - pb_w),
+        .None => .None,
+    }
+    let node_inner_h: Option<f32> = match styled_known_h {
+        .Some(v) => .Some(v - pb_h),
+        .None => .None,
+    }
+    let container_w = styled_known_w.unwrap_or(0.0)
+    let container_h = styled_known_h.unwrap_or(0.0)
+    let inner_container_w = node_inner_w.unwrap_or(0.0)
+    let inner_container_h = node_inner_h.unwrap_or(0.0)
+    let gap_col = lay_lp(style.column_gap, node_inner_w)
+    let gap_row = lay_lp(style.row_gap, node_inner_h)
+    let avail_w: LaySpace = match styled_known_w {
+        .Some(v) => .Definite(std.f32.max(v - pb_w, 0.0)),
+        .None => lay_space_sub(inp.avail_w, pb_w),
+    }
+    let avail_h: LaySpace = match styled_known_h {
+        .Some(v) => .Definite(std.f32.max(v - pb_h, 0.0)),
+        .None => lay_space_sub(inp.avail_h, pb_h),
+    }
+
+    let child_base_w: Option<f32> = if kw_def { node_inner_w } else { .None }
+    let child_base_h: Option<f32> = if kh_def { node_inner_h } else { .None }
+    let main_percent_base: Option<f32> = if is_row {
+        if main_def_flag { node_inner_w } else { .None }
+    } else {
+        if main_def_flag { node_inner_h } else { .None }
+    }
+
+    let items: Vec<LayItem> = Vec.with_capacity(child_count)
+    let ci0: u64 = 0
+    while ci0 < child_count {
+        let child = tree.nodes[idx].children[ci0]
+        let cidx = child.to_u64()
+        let cstyle = lay_style(tree.nodes[cidx].style)
+        let pos = cstyle.position
+        let skip = pos == .Absolute || cstyle.display == .None
+        if !skip {
+            let item_aspect: Option<f32> = match cstyle.aspect_ratio {
+                .Some(r) if r > 0.0 && std.f32.is_finite(r) => .Some(r),
+                _ => .None,
+            }
+            let cpad = lay_edges(cstyle.padding, node_inner_w)
+            let cborder = lay_border(cstyle.border_width)
+            let cmargins = lay_margins(cstyle.margin, node_inner_w)
+            let sw = lay_resolve_len(cstyle.width, child_base_w)
+            let sh = lay_resolve_len(cstyle.height, child_base_h)
+            let (swr2, shr2) = lay_ratio_pair(sw, sh, item_aspect)
+            let minw = lay_resolve_len(cstyle.min_width, child_base_w)
+            let minh = lay_resolve_len(cstyle.min_height, child_base_h)
+            let maxw = lay_resolve_len(cstyle.max_width, child_base_w)
+            let maxh = lay_resolve_len(cstyle.max_height, child_base_h)
+            let basis_auto = match cstyle.basis {
+                bsh.geometry.Length.Auto => true,
+                _ => false,
+            }
+            let basis_res = lay_resolve_len(cstyle.basis, main_percent_base)
+            let rel_x = 0.0
+            let rel_y = 0.0
+            if pos == .Relative {
+                let il = lay_resolve_len(cstyle.inset.left, node_inner_w)
+                let ir = lay_resolve_len(cstyle.inset.right, node_inner_w)
+                let it = lay_resolve_len(cstyle.inset.top, node_inner_h)
+                let ib = lay_resolve_len(cstyle.inset.bottom, node_inner_h)
+                match il {
+                    .Some(v) => rel_x = v,
+                    .None => match ir {
+                        .Some(v) => rel_x = -v,
+                        .None => rel_x = 0.0,
+                    },
+                }
+                match it {
+                    .Some(v) => rel_y = v,
+                    .None => match ib {
+                        .Some(v) => rel_y = -v,
+                        .None => rel_y = 0.0,
+                    },
+                }
+            }
+            items.push(LayItem {
+                node: child,
+                size_w: swr2,
+                size_h: shr2,
+                min_w: minw,
+                min_h: minh,
+                max_w: maxw,
+                max_h: maxh,
+                aspect: item_aspect,
+                align: lay_align_self_of(cstyle, align_items),
+                grow: cstyle.grow,
+                shrink: cstyle.shrink,
+                basis_auto: basis_auto,
+                basis_resolved: basis_res,
+                margin: LayEdges {
+                    left: cmargins.left,
+                    right: cmargins.right,
+                    top: cmargins.top,
+                    bottom: cmargins.bottom,
+                },
+                auto_l: cmargins.auto_l,
+                auto_r: cmargins.auto_r,
+                auto_t: cmargins.auto_t,
+                auto_b: cmargins.auto_b,
+                padding: cpad,
+                border: cborder,
+                rel_x: rel_x,
+                rel_y: rel_y,
+            })
+        }
+        ci0 += 1
+    }
+
+    let gap_main = if is_row { gap_col } else { gap_row }
+    let gap_cross = if is_row { gap_row } else { gap_col }
+
+    // Determine the flex base size and hypothetical main size of each item.
+    let cross_parent = if is_row { node_inner_h } else { node_inner_w }
+    let i: u64 = 0
+    while i < items.len() {
+        let it = items[i]
+        let tr_min = lay_ratio_pair(it.min_w, it.min_h, it.aspect)
+        let tr_max = lay_ratio_pair(it.max_w, it.max_h, it.aspect)
+        let child_min_cross = if is_row { tr_min.1 } else { tr_min.0 }
+        let child_max_cross = if is_row { tr_max.1 } else { tr_max.0 }
+        let avail_cross = if is_row { avail_h } else { avail_w }
+        let cross_axis_available: LaySpace = match avail_cross {
+            .Definite(val) => {
+                let base = match cross_parent { .Some(v) => v, .None => val }
+                let room = std.f32.max(base - lay_margin_cross_sum(it, is_row), 0.0)
+                .Definite(lay_clamp(room, child_min_cross, child_max_cross))
+            }
+            .Min => match child_min_cross {
+                .Some(v) => .Definite(v),
+                .None => .Min,
+            },
+            .Max => match child_max_cross {
+                .Some(v) => .Definite(v),
+                .None => .Max,
+            },
+        }
+        let child_cross_def = match lay_item_cross_size(it, is_row) {
+            .Some(_) => true,
+            .None => false,
+        }
+        let child_cross_known = lay_clamp_opt(lay_item_cross_size(it, is_row), child_min_cross, child_max_cross)
+        if it.align == .Stretch
+            && !lay_auto_cross_start(it, is_row)
+            && !lay_auto_cross_end(it, is_row)
+            && child_cross_known.is_none()
+        {
+            child_cross_known = lay_space_opt(cross_axis_available)
+            child_cross_def = !is_wrap && has_def_cross
+        }
+        let child_known_w: Option<f32> = if is_row { .None } else { child_cross_known }
+        let child_known_h: Option<f32> = if is_row { child_cross_known } else { .None }
+
+        let main_size = lay_item_main_size(it, is_row)
+        let flex_basis: f32 = 0.0
+        let basis_def = false
+        match it.basis_resolved {
+            .Some(v) => {
+                flex_basis = v
+                basis_def = true
+            }
+            .None => {
+                if it.basis_auto {
+                    match main_size {
+                        .Some(v) => {
+                            flex_basis = v
+                            basis_def = true
+                        }
+                        .None => {}
+                    }
+                }
+                if !basis_def {
+                    let cross_for_ratio: Option<f32> = match child_cross_def {
+                        true => child_cross_known,
+                        false => .None,
+                    }
+                    match (cross_for_ratio, it.aspect) {
+                        (.Some(cross), .Some(ratio)) => {
+                            flex_basis = if is_row { cross * ratio } else { cross / ratio }
+                            basis_def = true
+                        }
+                        _ => {
+                            let child_avail_w: LaySpace = if is_row {
+                                match avail_w {
+                                    .Min => .Min,
+                                    _ => .Max,
+                                }
+                            } else {
+                                cross_axis_available
+                            }
+                            let child_avail_h: LaySpace = if is_row {
+                                cross_axis_available
+                            } else {
+                                match avail_h {
+                                    .Min => .Min,
+                                    _ => .Max,
+                                }
+                            }
+                            let inp_c = LayInput {
+                                known_w: child_known_w,
+                                known_h: child_known_h,
+                                def_w: true,
+                                def_h: true,
+                                parent_w: if is_row { .None } else { cross_parent },
+                                parent_h: if is_row { cross_parent } else { .None },
+                                avail_w: child_avail_w,
+                                avail_h: child_avail_h,
+                                inherent: false,
+                                settle_depth: inp.settle_depth,
+                            }
+                            let measured = lay_run_node(
+                                tree, prepareds, text_index, mut layouts, it.node, inp_c, false,
+                            )
+                            flex_basis = lay_main_of(measured.width, measured.height, is_row)
+                        }
+                    }
+                }
+            }
+        }
+        let pb_main = lay_pb_main_sum(it, is_row)
+        if flex_basis < pb_main { flex_basis = pb_main }
+        let inner_basis = flex_basis - pb_main
+        let min_style_main = lay_item_min_main(it, is_row)
+        let resolved_min_main: f32 = 0.0
+        match min_style_main {
+            .Some(v) => resolved_min_main = v,
+            .None => {
+                let child_avail_w: LaySpace = if is_row {
+                    .Min
+                } else {
+                    cross_axis_available
+                }
+                let child_avail_h: LaySpace = if is_row {
+                    cross_axis_available
+                } else {
+                    .Min
+                }
+                let inp_min = LayInput {
+                    known_w: child_known_w,
+                    known_h: child_known_h,
+                    def_w: true,
+                    def_h: true,
+                    parent_w: if is_row { .None } else { cross_parent },
+                    parent_h: if is_row { cross_parent } else { .None },
+                    avail_w: child_avail_w,
+                    avail_h: child_avail_h,
+                    inherent: false,
+                    settle_depth: inp.settle_depth,
+                }
+                let measured = lay_run_node(
+                    tree, prepareds, text_index, mut layouts, it.node, inp_min, false,
+                )
+                let min_content = lay_main_of(measured.width, measured.height, is_row)
+                match main_size {
+                    .Some(v) => if min_content > v { min_content = v },
+                    .None => {}
+                }
+                let max_trans = if is_row { tr_max.0 } else { tr_max.1 }
+                match max_trans {
+                    .Some(v) => if min_content > v { min_content = v },
+                    .None => {}
+                }
+                resolved_min_main = std.f32.max(min_content, pb_main)
+            }
+        }
+        let trans_min_main = if is_row { tr_min.0 } else { tr_min.1 }
+        let trans_max_main = if is_row { tr_max.0 } else { tr_max.1 }
+        let hyp_min = resolved_min_main
+        match trans_min_main {
+            .Some(v) => if v > hyp_min { hyp_min = v },
+            .None => {}
+        }
+        if pb_main > hyp_min { hyp_min = pb_main }
+        let hypot_inner = lay_clamp(flex_basis, .Some(hyp_min), trans_max_main)
+        let hypot_outer = hypot_inner + lay_margin_main_sum(it, is_row)
+        it.flex_basis = flex_basis
+        it.inner_flex_basis = inner_basis
+        it.resolved_min_main = resolved_min_main
+        it.flex_basis_def = basis_def
+        if is_row {
+            it.hypot_w = hypot_inner
+            it.hypot_outer_w = hypot_outer
+        } else {
+            it.hypot_h = hypot_inner
+            it.hypot_outer_h = hypot_outer
+        }
+        items[i] = it
+        i += 1
+    }
+
+    // Collect flex items into flex lines.
+    let lines: Vec<LayLine> = Vec.new()
+    let max_main_size = if is_row { max_w } else { max_h }
+    let min_main_size = if is_row { min_w } else { min_h }
+    if !is_wrap || !main_def_flag {
+        lines.push(LayLine { start: 0, end: items.len(), cross_size: 0.0, offset_cross: 0.0 })
+    } else {
+        let main_avail_val = if is_row { avail_w } else { avail_h }
+        let main_axis_available: LaySpace = match max_main_size {
+            .Some(max_size) => {
+                let available = match lay_space_opt(main_avail_val) {
+                    .Some(v) => v,
+                    .None => max_size,
+                }
+                let available2 = if has_def_main {
+                    available
+                } else {
+                    std.f32.min(available, max_size)
+                }
+                let with_min = match min_main_size {
+                    .Some(v) => std.f32.max(available2, v),
+                    .None => available2,
+                }
+                .Definite(with_min)
+            }
+            .None => {
+                let avail_is_def = match main_avail_val {
+                    .Definite(_) => true,
+                    _ => false,
+                }
+                if !is_row && !has_def_main && avail_is_def {
+                    .Max
+                } else {
+                    main_avail_val
+                }
+            }
+        }
+        match main_axis_available {
+            .Max => {
+                lines.push(LayLine { start: 0, end: items.len(), cross_size: 0.0, offset_cross: 0.0 })
+            }
+            .Min => {
+                let j: u64 = 0
+                while j < items.len() {
+                    lines.push(LayLine { start: j, end: j + 1, cross_size: 0.0, offset_cross: 0.0 })
+                    j += 1
+                }
+            }
+            .Definite(limit) => {
+                let start: u64 = 0
+                while start < items.len() {
+                    let line_end = items.len()
+                    let j = start
+                    let line_len = 0.0
+                    while j < items.len() {
+                        let gap_contrib = if j == start { 0.0 } else { gap_main }
+                        line_len += lay_item_main_hypot(items[j], is_row) + gap_contrib
+                        if line_len > limit && j != start {
+                            line_end = j
+                            break
+                        }
+                        j += 1
+                    }
+                    lines.push(LayLine { start: start, end: line_end, cross_size: 0.0, offset_cross: 0.0 })
+                    start = line_end
+                }
+            }
+        }
+    }
+
+    // Determine container main size if it was not known.
+    let main_known = if is_row { styled_known_w } else { styled_known_h }
+    if main_known.is_none() {
+        let main_avail = if is_row { avail_w } else { avail_h }
+        let content_inset_main = if is_row { pb_w } else { pb_h }
+        let outer_main: f32 = 0.0
+        match main_avail {
+            .Definite(main_avail_val) => {
+                let longest: f32 = 0.0
+                let li: u64 = 0
+                while li < lines.len() {
+                    let line = lines[li]
+                    let count = line.end - line.start
+                    let line_sum: f32 = 0.0
+                    let k: u64 = line.start
+                    while k < line.end {
+                        let it = items[k]
+                        let pb_m = lay_pb_main_sum(it, is_row)
+                        let style_min = lay_item_min_main(it, is_row)
+                        let basis_with_min = match style_min {
+                            .Some(m) => std.f32.max(it.flex_basis, m),
+                            .None => it.flex_basis,
+                        }
+                        let item_len = std.f32.max(basis_with_min + lay_margin_main_sum(it, is_row), pb_m)
+                        line_sum += item_len
+                        k += 1
+                    }
+                    let gaps = if count > 1 { gap_main * (count - 1).to_f32() } else { 0.0 }
+                    let total = line_sum + gaps
+                    if total > longest { longest = total }
+                    li += 1
+                }
+                let size = longest + content_inset_main
+                outer_main = if lines.len() > 1 {
+                    std.f32.max(size, main_avail_val)
+                } else {
+                    size
+                }
+            }
+            .Min if is_wrap => {
+                let longest: f32 = 0.0
+                let li: u64 = 0
+                while li < lines.len() {
+                    let line = lines[li]
+                    let count = line.end - line.start
+                    let line_sum: f32 = 0.0
+                    let k: u64 = line.start
+                    while k < line.end {
+                        let it = items[k]
+                        let pb_m = lay_pb_main_sum(it, is_row)
+                        let style_min = lay_item_min_main(it, is_row)
+                        let basis_with_min = match style_min {
+                            .Some(m) => std.f32.max(it.flex_basis, m),
+                            .None => it.flex_basis,
+                        }
+                        line_sum += std.f32.max(basis_with_min + lay_margin_main_sum(it, is_row), pb_m)
+                        k += 1
+                    }
+                    let gaps = if count > 1 { gap_main * (count - 1).to_f32() } else { 0.0 }
+                    let total = line_sum + gaps
+                    if total > longest { longest = total }
+                    li += 1
+                }
+                outer_main = longest + content_inset_main
+            }
+            _ => {
+                let main_size: f32 = 0.0
+                let li: u64 = 0
+                while li < lines.len() {
+                    let line = lines[li]
+                    let count = line.end - line.start
+                    let k: u64 = line.start
+                    while k < line.end {
+                        let it0 = items[k]
+                        let margin_sum = lay_margin_main_sum(it0, is_row)
+                        let style_min = lay_item_min_main(it0, is_row)
+                        let style_pref = lay_item_main_size(it0, is_row)
+                        let style_max = lay_item_max_main(it0, is_row)
+                        let pb_m = lay_pb_main_sum(it0, is_row)
+                        let clamping_basis: Option<f32> = if is_row {
+                            let v = match style_pref {
+                                .Some(p) => std.f32.max(it0.flex_basis, p),
+                                .None => it0.flex_basis,
+                            }
+                            .Some(v)
+                        } else {
+                            .Some(it0.flex_basis)
+                        }
+                        let flex_basis_min: Option<f32> = if it0.shrink == 0.0 { clamping_basis } else { .None }
+                        let flex_basis_max: Option<f32> = if it0.grow == 0.0 { clamping_basis } else { .None }
+                        let m1: Option<f32> = match (style_min, flex_basis_min) {
+                            (.Some(a), .Some(b)) => .Some(std.f32.max(a, b)),
+                            (.Some(a), .None) => .Some(a),
+                            _ => .None,
+                        }
+                        let m2: Option<f32> = match m1 {
+                            .Some(v) => .Some(v),
+                            .None => flex_basis_min,
+                        }
+                        let min_main_size = std.f32.max(
+                            match m2 { .Some(v) => v, .None => it0.resolved_min_main },
+                            it0.resolved_min_main,
+                        )
+                        let mx1: Option<f32> = match (style_max, flex_basis_max) {
+                            (.Some(a), .Some(b)) => .Some(std.f32.min(a, b)),
+                            (.Some(a), .None) => .Some(a),
+                            _ => .None,
+                        }
+                        let mx2: Option<f32> = match mx1 {
+                            .Some(v) => .Some(v),
+                            .None => flex_basis_max,
+                        }
+                        let max_main_size = match mx2 {
+                            .Some(v) => v,
+                            .None => 1.0 / 0.0,
+                        }
+                        let contribution: f32 = 0.0
+                        let pref_le_max = match style_pref {
+                            .Some(p) => max_main_size <= p,
+                            .None => false,
+                        }
+                        if max_main_size <= min_main_size || pref_le_max {
+                            let selected = match style_pref {
+                                .Some(p) => if p < max_main_size { p } else { max_main_size },
+                                .None => max_main_size,
+                            }
+                            contribution = std.f32.max(selected, min_main_size) + margin_sum
+                        } else if match style_pref { .Some(_) => true, _ => false } {
+                            let pref = match style_pref { .Some(p) => p, .None => 0.0 }
+                            let inner_main_size = std.f32.max(pref, pb_m)
+                            if is_row {
+                                contribution = lay_clamp(inner_main_size + margin_sum, style_min, style_max)
+                            } else {
+                                contribution = lay_clamp(
+                                    std.f32.max(inner_main_size, it0.flex_basis) + margin_sum,
+                                    style_min,
+                                    style_max,
+                                )
+                            }
+                        } else {
+                            let cmin_cross = lay_item_min_cross(it0, is_row)
+                            let cmax_cross = lay_item_max_cross(it0, is_row)
+                            let c_avail_cross = if is_row { avail_h } else { avail_w }
+                            let child_avail_cross: LaySpace = match c_avail_cross {
+                                .Definite(val) => {
+                                    let base = match cross_parent { .Some(v) => v, .None => val }
+                                    let room = std.f32.max(base - lay_margin_cross_sum(it0, is_row), 0.0)
+                                    .Definite(lay_clamp(room, cmin_cross, cmax_cross))
+                                }
+                                _ => c_avail_cross,
+                            }
+                            let ca_w = if is_row { avail_w } else { child_avail_cross }
+                            let ca_h = if is_row { child_avail_cross } else { avail_h }
+                            let ckd_cross = lay_clamp_opt(lay_item_cross_size(it0, is_row), cmin_cross, cmax_cross)
+                            if it0.align == .Stretch && ckd_cross.is_none() {
+                                ckd_cross = lay_space_opt(child_avail_cross)
+                            }
+                            let inp_c = LayInput {
+                                known_w: if is_row { .None } else { ckd_cross },
+                                known_h: if is_row { ckd_cross } else { .None },
+                                def_w: true,
+                                def_h: true,
+                                parent_w: node_inner_w,
+                                parent_h: node_inner_h,
+                                avail_w: ca_w,
+                                avail_h: ca_h,
+                                inherent: false,
+                                settle_depth: inp.settle_depth,
+                            }
+                            let measured = lay_run_node(
+                                tree, prepareds, text_index, mut layouts, it0.node, inp_c, false,
+                            )
+                            let inner_main_size = lay_main_of(measured.width, measured.height, is_row)
+                            match (it0.aspect, ckd_cross) {
+                                (.Some(ratio), .Some(cross)) => {
+                                    let tr = if is_row { cross * ratio } else { cross / ratio }
+                                    if tr > inner_main_size { inner_main_size = tr }
+                                }
+                                _ => {}
+                            }
+                            if is_row {
+                                contribution = lay_clamp(inner_main_size + margin_sum, style_min, style_max)
+                            } else {
+                                contribution = lay_clamp(
+                                    std.f32.max(inner_main_size, it0.flex_basis) + margin_sum,
+                                    style_min,
+                                    style_max,
+                                )
+                            }
+                        }
+                        let diff = contribution - margin_sum - it0.flex_basis
+                        let cff = if diff > 0.0 {
+                            diff / std.f32.max(1.0, it0.grow)
+                        } else if diff < 0.0 {
+                            let ssf = std.f32.max(1.0, it0.shrink) * it0.inner_flex_basis
+                            if ssf > 0.0 { diff / ssf } else { 0.0 }
+                        } else {
+                            0.0
+                        }
+                        let it1 = it0
+                        it1.content_flex_fraction = cff
+                        items[k] = it1
+                        k += 1
+                    }
+                    let floor_by_largest = is_wrap && is_row
+                    let largest: f32 = 0.0
+                    let sum: f32 = 0.0
+                    let k2: u64 = line.start
+                    while k2 < line.end {
+                        let it = items[k2]
+                        let ff = it.content_flex_fraction
+                        let margin_sum = lay_margin_main_sum(it, is_row)
+                        let flex_contrib = if ff > 0.0 {
+                            if it.grow == 0.0 { 0.0 } else { std.f32.max(1.0, it.grow) * ff }
+                        } else if ff < 0.0 {
+                            let ssf = std.f32.max(1.0, it.shrink) * it.inner_flex_basis
+                            if ssf == 0.0 { 0.0 } else { ssf * ff }
+                        } else {
+                            0.0
+                        }
+                        let size = lay_clamp(
+                            it.flex_basis + flex_contrib,
+                            .Some(it.resolved_min_main),
+                            lay_item_max_main(it, is_row),
+                        ) + margin_sum
+                        if floor_by_largest {
+                            let unclamped_contrib = if ff > 0.0 {
+                                std.f32.max(1.0, it.grow) * ff
+                            } else {
+                                flex_contrib
+                            }
+                            let unclamped_size = it.flex_basis + unclamped_contrib + margin_sum
+                            if unclamped_size > largest { largest = unclamped_size }
+                        }
+                        sum += size
+                        k2 += 1
+                    }
+                    let gaps = if count > 1 { gap_main * (count - 1).to_f32() } else { 0.0 }
+                    let line_total = sum + gaps
+                    if largest > line_total { line_total = largest }
+                    if line_total > main_size { main_size = line_total }
+                    li += 1
+                }
+                outer_main = main_size + content_inset_main
+            }
+        }
+        outer_main = std.f32.max(
+            lay_clamp(outer_main, min_main_size, max_main_size),
+            content_inset_main,
+        )
+        let inner_main = std.f32.max(outer_main - content_inset_main, 0.0)
+        if is_row {
+            container_w = outer_main
+            inner_container_w = inner_main
+            node_inner_w = .Some(inner_main)
+            // Re-resolve a percentage main gap against the determined size.
+            let new_gap = lay_lp(style.column_gap, .Some(inner_main))
+            gap_col = new_gap
+            gap_main = new_gap
+        } else {
+            container_h = outer_main
+            inner_container_h = inner_main
+            node_inner_h = .Some(inner_main)
+            let new_gap = lay_lp(style.row_gap, .Some(inner_main))
+            gap_row = new_gap
+            gap_main = new_gap
+        }
+    }
+
+    // Resolve flexible lengths for each line.
+    let container_inner_main = if is_row { inner_container_w } else { inner_container_h }
+    let li0: u64 = 0
+    while li0 < lines.len() {
+        let line = lines[li0]
+        let count = line.end - line.start
+        let total_gap = if count > 1 { gap_main * (count - 1).to_f32() } else { 0.0 }
+        let total_hyp_outer: f32 = 0.0
+        let k: u64 = line.start
+        while k < line.end {
+            total_hyp_outer += lay_item_main_hypot(items[k], is_row)
+            k += 1
+        }
+        let used = total_gap + total_hyp_outer
+        let growing = used < container_inner_main
+        let shrinking = used > container_inner_main
+        let exactly = !growing && !shrinking
+        k = line.start
+        while k < line.end {
+            let it = items[k]
+            let inner_target = if is_row { it.hypot_w } else { it.hypot_h }
+            let msum = lay_margin_main_sum(it, is_row)
+            if is_row {
+                it.target_w = inner_target
+            } else {
+                it.target_h = inner_target
+            }
+            let basis_cmp = it.flex_basis
+            let freeze = exactly
+                || (it.grow == 0.0 && it.shrink == 0.0)
+                || (growing && basis_cmp > inner_target)
+                || (shrinking && basis_cmp < inner_target)
+            if freeze {
+                it.frozen = true
+                let outer = inner_target + msum
+                if is_row {
+                    it.outer_target_w = outer
+                } else {
+                    it.outer_target_h = outer
+                }
+            } else {
+                it.frozen = false
+            }
+            items[k] = it
+            k += 1
+        }
+        if !exactly {
+            let used_space = total_gap
+            k = line.start
+            while k < line.end {
+                let it = items[k]
+                let msum = lay_margin_main_sum(it, is_row)
+                if it.frozen {
+                    used_space += lay_item_main_outer(it, is_row)
+                } else {
+                    used_space += it.flex_basis + msum
+                }
+                k += 1
+            }
+            let initial_free = container_inner_main - used_space
+            let rounds: u64 = 0
+            while rounds < 256 {
+                rounds += 1
+                let all_frozen = true
+                let items_space: f32 = 0.0
+                let sum_grow: f32 = 0.0
+                let sum_shrink: f32 = 0.0
+                k = line.start
+                while k < line.end {
+                    let it = items[k]
+                    if it.frozen {
+                        items_space += lay_item_main_outer(it, is_row)
+                    } else {
+                        all_frozen = false
+                        items_space += it.flex_basis + lay_margin_main_sum(it, is_row)
+                        sum_grow += it.grow
+                        sum_shrink += it.shrink
+                    }
+                    k += 1
+                }
+                if all_frozen { break }
+                let used_space2 = total_gap + items_space
+                let candidate = container_inner_main - used_space2
+                let free_space = if growing && sum_grow < 1.0 {
+                    std.f32.min(initial_free * sum_grow, candidate)
+                } else if shrinking && sum_shrink < 1.0 {
+                    std.f32.max(initial_free * sum_shrink, candidate)
+                } else {
+                    candidate
+                }
+                if std.f32.is_finite(free_space) && free_space != 0.0 {
+                    if growing && sum_grow > 0.0 {
+                        k = line.start
+                        while k < line.end {
+                            let it = items[k]
+                            if !it.frozen {
+                                let target = it.flex_basis + free_space * (it.grow / sum_grow)
+                                if is_row { it.target_w = target } else { it.target_h = target }
+                            }
+                            items[k] = it
+                            k += 1
+                        }
+                    } else if shrinking && sum_shrink > 0.0 {
+                        let sum_scaled: f32 = 0.0
+                        k = line.start
+                        while k < line.end {
+                            let it = items[k]
+                            if !it.frozen {
+                                sum_scaled += it.inner_flex_basis * it.shrink
+                            }
+                            k += 1
+                        }
+                        if sum_scaled > 0.0 {
+                            k = line.start
+                            while k < line.end {
+                                let it = items[k]
+                                if !it.frozen {
+                                    let scaled = it.inner_flex_basis * it.shrink
+                                    let target = it.flex_basis + free_space * (scaled / sum_scaled)
+                                    if is_row { it.target_w = target } else { it.target_h = target }
+                                }
+                                items[k] = it
+                                k += 1
+                            }
+                        }
+                    }
+                }
+                let total_violation: f32 = 0.0
+                k = line.start
+                while k < line.end {
+                    let it = items[k]
+                    if !it.frozen {
+                        let target = lay_item_main_target(it, is_row)
+                        let max_main = lay_item_max_main(it, is_row)
+                        let clamped = std.f32.max(
+                            lay_clamp(target, .Some(it.resolved_min_main), max_main),
+                            0.0,
+                        )
+                        it.violation = clamped - target
+                        let msum = lay_margin_main_sum(it, is_row)
+                        if is_row {
+                            it.target_w = clamped
+                            it.outer_target_w = clamped + msum
+                        } else {
+                            it.target_h = clamped
+                            it.outer_target_h = clamped + msum
+                        }
+                        total_violation += it.violation
+                    }
+                    items[k] = it
+                    k += 1
+                }
+                k = line.start
+                while k < line.end {
+                    let it = items[k]
+                    if !it.frozen {
+                        if total_violation > 0.0 {
+                            it.frozen = it.violation > 0.0
+                        } else if total_violation < 0.0 {
+                            it.frozen = it.violation < 0.0
+                        } else {
+                            it.frozen = true
+                        }
+                    }
+                    items[k] = it
+                    k += 1
+                }
+            }
+        }
+        li0 += 1
+    }
+
+    // Determine hypothetical cross sizes.
+    let known_cross_size = if is_row { styled_known_h } else { styled_known_w }
+    let line_cross_known = !is_wrap && known_cross_size.is_some()
+    let li1: u64 = 0
+    while li1 < lines.len() {
+        let line = lines[li1]
+        let k: u64 = line.start
+        while k < line.end {
+            let it = items[k]
+            if line_cross_known && lay_is_stretched(it, is_row) && !lay_participates_baseline(it, is_row) {
+                k += 1
+                continue
+            }
+            let pb_cross = lay_pb_cross_sum(it, is_row)
+            let tr_min = lay_ratio_pair(it.min_w, it.min_h, it.aspect)
+            let tr_max = lay_ratio_pair(it.max_w, it.max_h, it.aspect)
+            let tr_min_cross = if is_row { tr_min.1 } else { tr_min.0 }
+            let tr_max_cross = if is_row { tr_max.1 } else { tr_max.0 }
+            let child_available_main = std.f32.max(
+                lay_main_of(container_w, container_h, is_row) - lay_margin_main_sum(it, is_row),
+                0.0,
+            )
+            let child_cross = lay_clamp_opt(lay_item_cross_size(it, is_row), tr_min_cross, tr_max_cross)
+            match child_cross {
+                .Some(v) => if v < pb_cross { child_cross = .Some(pb_cross) },
+                .None => {}
+            }
+            let avail_cross = if is_row { avail_h } else { avail_w }
+            let child_available_cross: LaySpace = match avail_cross {
+                .Definite(val) => {
+                    let base = match cross_parent { .Some(v) => v, .None => val }
+                    let room = std.f32.max(base - lay_margin_cross_sum(it, is_row), 0.0)
+                    lay_space_max(lay_space_clamp(.Definite(room), tr_min_cross, tr_max_cross), .Some(pb_cross))
+                }
+                _ => lay_space_clamp(avail_cross, tr_min_cross, tr_max_cross),
+            }
+            let child_inner_cross: f32 = match child_cross {
+                .Some(v) => v,
+                .None => {
+                    let def_h: bool = if is_row {
+                        lay_is_stretched(it, is_row) || it.size_h.is_some()
+                    } else {
+                        has_def_main || it.flex_basis_def
+                    }
+                    let inp_c = LayInput {
+                        known_w: if is_row { .Some(it.target_w) } else { child_cross },
+                        known_h: if is_row { child_cross } else { .Some(it.target_h) },
+                        def_w: true,
+                        def_h: def_h,
+                        parent_w: node_inner_w,
+                        parent_h: node_inner_h,
+                        avail_w: if is_row { .Definite(child_available_main) } else { child_available_cross },
+                        avail_h: if is_row { child_available_cross } else { .Definite(child_available_main) },
+                        inherent: false,
+                        settle_depth: inp.settle_depth,
+                    }
+                    let measure = lay_run_node(
+                        tree, prepareds, text_index, mut layouts, it.node, inp_c, false,
+                    )
+                    let raw = if is_row { measure.height } else { measure.width }
+                    std.f32.max(lay_clamp(raw, tr_min_cross, tr_max_cross), pb_cross)
+                }
+            }
+            let child_outer_cross = child_inner_cross + lay_margin_cross_sum(it, is_row)
+            if is_row {
+                it.hypot_h = child_inner_cross
+                it.hypot_outer_h = child_outer_cross
+            } else {
+                it.hypot_w = child_inner_cross
+                it.hypot_outer_w = child_outer_cross
+            }
+            items[k] = it
+            k += 1
+        }
+        li1 += 1
+    }
+
+    // Baseline alignment in rows.
+    if is_row {
+        let li2: u64 = 0
+        while li2 < lines.len() {
+            let line = lines[li2]
+            let count_base: u64 = 0
+            let k: u64 = line.start
+            while k < line.end {
+                if lay_participates_baseline(items[k], is_row) { count_base += 1 }
+                k += 1
+            }
+            if count_base > 1 {
+                k = line.start
+                while k < line.end {
+                    let it = items[k]
+                    if lay_participates_baseline(it, is_row) {
+                        let aw: LaySpace = .Definite(std.f32.max(
+                            container_w - (it.margin.left + it.margin.right),
+                            0.0,
+                        ))
+                        let ah = lay_space_sub(
+                            lay_space_maybe_set(avail_h, styled_known_h),
+                            it.margin.top + it.margin.bottom,
+                        )
+                        let inp_b = LayInput {
+                            known_w: .Some(it.target_w),
+                            known_h: .Some(it.hypot_h),
+                            def_w: true,
+                            def_h: true,
+                            parent_w: node_inner_w,
+                            parent_h: node_inner_h,
+                            avail_w: aw,
+                            avail_h: ah,
+                            inherent: false,
+                            settle_depth: inp.settle_depth,
+                        }
+                        let outb = lay_run_node(
+                            tree, prepareds, text_index, mut layouts, it.node, inp_b, false,
+                        )
+                        let inner_baseline = match outb.baseline {
+                            .Some(v) => v,
+                            .None => outb.height,
+                        }
+                        it.baseline = inner_baseline + it.margin.top
+                        items[k] = it
+                    }
+                    k += 1
+                }
+            }
+            li2 += 1
+        }
+    }
+
+    // Calculate cross size of each line.
+    let li3: u64 = 0
+    while li3 < lines.len() {
+        let line = lines[li3]
+        let cross_size: f32 = 0.0
+        if line_cross_known {
+            let cross_pb = if is_row { pb_h } else { pb_w }
+            let cross_min = if is_row { min_h } else { min_w }
+            let cross_max = if is_row { max_h } else { max_w }
+            let known = match known_cross_size { .Some(v) => v, .None => 0.0 }
+            cross_size = std.f32.max(
+                match lay_clamp(known, cross_min, cross_max) - cross_pb {
+                    v => v,
+                },
+                0.0,
+            )
+        } else {
+            let max_baseline: f32 = 0.0
+            let k: u64 = line.start
+            while k < line.end {
+                let b = items[k].baseline
+                if b > max_baseline { max_baseline = b }
+                k += 1
+            }
+            k = line.start
+            while k < line.end {
+                let it = items[k]
+                let outer_cross = if is_row { it.hypot_outer_h } else { it.hypot_outer_w }
+                let candidate = if lay_participates_baseline(it, is_row) {
+                    max_baseline - it.baseline + outer_cross
+                } else {
+                    outer_cross
+                }
+                if candidate > cross_size { cross_size = candidate }
+                k += 1
+            }
+            if !is_wrap {
+                let cross_pb = if is_row { pb_h } else { pb_w }
+                let cross_min = if is_row { min_h } else { min_w }
+                let cross_max = if is_row { max_h } else { max_w }
+                let min_inner: Option<f32> = match cross_min {
+                    .Some(v) => .Some(v - cross_pb),
+                    .None => .None,
+                }
+                let max_inner: Option<f32> = match cross_max {
+                    .Some(v) => .Some(v - cross_pb),
+                    .None => .None,
+                }
+                cross_size = lay_clamp(cross_size, min_inner, max_inner)
+            }
+        }
+        lines[li3].cross_size = cross_size
+        li3 += 1
+    }
+
+    // Determine used cross size of each item.
+    let li4: u64 = 0
+    while li4 < lines.len() {
+        let line = lines[li4]
+        let k: u64 = line.start
+        while k < line.end {
+            let it = items[k]
+            let target_cross: f32 = if lay_is_stretched(it, is_row) {
+                let max_cross = lay_item_max_cross(it, is_row)
+                let min_cross = lay_item_min_cross(it, is_row)
+                lay_clamp(line.cross_size - lay_margin_cross_sum(it, is_row), min_cross, max_cross)
+            } else {
+                if is_row { it.hypot_h } else { it.hypot_w }
+            }
+            let outline = target_cross + lay_margin_cross_sum(it, is_row)
+            if is_row {
+                it.target_h = target_cross
+                it.outer_target_h = outline
+            } else {
+                it.target_w = target_cross
+                it.outer_target_w = outline
+            }
+            items[k] = it
+            k += 1
+        }
+        li4 += 1
+    }
+
+    // Main-axis alignment.
+    let li5: u64 = 0
+    while li5 < lines.len() {
+        let line = lines[li5]
+        let count = line.end - line.start
+        let total_gap = if count > 1 { gap_main * (count - 1).to_f32() } else { 0.0 }
+        let used_space = total_gap
+        let k: u64 = line.start
+        let auto_count: u64 = 0
+        while k < line.end {
+            let it = items[k]
+            used_space += lay_item_main_outer(it, is_row)
+            if lay_auto_main_start(it, is_row) { auto_count += 1 }
+            if lay_auto_main_end(it, is_row) { auto_count += 1 }
+            k += 1
+        }
+        let free_space = container_inner_main - used_space
+        let free_left = free_space
+        if free_space > 0.0 && auto_count > 0 {
+            let each = free_space / auto_count.to_f32()
+            k = line.start
+            while k < line.end {
+                let it = items[k]
+                let m = it.margin
+                if is_row {
+                    if it.auto_l { m.left = each }
+                    if it.auto_r { m.right = each }
+                } else {
+                    if it.auto_t { m.top = each }
+                    if it.auto_b { m.bottom = each }
+                }
+                it.margin = m
+                items[k] = it
+                k += 1
+            }
+            free_left = 0.0
+        }
+        let mode = lay_justify_mode(justify, free_left, count)
+        if is_reverse {
+            let n: u64 = 0
+            let j = line.end
+            while j > line.start {
+                j -= 1
+                let it = items[j]
+                it.offset_main = lay_align_offset(
+                    mode, free_left, count, gap_main, is_reverse, n == 0,
+                )
+                items[j] = it
+                n += 1
+            }
+        } else {
+            let n: u64 = 0
+            k = line.start
+            while k < line.end {
+                let it = items[k]
+                it.offset_main = lay_align_offset(
+                    mode, free_left, count, gap_main, is_reverse, n == 0,
+                )
+                items[k] = it
+                n += 1
+                k += 1
+            }
+        }
+        li5 += 1
+    }
+
+    // Cross-axis auto margins and alignment.
+    let li6: u64 = 0
+    while li6 < lines.len() {
+        let line = lines[li6]
+        let max_baseline: f32 = 0.0
+        let max_baseline_bottom: f32 = 0.0
+        let k: u64 = line.start
+        while k < line.end {
+            let it = items[k]
+            if it.baseline > max_baseline { max_baseline = it.baseline }
+            if lay_participates_baseline(it, is_row) {
+                let outer_cross = if is_row { it.outer_target_h } else { it.outer_target_w }
+                let bottom = outer_cross - it.baseline
+                if bottom > max_baseline_bottom { max_baseline_bottom = bottom }
+            }
+            k += 1
+        }
+        k = line.start
+        while k < line.end {
+            let it = items[k]
+            let outer_cross = if is_row { it.outer_target_h } else { it.outer_target_w }
+            let free = line.cross_size - outer_cross
+            let auto_start = lay_auto_cross_start(it, is_row)
+            let auto_end = lay_auto_cross_end(it, is_row)
+            if auto_start || auto_end {
+                let m = it.margin
+                if auto_start && auto_end {
+                    if is_row {
+                        m.top = free / 2.0
+                        m.bottom = free / 2.0
+                    } else {
+                        m.left = free / 2.0
+                        m.right = free / 2.0
+                    }
+                } else if auto_start {
+                    if is_row { m.top = free } else { m.left = free }
+                } else {
+                    if is_row { m.bottom = free } else { m.right = free }
+                }
+                it.margin = m
+            } else {
+                it.offset_cross = lay_cross_offset(
+                    it.align,
+                    is_row,
+                    is_wrap_reverse,
+                    free,
+                    max_baseline,
+                    max_baseline_bottom,
+                    it.baseline,
+                    outer_cross,
+                )
+            }
+            items[k] = it
+            k += 1
+        }
+        li6 += 1
+    }
+
+    // Determine container cross size.
+    let total_line_cross: f32 = 0.0
+    let li7: u64 = 0
+    while li7 < lines.len() {
+        total_line_cross += lines[li7].cross_size
+        li7 += 1
+    }
+    let total_cross_gap = if lines.len() > 1 {
+        gap_cross * (lines.len() - 1).to_f32()
+    } else {
+        0.0
+    }
+    let cross_pb_total = if is_row { pb_h } else { pb_w }
+    let cross_min_total = if is_row { min_h } else { min_w }
+    let cross_max_total = if is_row { max_h } else { max_w }
+    let outer_cross = std.f32.max(
+        lay_clamp(
+            match known_cross_size {
+                .Some(v) => v,
+                .None => total_line_cross + total_cross_gap + cross_pb_total,
+            },
+            cross_min_total,
+            cross_max_total,
+        ),
+        cross_pb_total,
+    )
+    let inner_cross = std.f32.max(outer_cross - cross_pb_total, 0.0)
+    if is_row {
+        container_h = outer_cross
+        inner_container_h = inner_cross
+    } else {
+        container_w = outer_cross
+        inner_container_w = inner_cross
+    }
+
+    if !write {
+        return LayOut { width: container_w, height: container_h, baseline: .None }
+    }
+
+    // Align lines per align-content (NSH's default is flex-start).
+    let free_lines = inner_cross - total_line_cross - total_cross_gap
+    let line_mode = lay_justify_mode(.Start, free_lines, lines.len())
+    if is_wrap_reverse {
+        let n: u64 = 0
+        let j = lines.len()
+        while j > 0 {
+            j -= 1
+            lines[j].offset_cross = lay_align_offset(
+                line_mode, free_lines, lines.len(), gap_cross, is_wrap_reverse, n == 0,
+            )
+            n += 1
+        }
+    } else {
+        let n: u64 = 0
+        let li8: u64 = 0
+        while li8 < lines.len() {
+            lines[li8].offset_cross = lay_align_offset(
+                line_mode, free_lines, lines.len(), gap_cross, is_wrap_reverse, n == 0,
+            )
+            n += 1
+            li8 += 1
+        }
+    }
+
+    // Final layout pass.
+    let total_offset_cross = if is_row { pb.top } else { pb.left }
+    let line_baseline: Option<f32> = .None
+    let line_index: u64 = 0
+    while line_index < lines.len() {
+        let real_line = if is_wrap_reverse { lines.len() - 1 - line_index } else { line_index }
+        let line = lines[real_line]
+        let line_offset_cross = line.offset_cross
+        let total_offset_main = if is_row { pb.left } else { pb.top }
+        let count = line.end - line.start
+        let step: u64 = 0
+        while step < count {
+            let k = if is_reverse {
+                line.end - 1 - step
+            } else {
+                line.start + step
+            }
+            let it = items[k]
+            let def_h: bool = if is_row {
+                let has_auto_cross = lay_auto_cross_start(it, is_row) || lay_auto_cross_end(it, is_row)
+                let is_stretch = !has_auto_cross && it.align == .Stretch && it.size_h.is_none()
+                is_stretch || it.size_h.is_some()
+            } else {
+                has_def_main || it.flex_basis_def
+            }
+            let avail_cw = std.f32.max(container_w - it.margin.left - it.margin.right, 0.0)
+            let avail_ch = std.f32.max(container_h - it.margin.top - it.margin.bottom, 0.0)
+            let inp_c = LayInput {
+                known_w: .Some(it.target_w),
+                known_h: .Some(it.target_h),
+                def_w: true,
+                def_h: def_h,
+                parent_w: node_inner_w,
+                parent_h: node_inner_h,
+                avail_w: .Definite(avail_cw),
+                avail_h: .Definite(avail_ch),
+                inherent: false,
+                settle_depth: inp.settle_depth,
+            }
+            let out = lay_run_node(
+                tree, prepareds, text_index, mut layouts, it.node, inp_c, true,
+            )
+            let offset_main = total_offset_main
+                + it.offset_main
+                + lay_margin_main_start(it, is_row)
+                + if is_row { it.rel_x } else { it.rel_y }
+            let offset_cross = total_offset_cross
+                + it.offset_cross
+                + line_offset_cross
+                + lay_margin_cross_start(it, is_row)
+                + if is_row { it.rel_y } else { it.rel_x }
+            let loc_x = if is_row { offset_main } else { offset_cross }
+            let loc_y = if is_row { offset_cross } else { offset_main }
+            layouts[it.node.to_u64()] = LayBox { x: loc_x, y: loc_y, w: out.width, h: out.height }
+            let inner_baseline = match out.baseline {
+                .Some(v) => v,
+                .None => out.height,
+            }
+            let item_baseline = if is_row {
+                total_offset_cross + it.offset_cross + line_offset_cross
+                    + it.margin.top + inner_baseline
+            } else {
+                total_offset_main + it.offset_main + it.margin.top + inner_baseline
+            }
+            if line_index == 0 && step == 0 {
+                line_baseline = .Some(item_baseline)
+            }
+            total_offset_main += it.offset_main
+                + lay_margin_main_sum(it, is_row)
+                + lay_main_of(out.width, out.height, is_row)
+            step += 1
+        }
+        total_offset_cross += line_offset_cross + line.cross_size
+        line_index += 1
+    }
+
+    // Absolute children are positioned against this node's padding box.
+    let oi: u64 = 0
+    while oi < child_count {
+        let child = tree.nodes[idx].children[oi]
+        let cidx = child.to_u64()
+        if tree.nodes[cidx].style.position == .Absolute {
+            lay_layout_absolute(
+                tree, prepareds, text_index, mut layouts, child,
+                container_w, container_h, border, pad, is_row, is_reverse, is_wrap_reverse,
+                justify, align_items,
+            )
+        }
+        oi += 1
+    }
+
+    LayOut { width: container_w, height: container_h, baseline: line_baseline }
+}
+
+pub fn Tree.layout(mut tree: Tree, viewport: bsh.geometry.Size) {
+    let n = tree.nodes.len()
+    let zero_frame = bsh.geometry.bounds(
+        bsh.geometry.point(0.0, 0.0),
+        bsh.geometry.size(0.0, 0.0),
+    )
+    let fi: u64 = 0
+    while fi < n {
+        tree.nodes[fi].frame = zero_frame
+        fi += 1
+    }
+
+    let text_index: Vec<u64> = Vec.filled(n, std.u64.MAX)
+    let prepareds: Vec<bsh.measure.Prepared> = Vec.new()
+    let ti: u64 = 0
+    while ti < n {
+        if tree.nodes[ti].kind == .Text && tree.nodes[ti].style.display != .None {
+            let prepared = lay_prepare_text(tree, ti)
+            prepareds.push(prepared)
+            text_index[ti] = prepareds.len() - 1
+        }
+        ti += 1
+    }
+
+    let layouts: Vec<LayBox> = Vec.filled(n, LayBox {})
+    let root_in = LayInput {
+        known_w: .Some(viewport.width),
+        known_h: .Some(viewport.height),
+        def_w: true,
+        def_h: true,
+        parent_w: .Some(viewport.width),
+        parent_h: .Some(viewport.height),
+        avail_w: .Definite(viewport.width),
+        avail_h: .Definite(viewport.height),
+        inherent: true,
+    }
+    let root_out = lay_run_node(tree, prepareds, text_index, mut layouts, 1, root_in, true)
+    layouts[1] = LayBox {
+        x: 0.0,
+        y: 0.0,
+        w: root_out.width,
+        h: root_out.height,
+    }
+    let rounded: Vec<LayBox> = Vec.filled(n, LayBox {})
+    lay_round_pass(
+        tree, layouts, mut rounded, 1, 0.0, 0.0, LayOrigin {}, false,
+    )
+    let fi2: u64 = 0
+    while fi2 < n {
+        let b = rounded[fi2]
+        tree.nodes[fi2].frame = bsh.geometry.bounds(
+            bsh.geometry.point(b.x, b.y),
+            bsh.geometry.size(b.w, b.h),
+        )
+        fi2 += 1
+    }
+}
+
+priv fn lay_test_pct(fraction: f32) -> bsh.geometry.Length {
+    bsh.geometry.Length.from_definite(bsh.geometry.relative(fraction))
+}
+
+priv fn lay_test_close(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 0.001
+}
+
+test "layout: layout stretches columns and rounds frames" {
+    let tree = Tree.new()
+    tree.nodes.push(Node {
+        kind: .View
+        parent: 1u32
+        style: Style {
+            height: lay_test_pct(1.0)
+            padding: Edges { top: pt(64.0), bottom: pt(24.0), left: pt(24.0), right: pt(24.0) }
+        }
+    })
+    tree.nodes[1].children.push(2u32)
+    tree.nodes.push(Node {
+        kind: .Text
+        parent: 2u32
+        content: "Current value"
+        style: Style { font: Font { size: .Some(14.0) } }
+    })
+    tree.nodes[2].children.push(3u32)
+    tree.layout(bsh.geometry.size(390.0, 844.0))
+    let root = tree.nodes[1].frame
+    assert lay_test_close(root.origin.x, 0.0) && lay_test_close(root.origin.y, 0.0)
+    assert lay_test_close(root.size.width, 390.0) && lay_test_close(root.size.height, 844.0)
+    let card = tree.nodes[2].frame
+    assert lay_test_close(card.origin.x, 0.0) && lay_test_close(card.origin.y, 0.0)
+    assert lay_test_close(card.size.width, 390.0) && lay_test_close(card.size.height, 844.0)
+    let text = tree.nodes[3].frame
+    assert lay_test_close(text.origin.x, 24.0) && lay_test_close(text.origin.y, 64.0)
+    assert lay_test_close(text.size.width, 342.0) && lay_test_close(text.size.height, 17.0)
+}
+
+test "layout: row justification centres and spaces items" {
+    let tree = Tree.new()
+    tree.nodes[1].style = Style {
+        direction: .Row
+        justify: .SpaceBetween
+        align_items: .Center
+    }
+    tree.nodes.push(Node {
+        kind: .View
+        parent: 1u32
+        style: Style { width: pt(20.0), height: pt(10.0) }
+    })
+    tree.nodes[1].children.push(2u32)
+    tree.nodes.push(Node {
+        kind: .View
+        parent: 1u32
+        style: Style { width: pt(30.0), height: pt(20.0) }
+    })
+    tree.nodes[1].children.push(3u32)
+    tree.layout(bsh.geometry.size(100.0, 50.0))
+    let a = tree.nodes[2].frame
+    let b = tree.nodes[3].frame
+    assert lay_test_close(a.origin.x, 0.0) && lay_test_close(a.origin.y, 20.0)
+    assert lay_test_close(a.size.width, 20.0) && lay_test_close(a.size.height, 10.0)
+    assert lay_test_close(b.origin.x, 70.0) && lay_test_close(b.origin.y, 15.0)
+    assert lay_test_close(b.size.width, 30.0) && lay_test_close(b.size.height, 20.0)
+}
+
+test "layout: grow and shrink distribute free space" {
+    let tree = Tree.new()
+    tree.nodes[1].style = Style { direction: .Row, align_items: .Start }
+    tree.nodes.push(Node {
+        kind: .View
+        parent: 1u32
+        style: Style { width: pt(20.0), height: pt(10.0), grow: 1.0 }
+    })
+    tree.nodes[1].children.push(2u32)
+    tree.nodes.push(Node {
+        kind: .View
+        parent: 1u32
+        style: Style { width: pt(30.0), height: pt(10.0), grow: 1.0 }
+    })
+    tree.nodes[1].children.push(3u32)
+    tree.layout(bsh.geometry.size(100.0, 10.0))
+    assert lay_test_close(tree.nodes[2].frame.size.width, 45.0)
+    assert lay_test_close(tree.nodes[3].frame.origin.x, 45.0)
+    assert lay_test_close(tree.nodes[3].frame.size.width, 55.0)
+
+    let shrink_tree = Tree.new()
+    shrink_tree.nodes[1].style = Style { direction: .Row, align_items: .Start }
+    shrink_tree.nodes.push(Node {
+        kind: .View
+        parent: 1u32
+        style: Style { width: pt(40.0), height: pt(10.0), shrink: 1.0 }
+    })
+    shrink_tree.nodes[1].children.push(2u32)
+    shrink_tree.nodes.push(Node {
+        kind: .View
+        parent: 1u32
+        style: Style { width: pt(40.0), height: pt(10.0), shrink: 1.0 }
+    })
+    shrink_tree.nodes[1].children.push(3u32)
+    shrink_tree.layout(bsh.geometry.size(50.0, 10.0))
+    assert lay_test_close(shrink_tree.nodes[2].frame.size.width, 25.0)
+    assert lay_test_close(shrink_tree.nodes[3].frame.origin.x, 25.0)
+    assert lay_test_close(shrink_tree.nodes[3].frame.size.width, 25.0)
+}
+
+test "layout: min and max clamp percentage sizes" {
+    let tree = Tree.new()
+    tree.nodes[1].style = Style { align_items: .Start }
+    tree.nodes.push(Node {
+        kind: .View
+        parent: 1u32
+        style: Style {
+            width: lay_test_pct(0.5)
+            height: pt(10.0)
+            max_width: pt(30.0)
+        }
+    })
+    tree.nodes[1].children.push(2u32)
+    tree.nodes.push(Node {
+        kind: .View
+        parent: 1u32
+        style: Style {
+            width: lay_test_pct(0.5)
+            height: pt(10.0)
+            min_width: pt(60.0)
+        }
+    })
+    tree.nodes[1].children.push(3u32)
+    tree.layout(bsh.geometry.size(100.0, 100.0))
+    assert lay_test_close(tree.nodes[2].frame.size.width, 30.0)
+    assert lay_test_close(tree.nodes[3].frame.origin.y, 10.0)
+    assert lay_test_close(tree.nodes[3].frame.size.width, 60.0)
+}
+
+test "layout: percent padding resolves in a content-sized column" {
+    let tree = Tree.new()
+    tree.nodes[1].style = Style { align_items: .Start }
+    tree.nodes.push(Node {
+        kind: .View
+        parent: 1u32
+    })
+    tree.nodes[1].children.push(2u32)
+    tree.nodes.push(Node {
+        kind: .View
+        parent: 2u32
+        style: Style { width: pt(120.0), height: pt(10.0) }
+    })
+    tree.nodes[2].children.push(3u32)
+    tree.nodes.push(Node {
+        kind: .View
+        parent: 2u32
+        style: Style { padding: Edges { top: lay_test_pct(0.2) } }
+    })
+    tree.nodes[2].children.push(4u32)
+    tree.nodes.push(Node {
+        kind: .View
+        parent: 4u32
+        style: Style { width: pt(40.0), height: pt(10.0) }
+    })
+    tree.nodes[4].children.push(5u32)
+    tree.layout(bsh.geometry.size(200.0, 100.0))
+    let column = tree.nodes[2].frame
+    assert lay_test_close(column.size.width, 120.0)
+    assert lay_test_close(column.size.height, 44.0)
+    let padded = tree.nodes[4].frame
+    assert lay_test_close(padded.origin.y, 10.0)
+    assert lay_test_close(padded.size.width, 120.0)
+    assert lay_test_close(padded.size.height, 34.0)
+    assert lay_test_close(tree.nodes[5].frame.origin.y, 24.0)
+}
+
+test "layout: wrap and wrap-reverse arrange lines" {
+    let tree = Tree.new()
+    tree.nodes[1].style = Style { direction: .Row, wrap: .Wrap, align_items: .Start }
+    tree.nodes.push(Node {
+        kind: .View
+        parent: 1u32
+        style: Style { width: pt(60.0), height: pt(10.0) }
+    })
+    tree.nodes[1].children.push(2u32)
+    tree.nodes.push(Node {
+        kind: .View
+        parent: 1u32
+        style: Style { width: pt(60.0), height: pt(10.0) }
+    })
+    tree.nodes[1].children.push(3u32)
+    tree.layout(bsh.geometry.size(100.0, 100.0))
+    assert lay_test_close(tree.nodes[2].frame.origin.y, 0.0)
+    assert lay_test_close(tree.nodes[3].frame.origin.y, 10.0)
+
+    let reverse = Tree.new()
+    reverse.nodes[1].style = Style {
+        direction: .Row
+        wrap: .WrapReverse
+        align_items: .Start
+    }
+    reverse.nodes.push(Node {
+        kind: .View
+        parent: 1u32
+        style: Style { width: pt(60.0), height: pt(10.0) }
+    })
+    reverse.nodes[1].children.push(2u32)
+    reverse.nodes.push(Node {
+        kind: .View
+        parent: 1u32
+        style: Style { width: pt(60.0), height: pt(10.0) }
+    })
+    reverse.nodes[1].children.push(3u32)
+    reverse.layout(bsh.geometry.size(100.0, 100.0))
+    assert lay_test_close(reverse.nodes[2].frame.origin.y, 90.0)
+    assert lay_test_close(reverse.nodes[3].frame.origin.y, 80.0)
+}
+
+test "layout: absolute children honour insets stretch and auto margins" {
+    let tree = Tree.new()
+    tree.nodes.push(Node {
+        kind: .View
+        parent: 1u32
+        style: Style {
+            position: .Absolute
+            inset: Edges {
+                left: pt(10.0)
+                right: bsh.geometry.Length.Auto
+                top: pt(20.0)
+                bottom: bsh.geometry.Length.Auto
+            }
+            width: pt(30.0)
+            height: pt(40.0)
+        }
+    })
+    tree.nodes[1].children.push(2u32)
+    tree.nodes.push(Node {
+        kind: .View
+        parent: 1u32
+        style: Style {
+            position: .Absolute
+            inset: Edges { left: pt(10.0), right: pt(10.0), top: pt(5.0), bottom: pt(5.0) }
+        }
+    })
+    tree.nodes[1].children.push(3u32)
+    tree.nodes.push(Node {
+        kind: .View
+        parent: 1u32
+        style: Style {
+            position: .Absolute
+            inset: Edges {
+                left: pt(0.0)
+                right: pt(0.0)
+                top: pt(0.0)
+                bottom: bsh.geometry.Length.Auto
+            }
+            margin: Edges {
+                left: bsh.geometry.Length.Auto
+                right: bsh.geometry.Length.Auto
+            }
+            width: pt(20.0)
+            height: pt(10.0)
+        }
+    })
+    tree.nodes[1].children.push(4u32)
+    tree.layout(bsh.geometry.size(100.0, 100.0))
+    let a = tree.nodes[2].frame
+    assert lay_test_close(a.origin.x, 10.0) && lay_test_close(a.origin.y, 20.0)
+    assert lay_test_close(a.size.width, 30.0) && lay_test_close(a.size.height, 40.0)
+    let b = tree.nodes[3].frame
+    assert lay_test_close(b.origin.x, 10.0) && lay_test_close(b.origin.y, 5.0)
+    assert lay_test_close(b.size.width, 80.0) && lay_test_close(b.size.height, 90.0)
+    let c = tree.nodes[4].frame
+    assert lay_test_close(c.origin.x, 40.0) && lay_test_close(c.size.width, 20.0)
+}
+
+test "layout: text measures intrinsic width and wraps at its box" {
+    let tree = Tree.new()
+    tree.nodes[1].style = Style { align_items: .Start }
+    tree.nodes.push(Node {
+        kind: .Text
+        parent: 1u32
+        content: "hello"
+        style: Style { font: Font { size: .Some(10.0) } }
+    })
+    tree.nodes[1].children.push(2u32)
+    tree.nodes.push(Node {
+        kind: .Text
+        parent: 1u32
+        content: "abcdefghij"
+        style: Style { width: pt(20.0), font: Font { size: .Some(10.0) } }
+    })
+    tree.nodes[1].children.push(3u32)
+    tree.layout(bsh.geometry.size(100.0, 100.0))
+    let a = tree.nodes[2].frame
+    assert lay_test_close(a.size.width, 28.0) && lay_test_close(a.size.height, 12.0)
+    let b = tree.nodes[3].frame
+    assert lay_test_close(b.origin.y, 12.0)
+    assert lay_test_close(b.size.width, 20.0)
+    assert lay_test_close(b.size.height, 36.0)
+}
+
+test "layout: reflow updates frames and hidden subtrees stay empty" {
+    let tree = Tree.new()
+    tree.nodes[1].style = Style { align_items: .Start }
+    tree.nodes.push(Node {
+        kind: .View
+        parent: 1u32
+        style: Style { width: pt(20.0), height: pt(10.0) }
+    })
+    tree.nodes[1].children.push(2u32)
+    tree.nodes.push(Node {
+        kind: .View
+        parent: 1u32
+        style: Style { display: .None }
+    })
+    tree.nodes[1].children.push(3u32)
+    tree.nodes.push(Node {
+        kind: .View
+        parent: 3u32
+        style: Style { width: pt(10.0), height: pt(10.0) }
+    })
+    tree.nodes[3].children.push(4u32)
+    tree.layout(bsh.geometry.size(100.0, 100.0))
+    assert lay_test_close(tree.nodes[2].frame.size.width, 20.0)
+    assert tree.nodes[3].frame.size.width == 0.0 && tree.nodes[4].frame.size.height == 0.0
+    tree.nodes[2].style = Style { width: pt(40.0), height: pt(10.0) }
+    tree.nodes[3].style = Style {}
+    tree.layout(bsh.geometry.size(100.0, 100.0))
+    assert lay_test_close(tree.nodes[2].frame.size.width, 40.0)
+    let shown = tree.nodes[3].frame
+    assert lay_test_close(shown.origin.y, 10.0)
+    assert lay_test_close(shown.size.width, 10.0) && lay_test_close(shown.size.height, 10.0)
+    assert lay_test_close(tree.nodes[4].frame.size.width, 10.0)
+}
+
+test "layout: frame rounding uses absolute edges" {
+    let tree = Tree.new()
+    tree.nodes[1].style = Style { align_items: .Start }
+    tree.nodes.push(Node {
+        kind: .View
+        parent: 1u32
+        style: Style { width: pt(30.0), height: pt(10.4) }
+    })
+    tree.nodes[1].children.push(2u32)
+    tree.nodes.push(Node {
+        kind: .View
+        parent: 1u32
+        style: Style { width: pt(30.0), height: pt(10.4) }
+    })
+    tree.nodes[1].children.push(3u32)
+    tree.layout(bsh.geometry.size(100.0, 100.0))
+    let a = tree.nodes[2].frame
+    let b = tree.nodes[3].frame
+    assert lay_test_close(a.origin.y, 0.0) && lay_test_close(a.size.height, 10.0)
+    assert lay_test_close(b.origin.y, 10.0) && lay_test_close(b.size.height, 11.0)
+}

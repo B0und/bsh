@@ -1,0 +1,317 @@
+/// In-file tests for the Tailwind compiler and CSS color/length parsers.
+namespace bsh.tailwind
+
+priv fn lookup(props: Vec<Applied>, key: str) -> Option<AppliedValue> {
+    for p in props {
+        if p.key == key { return .Some(p.value.clone()) }
+    }
+    .None
+}
+
+priv fn assert_num(classes: str, key: str, cx: Context, want: f64) {
+    let c = compile(classes)
+    assert c.unknown_classes().len() == 0u64
+    match lookup(c.resolved(cx), key) {
+        .Some(.Number(v)) => assert std.f64.abs(v - want) < 0.001
+        _ => assert false
+    }
+}
+
+priv fn assert_text(classes: str, key: str, cx: Context, want: str) {
+    let c = compile(classes)
+    assert c.unknown_classes().len() == 0u64
+    match lookup(c.resolved(cx), key) {
+        .Some(.Text(s)) => assert s == want
+        _ => assert false
+    }
+}
+
+priv fn assert_rejected(token: str) {
+    let c = compile(token)
+    let bad = c.unknown_classes()
+    assert bad.len() == 1u64
+    assert bad[0] == token
+    assert !c.is_empty() || bad.len() > 0u64
+    assert c.is_empty()
+    assert !utility_supported(token)
+}
+
+priv fn assert_eq_hex(c: Option<bsh.color.Hsla>, want: u32) {
+    let value = c ?? bsh.color.transparent_black()
+    assert value.to_rgb().to_packed() == want
+}
+
+test "default palette, opacity modifiers and CSS colors match Rust" {
+    let cx = Context {}
+    assert_text("bg-red-500", "backgroundColor", cx, "#fb2c36ff")
+    assert_text("bg-blue-500 text-white border border-black", "backgroundColor", cx, "#2b7fffff")
+    assert_text("bg-blue-500 text-white border border-black", "color", cx, "#ffffffff")
+    assert_text("bg-blue-500 text-white border border-black", "borderColor", cx, "#000000ff")
+    assert_num("bg-blue-500 text-white border border-black", "borderWidth", cx, 1.0)
+    assert_text("bg-red-500/50", "backgroundColor", cx, "#fb2c3680")
+    assert_text("bg-[#1234]", "backgroundColor", cx, "#11223344")
+    assert_text("bg-[rgb(1_2_3/0.5)]", "backgroundColor", cx, "#01020380")
+    assert_text("bg-[hsl(0_100%_50%)]", "backgroundColor", cx, "#ff0000ff")
+    assert_text("bg-[rebeccapurple]", "backgroundColor", cx, "#663399ff")
+    assert_text("bg-[color-mix(in_srgb,red_25%,blue)]", "backgroundColor", cx, "#4000bfff")
+    assert_text("bg-[color-mix(in_oklab,white,black)]", "backgroundColor", cx, "#636363ff")
+    assert_eq_hex(parse_color("#abc"), 0xaa_bb_ccff)
+    assert_eq_hex(parse_color("rgb(100% 0% 0% / 25%)"), 0xff00_0040)
+    assert_eq_hex(parse_color("hsl(120, 100%, 25%)"), 0x0080_00ff)
+    assert_eq_hex(parse_color("oklch(1 0 0)"), 0xffff_ffff)
+    assert_eq_hex(parse_color("oklab(0 0 0)"), 0x0000_00ff)
+    assert_eq_hex(parse_color("transparent"), 0x0000_0000)
+    assert parse_color("not-a-color") is .None
+}
+
+test "lengths, fractions, calc and logical sides match Rust" {
+    let cx = Context {}
+    assert_num("p-4 px-[13px] pt-[1.5rem]", "padding", cx, 16.0)
+    assert_num("p-4 px-[13px] pt-[1.5rem]", "paddingHorizontal", cx, 13.0)
+    assert_num("p-4 px-[13px] pt-[1.5rem]", "paddingTop", cx, 24.0)
+    assert_num("-mt-1 mb-auto", "marginTop", cx, -4.0)
+    assert_text("-mt-1 mb-auto", "marginBottom", cx, "auto")
+    assert_num("gap-2 gap-x-3", "rowGap", cx, 8.0)
+    assert_num("gap-2 gap-x-3", "columnGap", cx, 12.0)
+    assert_text("w-1/2", "width", cx, "50.0%")
+    assert_text("w-full", "width", cx, "100.0%")
+    assert_num("size-10", "width", cx, 40.0)
+    assert_num("size-10", "height", cx, 40.0)
+    assert_num("min-w-0 max-w-prose", "minWidth", cx, 0.0)
+    assert_num("min-w-0 max-w-prose", "maxWidth", cx, 520.0)
+    assert_num("w-[calc(10px+5px)]", "width", cx, 15.0)
+    assert_num("w-[calc(2rem*2)]", "width", cx, 64.0)
+    assert_num("w-[calc(10px-5px)]", "width", cx, 5.0)
+    let win = Context { window_width: 390.0, window_height: 844.0 }
+    // w-screen resolves to a Number (window width), not Text.
+    let ws = compile("w-screen")
+    match lookup(ws.resolved(win), "width") {
+        .Some(.Number(v)) => assert std.f64.abs(v - 390.0) < 0.001
+        _ => assert false
+    }
+    let hd = compile("h-dvh")
+    match lookup(hd.resolved(win), "height") {
+        .Some(.Number(v)) => assert std.f64.abs(v - 844.0) < 0.001
+        _ => assert false
+    }
+    assert_num("absolute top-2 left-4", "top", win, 8.0)
+    assert_num("absolute top-2 left-4", "left", win, 16.0)
+    assert_text("absolute top-2 left-4", "position", win, "absolute")
+    // Physical left/right keep their sides; logical `ps` follows direction.
+    assert_num("ps-4 ps-2", "paddingLeft", cx, 8.0)
+    assert_num("rtl:ps-4 ps-2", "paddingLeft", cx, 8.0)
+    assert_num("rtl:ps-4 ps-2", "paddingRight", Context { rtl: true }, 16.0)
+    assert_text("text-start", "textAlign", cx, "left")
+    assert_text("text-start", "textAlign", Context { rtl: true }, "right")
+    assert_text("text-end", "textAlign", Context { rtl: true }, "left")
+}
+
+test "flex direction defaults and later utility precedence" {
+    let cx = Context {}
+    assert_text("flex", "display", cx, "flex")
+    assert_text("flex", "flexDirection", cx, "row")
+    assert_text("flex-col flex", "flexDirection", cx, "column")
+    assert_text("flex flex-col", "flexDirection", cx, "column")
+    assert_text("flex-row flex-col", "flexDirection", cx, "column")
+    assert_text("flex-row-reverse", "flexDirection", cx, "row-reverse")
+    assert_text("flex-wrap-reverse", "flexWrap", cx, "wrap-reverse")
+    assert_num("flex-1", "flexGrow", cx, 1.0)
+    assert_num("flex-1", "flexShrink", cx, 1.0)
+    assert_num("flex-1", "flexBasis", cx, 0.0)
+    assert_num("flex-[2]", "flexGrow", cx, 2.0)
+    assert_num("flex-[3_0_50%]", "flexGrow", cx, 3.0)
+    assert_num("flex-[3_0_50%]", "flexShrink", cx, 0.0)
+    assert_text("flex-[3_0_50%]", "flexBasis", cx, "50.0%")
+    assert_text("flex-[auto]", "flexBasis", cx, "auto")
+    assert_num("grow-2 shrink-0", "flexGrow", cx, 2.0)
+    assert_num("grow-2 shrink-0", "flexShrink", cx, 0.0)
+    assert_num("basis-1/3 flex-1", "flexBasis", cx, 0.0)
+    assert_text("justify-between items-center self-end", "justifyContent", cx, "space-between")
+    assert_text("justify-between items-center self-end", "alignItems", cx, "center")
+    assert_text("justify-between items-center self-end", "alignSelf", cx, "flex-end")
+}
+
+test "typography, borders, opacity and aspect ratio" {
+    let cx = Context {}
+    assert_num("text-sm font-bold italic text-center", "fontSize", cx, 14.0)
+    assert_num("text-sm font-bold italic text-center", "fontWeight", cx, 700.0)
+    assert_text("text-sm font-bold italic text-center", "fontStyle", cx, "italic")
+    assert_text("text-sm font-bold italic text-center", "textAlign", cx, "center")
+    assert_num("leading-6 text-sm", "lineHeight", cx, 24.0)
+    assert_num("text-sm/6", "lineHeight", cx, 24.0)
+    assert_num("text-sm/6", "fontSize", cx, 14.0)
+    assert_num("text-[14px]/6", "fontSize", cx, 14.0)
+    assert_num("text-[14px]/6", "lineHeight", cx, 24.0)
+    assert_text("text-[color:red]", "color", cx, "#ff0000ff")
+    assert_num("rounded-lg border-[3px]", "borderRadius", cx, 8.0)
+    assert_num("rounded-lg border-[3px]", "borderWidth", cx, 3.0)
+    assert_text("rounded-lg border-[3px]", "borderColor", cx, "#000000ff")
+    assert_text("border-[#123] border", "borderColor", cx, "#112233ff")
+    assert_num("opacity-50", "opacity", cx, 0.5)
+    assert_num("aspect-video", "aspectRatio", cx, 16.0 / 9.0)
+    assert_num("aspect-[3/2]", "aspectRatio", cx, 1.5)
+    assert_text("overflow-x-hidden", "overflow", cx, "hidden")
+    assert_num("z-10", "zIndex", cx, 10.0)
+    assert_num("-z-2", "zIndex", cx, -2.0)
+}
+
+test "currentColor resolves from the node's text color" {
+    let cx = Context {}
+    assert_text("border text-blue-500", "borderColor", cx, "#2b7fffff")
+    assert_text("border text-blue-500 bg-red-500 border-red-500", "borderColor", cx, "#fb2c36ff")
+    assert_text("border", "borderColor", cx, "#000000ff")
+    assert_text("border", "borderColor", Context { current_color: .Some(0x1234_56ffu32) }, "#123456ff")
+    assert_text("bg-current/50 text-blue-500", "backgroundColor", cx, "#2b7fff80")
+}
+
+test "important and variant rank precedence match Tailwind" {
+    let cx = Context {}
+    assert_text("bg-red-500 bg-blue-500", "backgroundColor", cx, "#2b7fffff")
+    assert_text("bg-blue-500! bg-red-500", "backgroundColor", cx, "#2b7fffff")
+    assert_text("!bg-blue-500 bg-red-500", "backgroundColor", cx, "#2b7fffff")
+    let hov = Context { states: STATE_HOVERED }
+    assert_text("bg-blue-500 hover:bg-red-500", "backgroundColor", cx, "#2b7fffff")
+    assert_text("bg-blue-500 hover:bg-red-500", "backgroundColor", hov, "#fb2c36ff")
+    assert_text("hover:bg-red-500 bg-blue-500", "backgroundColor", hov, "#fb2c36ff")
+    assert_text("hover:bg-red-500 hover:bg-blue-500", "backgroundColor", hov, "#2b7fffff")
+    let hf = Context { states: STATE_HOVERED | STATE_FOCUSED }
+    assert_text("hover:bg-red-500 focus:hover:bg-blue-500", "backgroundColor", hf, "#2b7fffff")
+    let dh = Context { env: ClassEnvironment { dark: true }, states: STATE_HOVERED }
+    assert_text("dark:bg-red-500 dark:hover:bg-blue-500", "backgroundColor", dh, "#2b7fffff")
+    // Interaction variants do not match a disabled view; value variants do.
+    let pd = Context { states: STATE_PRESSED | STATE_DISABLED }
+    assert_text("bg-blue-500 active:bg-red-500", "backgroundColor", pd, "#2b7fffff")
+    assert_num("opacity-25 active:opacity-100 disabled:opacity-50", "opacity", pd, 0.5)
+    assert_num("opacity-25 active:opacity-100 disabled:opacity-50", "opacity", Context { states: STATE_PRESSED }, 1.0)
+    assert_text("bg-blue-500 hover:bg-red-500", "backgroundColor",
+        Context { states: STATE_HOVERED | STATE_DISABLED }, "#2b7fffff")
+}
+
+test "environment, platform, pointer, motion and container variants" {
+    let base = Context { window_width: 390.0, window_height: 844.0 }
+    assert_text("dark:bg-zinc-900 bg-white", "backgroundColor", base, "#ffffffff")
+    assert_text("dark:bg-zinc-900 bg-white", "backgroundColor",
+        Context { env: ClassEnvironment { dark: true } }, "#18181bff")
+    let wide = Context { window_width: 800.0, window_height: 600.0 }
+    let narrow = Context { window_width: 700.0, window_height: 600.0 }
+    assert_text("md:bg-red-500 bg-blue-500", "backgroundColor", wide, "#fb2c36ff")
+    assert_text("md:bg-red-500 bg-blue-500", "backgroundColor", narrow, "#2b7fffff")
+    assert_text("max-md:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { window_width: 767.0 }, "#fb2c36ff")
+    assert_text("max-md:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { window_width: 768.0 }, "#2b7fffff")
+    assert_text("portrait:bg-red-500 bg-blue-500", "backgroundColor", base, "#fb2c36ff")
+    assert_text("landscape:bg-red-500 bg-blue-500", "backgroundColor", wide, "#fb2c36ff")
+    assert_text("pointer-fine:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { env: ClassEnvironment { pointer: .Fine } }, "#fb2c36ff")
+    assert_text("pointer-fine:bg-red-500 bg-blue-500", "backgroundColor", base, "#2b7fffff")
+    assert_text("motion-reduce:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { env: ClassEnvironment { reduce_motion: true } }, "#fb2c36ff")
+    assert_text("terminal:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { env: ClassEnvironment { terminal: true } }, "#fb2c36ff")
+    assert_text("ios:bg-red-500 android:bg-blue-500", "backgroundColor", base, "#fb2c36ff")
+    assert_text("ios:bg-red-500 android:bg-blue-500", "backgroundColor",
+        Context { env: ClassEnvironment { platform: .Android } }, "#2b7fffff")
+    assert_text("web:bg-red-500", "backgroundColor",
+        Context { env: ClassEnvironment { platform: .Web } }, "#fb2c36ff")
+    assert_text("ltr:bg-red-500 bg-blue-500", "backgroundColor", base, "#fb2c36ff")
+    assert_text("rtl:bg-red-500 bg-blue-500", "backgroundColor", Context { rtl: true }, "#fb2c36ff")
+    assert_text("@md:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { containers: [ContainerSize { name: "", width: 500.0 }] }, "#fb2c36ff")
+    assert_text("@md:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { containers: [ContainerSize { name: "", width: 400.0 }] }, "#2b7fffff")
+    assert_text("@md/side:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { containers: [ContainerSize { name: "side", width: 500.0 }] }, "#fb2c36ff")
+}
+
+test "state, aria, data, position and group variants" {
+    let empty = Context {}
+    assert_text("hover:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { states: STATE_HOVERED }, "#fb2c36ff")
+    assert_text("focus:bg-red-500 focus-visible:bg-blue-500", "backgroundColor",
+        Context { states: STATE_FOCUSED | STATE_FOCUS_VISIBLE }, "#2b7fffff")
+    assert_text("checked:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { states: STATE_CHECKED }, "#fb2c36ff")
+    assert_text("aria-expanded:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { states: STATE_EXPANDED }, "#fb2c36ff")
+    assert_text("aria-pressed:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { states: STATE_ARIA_PRESSED }, "#fb2c36ff")
+    assert_text("aria-busy:bg-red-500 aria-invalid:bg-blue-500", "backgroundColor",
+        Context { states: STATE_BUSY | STATE_INVALID }, "#2b7fffff")
+    assert_text("selected:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { states: STATE_SELECTED }, "#fb2c36ff")
+    assert_text("data-open:bg-red-500 data-range-start:bg-blue-500", "backgroundColor",
+        Context { data: ["open", "range-start"] }, "#2b7fffff")
+    assert_text("data-open:bg-red-500 bg-white", "backgroundColor", empty, "#ffffffff")
+    assert_text("first:odd:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { position: POSITION_FIRST | POSITION_ODD }, "#fb2c36ff")
+    assert_text("first:last:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { position: POSITION_FIRST }, "#2b7fffff")
+    assert_text("group-hover:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { groups: [GroupState { name: "", states: STATE_HOVERED }] }, "#fb2c36ff")
+    assert_text("group-hover/side:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { groups: [GroupState { name: "side", states: STATE_HOVERED }] }, "#fb2c36ff")
+    assert_text("group-data-open/side:bg-red-500 bg-blue-500", "backgroundColor",
+        Context { groups: [GroupState { name: "side", data: ["open"] }] }, "#fb2c36ff")
+    assert_text("group-data-open/side:bg-red-500 bg-blue-500", "backgroundColor", empty, "#2b7fffff")
+}
+
+test "structural tokens, ignored hints and explicit rejection" {
+    let c = compile("group group/item @container @container/side")
+    assert c.unknown_classes().len() == 0u64
+    assert c.is_empty()
+    let groups = c.groups()
+    assert groups.len() == 2u64
+    assert groups[0] == ""
+    assert groups[1] == "item"
+    let containers = c.containers()
+    assert containers.len() == 2u64
+    assert containers[0] == ""
+    assert containers[1] == "side"
+    let ignored_classes = compile("will-change-transform isolation-auto appearance-none")
+    assert ignored_classes.unknown_classes().len() == 0u64
+    assert ignored_classes.is_empty()
+    let invalid = [
+        "block", "flow-root", "static", "fixed", "justify-normal", "tracking-wide",
+        "rounded-t-lg", "rounded-smd", "border-t-2", "border-x", "shadow-lg", "ring-2",
+        "outline-none", "truncate", "line-clamp-2", "whitespace-nowrap", "space-x-4",
+        "grid-cols-3", "order-1", "translate-x-2", "scale-110", "rotate-45",
+        "transform", "blur-sm", "transition", "animate-spin", "cursor-pointer",
+        "select-none", "pointer-events-none", "object-cover", "fill-red-500",
+        "stroke-2", "accent-red-500", "tint-red-500", "box-border", "visible",
+        "overflow-auto", "-p-2", "p-full", "w-min", "max-w-fit", "font-sans",
+        "bg-(--primary)", "text-(--x)", "bg-[#fff]junk", "w-[4]", "p-4.1",
+        "p-[-4px]", "w-[-10px]", "border-[-1px]", "rounded-[-1px]", "text-[-1px]",
+        "aspect-[0]", "hover:bg-red-500:", "not-a-class",
+    ]
+    for token in invalid { assert_rejected(token) }
+    assert_rejected("placeholder:text-red-500")
+    assert_rejected("selection:bg-red-500")
+    assert_rejected("peer-checked:bg-red-500")
+    assert_rejected("group-hover:text-red-500:extra")
+    let c = compile("border-t-red-500")
+    assert c.unknown_classes().len() == 1u64
+    assert c.is_empty()
+}
+
+test "CSS parser primitives match css.rs" {
+    let theme = Theme.new()
+    assert css_number(" 2.5 ") == .Some(2.5)
+    assert css_amount("50%") == .Some(0.5)
+    assert css_angle("0.5turn") == .Some(180.0)
+    assert css_angle("rad") is .None
+    assert css_length(theme, "1.5rem") == .Some(24.0)
+    assert css_length(theme, "1pt") == .Some(4.0 / 3.0)
+    assert css_length(theme, "10px") == .Some(10.0)
+    let decoded = arbitrary("[rgb(1_2_3)]")
+    match decoded {
+        .Some(s) => assert s == "rgb(1 2 3)"
+        .None => assert false
+    }
+    assert arbitrary("[]") is .None
+    assert arbitrary("[a]junk") is .None
+    assert utility_supported("p-4")
+    assert !utility_supported("p-4.1")
+    assert format_color_packed(0x3366_99ffu32) == "#336699ff"
+    assert color_hex(bsh.color.rgb(0x336699).to_hsla()) == "#336699ff"
+}

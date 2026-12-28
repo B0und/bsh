@@ -1,0 +1,359 @@
+namespace bsh.js
+
+priv fn svc_test_log(cx: Cx) -> u32 needs { Native } {
+    Native.get(cx, STATE, "consoleLog")
+}
+
+priv fn svc_test_log_len(cx: Cx) -> u32 needs { Native } {
+    Native.length(cx, svc_test_log(cx))
+}
+
+priv fn svc_test_line(cx: Cx, index: u32) -> str needs { Native } {
+    cx.text(Native.at(cx, svc_test_log(cx), index))
+}
+
+test "services: console captures formatted values in STATE.consoleLog" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        cx.install_services()
+        cx.eval(r#"
+            console.log("a", 1, true, null, undefined);
+            console.info([1, 2]);
+            console.debug({ x: 1 });
+            console.warn(function named() {});
+            console.error(new Error("bad"));
+        "#)?
+        assert svc_test_log_len(cx) == 5
+        assert svc_test_line(cx, 0) == "a 1 true null undefined"
+        assert svc_test_line(cx, 1) == "[1,2]"
+        assert svc_test_line(cx, 2) == r#"{"x":1}"#
+        assert svc_test_line(cx, 3) == "[Function named]"
+        let err_line = svc_test_line(cx, 4)
+        assert err_line.starts_with("Error: bad")
+    }
+}
+
+test "services: console drops formatting exceptions and bounds the log" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        cx.install_services()
+        cx.eval(r#"
+            const loop = {};
+            loop.self = loop;
+            console.log(loop);
+            const hostile = {
+                toJSON() { throw new Error("json"); },
+                toString() { throw new Error("text"); },
+            };
+            console.log(hostile);
+        "#)?
+        assert svc_test_log_len(cx) == 2
+        assert svc_test_line(cx, 0) == "[object Object]"
+        assert svc_test_line(cx, 1) == ""
+        cx.eval("globalThis.ok = 1")?
+        assert Native.numeric(cx, Native.get(cx, Native.global(cx), "ok")) == 1.0
+
+        cx.eval(r#"for (let i = 0; i < 700; i++) console.log("line " + i);"#)?
+        assert svc_test_log_len(cx) == 512
+        assert svc_test_line(cx, 0) == "line 188"
+        assert svc_test_line(cx, 511) == "line 699"
+
+        cx.eval(r#"console.log("x".repeat(5000));"#)?
+        let long_line = svc_test_line(cx, 511)
+        assert long_line.len() == 4096
+    }
+}
+
+test "services: timers fire by deadline, pass args and cancel" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        cx.install_services()
+        cx.eval(r#"
+            globalThis.log = [];
+            setTimeout((...a) => log.push("t:" + a.join("/")), 20, 1, "two", 3);
+            setTimeout(() => log.push("a"), 0);
+            const c = setTimeout(() => log.push("cancelled"), 10);
+            clearTimeout(c);
+            let n = 0;
+            const i = setInterval((...a) => {
+                log.push("i:" + a.join("/"));
+                if (++n === 2) clearInterval(i);
+            }, 5, "x", "y");
+        "#)?
+        cx.advance(10)
+        cx.eval(r#"
+            if (log.join(",") !== "a,i:x/y,i:x/y")
+                throw new Error(log.join(","));
+        "#)?
+        cx.advance(15)
+        cx.eval(r#"
+            if (log.join(",") !== "a,i:x/y,i:x/y,t:1/two/3")
+                throw new Error(log.join(","));
+            const gone = setTimeout(() => log.push("gone"), 0);
+            clearTimeout(String(gone));
+            const gone2 = setTimeout(() => log.push("gone2"), 0);
+            clearTimeout(gone2 + 0.7);
+            for (const id of [undefined, null, 0, -1, NaN, Infinity, 1e12, 0.5, "x", "", {}, [], true, Symbol()])
+                clearTimeout(id);
+        "#)?
+        cx.advance(1)
+        cx.eval(r#"
+            if (log.join(",") !== "a,i:x/y,i:x/y,t:1/two/3")
+                throw new Error(log.join(","));
+        "#)?
+    }
+}
+
+test "services: timer delays coerce while non-finite delays run at zero" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        cx.install_services()
+        cx.eval(r#"
+            globalThis.log = [];
+            setTimeout((a) => log.push(a), "20", "string");
+            setTimeout((a) => log.push(a), { valueOf: () => 15 }, "object");
+            setTimeout(() => log.push("nan"), NaN);
+            setTimeout(() => log.push("inf"), Infinity);
+            setTimeout(() => log.push("ninf"), -Infinity);
+            setTimeout(() => log.push("neg"), -5);
+            setTimeout((a) => log.push(a), undefined, "undefined");
+            setTimeout((a) => log.push(a), null, "null");
+            globalThis.huge = [
+                setTimeout(() => log.push("huge"), 1e308),
+                setTimeout(() => log.push("max"), Number.MAX_VALUE),
+                setTimeout(() => log.push("far"), 1e22),
+            ];
+            if (!huge.every((id) => id > 0)) throw new Error("expected positive ids");
+        "#)?
+        cx.advance(30)
+        cx.eval(r#"
+            if (log.join(",") !== "nan,inf,ninf,neg,undefined,null,object,string")
+                throw new Error(log.join(","));
+            if (performance.now() !== 30) throw new Error("clock " + performance.now());
+        "#)?
+    }
+}
+
+test "services: zero-delay intervals clamp their rate" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        cx.install_services()
+        cx.eval(r#"
+            globalThis.ticks = [];
+            let n = 0;
+            const id = setInterval(() => {
+                ticks.push(performance.now());
+                if (++n === 3) clearInterval(id);
+            }, 0);
+        "#)?
+        cx.advance(10)
+        cx.eval(r#"
+            if (ticks.join(",") !== "0,1,2") throw new Error(ticks.join(","));
+            if (performance.now() !== 10) throw new Error("clock " + performance.now());
+        "#)?
+    }
+}
+
+test "services: performance and deadlines follow the deterministic clock" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        cx.install_services()
+        cx.eval(r#"
+            if (performance.now() !== 0) throw new Error("initial " + performance.now());
+            globalThis.at = [];
+            setTimeout(() => at.push(performance.now()), 7);
+            setTimeout(() => at.push(performance.now()), 25);
+        "#)?
+        cx.advance(10)
+        cx.eval(r#"
+            if (performance.now() !== 10 || at.join(",") !== "7")
+                throw new Error(performance.now() + ":" + at.join(","));
+        "#)?
+        cx.advance(20)
+        cx.eval(r#"
+            if (performance.now() !== 30 || at.join(",") !== "7,25")
+                throw new Error(performance.now() + ":" + at.join(","));
+        "#)?
+    }
+}
+
+test "services: animation frames use frame time and support cancel and nesting" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        cx.install_services()
+        cx.eval(r#"
+            globalThis.frames = [];
+            globalThis.times = [];
+            let later;
+            requestAnimationFrame((t) => {
+                frames.push("first");
+                times.push([t, performance.now()]);
+                cancelAnimationFrame(later);
+                requestAnimationFrame((next) => {
+                    frames.push("nested");
+                    times.push([next, performance.now()]);
+                });
+            });
+            later = requestAnimationFrame((t) => frames.push("cancelled"));
+            requestAnimationFrame((t) => {
+                frames.push("third");
+                times.push([t, performance.now()]);
+            });
+        "#)?
+        cx.advance(17)
+        cx.eval(r#"
+            if (frames.join(",") !== "first,third") throw new Error(frames.join(","));
+            if (times.length !== 2) throw new Error("times " + times.length);
+            if (Math.round(times[0][0] * 1000) !== 16667) throw new Error("frame time " + times[0][0]);
+            if (times[0][0] !== times[1][0]) throw new Error("different frame times");
+            if (times[0][0] !== times[0][1] || times[1][0] !== times[1][1])
+                throw new Error("performance.now differs from frame time");
+        "#)?
+        cx.advance(20)
+        cx.eval(r#"
+            if (frames.join(",") !== "first,third,nested") throw new Error(frames.join(","));
+            if (times.length !== 3) throw new Error("times " + times.length);
+            if (times[2][0] !== times[2][1]) throw new Error("nested timestamp");
+            if (times[2][0] <= times[0][0]) throw new Error("nested frame did not wait");
+            if (performance.now() !== 37) throw new Error("clock " + performance.now());
+        "#)?
+    }
+}
+
+test "services: queueMicrotask runs before timers and catches handler errors" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        cx.install_services()
+        cx.eval(r#"
+            globalThis.log = [];
+            queueMicrotask(() => { log.push("before"); throw new Error("micro boom"); });
+            queueMicrotask(() => log.push("after"));
+            Promise.resolve().then(() => log.push("then"));
+            setTimeout(() => log.push("timer"), 0);
+        "#)?
+        cx.eval(r#"
+            if (log.join(",") !== "before,after,then") throw new Error(log.join(","));
+        "#)?
+        cx.advance(0)
+        cx.eval(r#"
+            if (log.join(",") !== "before,after,then,timer") throw new Error(log.join(","));
+            let threw = false;
+            try { queueMicrotask(1); } catch (e) { threw = e instanceof TypeError; }
+            if (!threw) throw new Error("expected TypeError");
+        "#)?
+        let len = svc_test_log_len(cx).to_u64()
+        let seen = false
+        for i in 0..len {
+            if svc_test_line(cx, i.to_u32()).contains("micro boom") {
+                seen = true
+            }
+        }
+        assert seen
+    }
+}
+
+test "services: handler errors are captured and later work still runs" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        cx.install_services()
+        cx.eval(r#"
+            globalThis.log = [];
+            setTimeout(() => { log.push("one"); throw new Error("timer boom"); }, 0);
+            setTimeout(() => log.push("two"), 0);
+            requestAnimationFrame(() => { log.push("frame"); throw new TypeError("frame boom"); });
+        "#)?
+        cx.advance(20)
+        cx.eval(r#"
+            if (log.join(",") !== "one,two,frame") throw new Error(log.join(","));
+        "#)?
+        let len = svc_test_log_len(cx).to_u64()
+        let seen_timer = false
+        let seen_frame = false
+        for i in 0..len {
+            let line = svc_test_line(cx, i.to_u32())
+            if line.contains("timer boom") { seen_timer = true }
+            if line.contains("frame boom") { seen_frame = true }
+        }
+        assert seen_timer && seen_frame
+    }
+}
+
+test "services: self-rescheduling zero-delay timers stop at a bounded round count" {
+    provide { Native } {
+        let .Some(cx) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(cx)
+        Native.begin(cx, 5000)
+        defer Native.end(cx)
+        cx.install_services()
+        cx.eval(r#"
+            globalThis.count = 0;
+            function again() {
+                count++;
+                setTimeout(again, 0);
+            }
+            setTimeout(again, 0);
+        "#)?
+        cx.advance(1)
+        cx.eval(r#"
+            if (count < 2) throw new Error("count " + count);
+            if (count > 10000) throw new Error("too many " + count);
+            if (performance.now() !== 1) throw new Error("clock " + performance.now());
+        "#)?
+    }
+}
+
+test "services: state and clock are isolated per VM" {
+    provide { Native } {
+        let .Some(first) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(first)
+        Native.begin(first, 5000)
+        first.install_services()
+        first.eval(r#"
+            console.log("first");
+            setTimeout(() => console.log("timer"), 5);
+        "#)?
+        first.advance(10)
+        assert svc_test_log_len(first) == 2
+        assert svc_test_line(first, 1) == "timer"
+        Native.end(first)
+
+        let .Some(second) = Native.open(16 << 20, 1 << 20) else { assert false; return }
+        defer Native.close(second)
+        Native.begin(second, 5000)
+        defer Native.end(second)
+        second.install_services()
+        second.eval(r#"
+            if (performance.now() !== 0) throw new Error("clock " + performance.now());
+            console.log("second");
+        "#)?
+        assert svc_test_log_len(second) == 1
+        assert svc_test_line(second, 0) == "second"
+    }
+}

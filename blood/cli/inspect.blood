@@ -1,0 +1,407 @@
+/// Tree selection and deterministic headless output for the `bsh` command line.
+namespace bsh.cli
+
+@derive(Copy, Eq)
+priv enum MatchKind { Any, Id, Label, Text }
+
+priv struct PressSelector {
+    kind: MatchKind
+    value: str
+}
+
+@derive(Copy, Eq)
+priv enum PressPick {
+    One { id: u32 }
+    None
+    Many { count: u64 }
+}
+
+priv fn parse_selector(raw: str) -> PressSelector {
+    let text = raw.trim()
+    if text.starts_with("id:") {
+        return PressSelector { kind: .Id, value: text[3..].trim() }
+    }
+    if text.starts_with("label:") {
+        return PressSelector { kind: .Label, value: text[6..].trim() }
+    }
+    if text.starts_with("text:") {
+        return PressSelector { kind: .Text, value: text[5..].trim() }
+    }
+    PressSelector { kind: .Any, value: text.clone() }
+}
+
+priv fn node_text(node: bsh.render.Node) -> str {
+    if node.content.len() > 0 {
+        return node.content.clone()
+    }
+    if node.spans.len() > 0 {
+        let text = ""
+        for span in node.spans {
+            text.push(span.text)
+        }
+        return text
+    }
+    ""
+}
+
+priv fn node_text_matches(node: bsh.render.Node, wanted: str) -> bool {
+    if node.content.trim() == wanted {
+        return true
+    }
+    if node.spans.len() == 0 {
+        return false
+    }
+    let joined = ""
+    for span in node.spans {
+        if span.text.trim() == wanted {
+            return true
+        }
+        joined.push(span.text)
+    }
+    joined.trim() == wanted
+}
+
+priv fn subtree_has_text(tree: bsh.render.Tree, root: u32, wanted: str) -> bool {
+    let nodes = tree.nodes.len()
+    if root.to_u64() >= nodes || wanted.len() == 0 {
+        return false
+    }
+    let stack: Vec<u32> = [root]
+    let steps: u64 = 0
+    while stack.len() > 0 && steps < nodes {
+        let at = stack.len() - 1
+        let id = stack[at]
+        stack.truncate(at)
+        steps += 1
+        if id.to_u64() >= nodes {
+            continue
+        }
+        let node = tree.nodes[id.to_u64()]
+        if !node.live || display_is_none(node.style.display) {
+            continue
+        }
+        if node_text_matches(node, wanted) {
+            return true
+        }
+        let count = node.children.len()
+        let i = count
+        while i > 0 {
+            i -= 1
+            let child = node.children[i]
+            if child.to_u64() < nodes {
+                stack.push(child)
+            }
+        }
+    }
+    false
+}
+
+priv fn display_is_none(display: bsh.render.Display) -> bool {
+    match display {
+        .None => true,
+        _ => false,
+    }
+}
+
+priv fn node_visible(tree: bsh.render.Tree, id: u32) -> bool {
+    let nodes = tree.nodes.len()
+    if id.to_u64() >= nodes {
+        return false
+    }
+    let node = tree.nodes[id.to_u64()]
+    if !node.live {
+        return false
+    }
+    if !(node.frame.size.width > 0.0 && node.frame.size.height > 0.0) {
+        return false
+    }
+    if node.style.paint.opacity <= 0.0 {
+        return false
+    }
+    if display_is_none(node.style.display) {
+        return false
+    }
+    let parent = node.parent
+    let steps: u64 = 0
+    while parent != 0 && steps < nodes {
+        if parent.to_u64() >= nodes {
+            break
+        }
+        let ancestor = tree.nodes[parent.to_u64()]
+        if !ancestor.live || display_is_none(ancestor.style.display) {
+            return false
+        }
+        if ancestor.style.paint.opacity <= 0.0 {
+            return false
+        }
+        if ancestor.parent == parent {
+            break
+        }
+        parent = ancestor.parent
+        steps += 1
+    }
+    true
+}
+
+priv fn node_matches(tree: bsh.render.Tree, id: u32, selector: PressSelector) -> bool {
+    if selector.value.len() == 0 {
+        return false
+    }
+    let node = tree.nodes[id.to_u64()]
+    match selector.kind {
+        .Id => node.test_id == selector.value,
+        .Label => node.label == selector.value,
+        .Text => subtree_has_text(tree, id, selector.value),
+        .Any => {
+            node.test_id == selector.value
+                || node.label == selector.value
+                || subtree_has_text(tree, id, selector.value)
+        },
+    }
+}
+
+/// The unique live, visible, pressable node matching `raw` by test id, label or
+/// descendant text.
+priv fn select_pressable(tree: bsh.render.Tree, raw: str) -> PressPick {
+    let selector = parse_selector(raw)
+    if selector.value.len() == 0 {
+        return PressPick.None
+    }
+    let nodes = tree.nodes.len()
+    let found: u64 = 0
+    let first: u32 = 0
+    let i: u64 = 1
+    while i < nodes && i <= std.u32.MAX.to_u64() {
+        let id = i.to_u32()
+        let node = tree.nodes[i]
+        if node.on_press && node.live && node_visible(tree, id) && node_matches(tree, id, selector) {
+            found += 1
+            if found == 1 {
+                first = id
+            }
+        }
+        i += 1
+    }
+    if found == 0 {
+        PressPick.None
+    } else if found == 1 {
+        PressPick.One { id: first }
+    } else {
+        PressPick.Many { count: found }
+    }
+}
+
+/// Shortest f32 text for a frame coordinate, without the trailing `.0` on integers.
+priv fn show_number(value: f32) -> str {
+    if value == 0.0 {
+        return "0"
+    }
+    let text = std.text.show(value)
+    if text.ends_with(".0") {
+        let n = text.len()
+        return text[0..(n - 2)].clone()
+    }
+    text
+}
+
+priv fn kind_name(kind: bsh.render.Kind) -> str {
+    match kind {
+        .Root => "Root",
+        .View => "View",
+        .Text => "Text",
+        .Literal => "Literal",
+        .Scroll => "Scroll",
+        .Input => "Input",
+        .Image => "Image",
+        .Overlay => "Overlay",
+        .Canvas => "Canvas",
+        .List => "List",
+    }
+}
+
+priv fn push_escaped(mut out: str, text: str) {
+    let bytes: [u8] = text
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '"' || b == '\\' || b == '\n' || b == '\r' || b == '\t' {
+            if i > start {
+                out.push(text[start..i])
+            }
+            if b == '"' {
+                out.push("\\\"")
+            } else if b == '\\' {
+                out.push("\\\\")
+            } else if b == '\n' {
+                out.push("\\n")
+            } else if b == '\r' {
+                out.push("\\r")
+            } else {
+                out.push("\\t")
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < bytes.len() {
+        out.push(text[start..bytes.len()])
+    }
+}
+
+/// One indented line per live node in preorder. Frames are the scene's frames, relative
+/// to the parent; labels, test ids, pressability and text are printed when present.
+priv fn dump_tree(tree: bsh.render.Tree) -> str {
+    let out = ""
+    let nodes = tree.nodes.len()
+    if nodes <= 1 {
+        return out
+    }
+    let stack: Vec<(u32, u64)> = [(1u32, 0u64)]
+    let steps: u64 = 0
+    while stack.len() > 0 && steps < nodes {
+        let at = stack.len() - 1
+        let (id, depth) = stack[at]
+        stack.truncate(at)
+        steps += 1
+        if id.to_u64() >= nodes {
+            continue
+        }
+        let node = tree.nodes[id.to_u64()]
+        if !node.live {
+            continue
+        }
+        let indent = ""
+        let k: u64 = 0
+        while k < depth {
+            indent.push("  ")
+            k += 1
+        }
+        out.push(indent)
+        out.push(kind_name(node.kind))
+        out.push(" #$id frame=")
+        out.push(show_number(node.frame.origin.x))
+        out.push(",")
+        out.push(show_number(node.frame.origin.y))
+        out.push(" ")
+        out.push(show_number(node.frame.size.width))
+        out.push("x")
+        out.push(show_number(node.frame.size.height))
+        out.push(" label=\"")
+        push_escaped(mut out, node.label)
+        out.push("\"")
+        if node.test_id.len() > 0 {
+            out.push(" test_id=\"")
+            push_escaped(mut out, node.test_id)
+            out.push("\"")
+        }
+        if node.on_press {
+            out.push(" pressable=true")
+        }
+        let text = node_text(node)
+        if text.len() > 0 {
+            out.push(" text=\"")
+            push_escaped(mut out, text)
+            out.push("\"")
+        }
+        out.push("\n")
+        let count = node.children.len()
+        let i = count
+        while i > 0 {
+            i -= 1
+            let child = node.children[i]
+            if child.to_u64() < nodes {
+                stack.push((child, depth + 1))
+            }
+        }
+    }
+    out
+}
+
+test "selects unique pressable by label, test id, and descendant text" {
+    let tree = bsh.render.Tree.new()
+    tree.nodes.push(bsh.render.Node {
+        kind: .View
+        parent: 1
+        label: "Add"
+        test_id: "add"
+        on_press: true
+        frame: bsh.geometry.bounds(bsh.geometry.point(0.0, 0.0), bsh.geometry.size(100.0, 40.0))
+    })
+    tree.nodes.push(bsh.render.Node {
+        kind: .Text
+        parent: 2
+        content: "+1"
+        frame: bsh.geometry.bounds(bsh.geometry.point(4.0, 6.0), bsh.geometry.size(20.0, 20.0))
+    })
+    tree.nodes[1].children.push(2)
+    tree.nodes[2].children.push(3)
+    assert select_pressable(tree, "Add") == PressPick.One { id: 2 }
+    assert select_pressable(tree, "add") == PressPick.One { id: 2 }
+    assert select_pressable(tree, "+1") == PressPick.One { id: 2 }
+    assert select_pressable(tree, "id:add") == PressPick.One { id: 2 }
+    assert select_pressable(tree, "missing") == PressPick.None
+}
+
+test "selector rejects hidden and duplicate matches and reports ambiguity" {
+    let tree = bsh.render.Tree.new()
+    tree.nodes.push(bsh.render.Node {
+        kind: .View
+        parent: 1
+        label: "Repeat"
+        on_press: true
+        frame: bsh.geometry.bounds(bsh.geometry.point(0.0, 0.0), bsh.geometry.size(80.0, 30.0))
+    })
+    tree.nodes.push(bsh.render.Node {
+        kind: .View
+        parent: 1
+        label: "Repeat"
+        on_press: true
+        frame: bsh.geometry.bounds(bsh.geometry.point(0.0, 40.0), bsh.geometry.size(80.0, 30.0))
+    })
+    tree.nodes.push(bsh.render.Node {
+        kind: .View
+        parent: 1
+        label: "Hidden"
+        on_press: true
+        live: false
+        frame: bsh.geometry.bounds(bsh.geometry.point(0.0, 80.0), bsh.geometry.size(80.0, 30.0))
+    })
+    tree.nodes.push(bsh.render.Node {
+        kind: .View
+        parent: 1
+        label: "Zero"
+        on_press: true
+        frame: bsh.geometry.bounds(bsh.geometry.point(0.0, 120.0), bsh.geometry.size(0.0, 30.0))
+    })
+    tree.nodes[1].children.push(2)
+    tree.nodes[1].children.push(3)
+    tree.nodes[1].children.push(4)
+    tree.nodes[1].children.push(5)
+    assert select_pressable(tree, "Repeat") == PressPick.Many { count: 2 }
+    assert select_pressable(tree, "Hidden") == PressPick.None
+    assert select_pressable(tree, "Zero") == PressPick.None
+}
+
+test "dump prints relative frames and labels deterministically" {
+    let tree = bsh.render.Tree.new()
+    tree.nodes[1].frame = bsh.geometry.bounds(bsh.geometry.point(0.0, 0.0), bsh.geometry.size(200.0, 100.0))
+    tree.nodes.push(bsh.render.Node {
+        kind: .View
+        parent: 1
+        label: "Card"
+        test_id: "card"
+        frame: bsh.geometry.bounds(bsh.geometry.point(10.0, 20.0), bsh.geometry.size(100.0, 50.0))
+    })
+    tree.nodes.push(bsh.render.Node {
+        kind: .Text
+        parent: 2
+        content: "hello \"world\"\n"
+        frame: bsh.geometry.bounds(bsh.geometry.point(2.0, 3.0), bsh.geometry.size(50.0, 20.0))
+    })
+    tree.nodes[1].children.push(2)
+    tree.nodes[2].children.push(3)
+    let text = dump_tree(tree)
+    assert text.contains("View #2 frame=10,20 100x50 label=\"Card\" test_id=\"card\"")
+    assert text.contains("Text #3 frame=2,3 50x20 label=\"\" text=\"hello \\\"world\\\"\\n\"")
+}

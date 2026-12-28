@@ -1,0 +1,3286 @@
+/// Lower JSX in an esbuild ESM bundle to `nsh:rt` calls.
+///
+/// This mirrors `crates/nsh-bundler/src/jsx.rs`: host elements use
+/// `element`/`prop`/`bindProp`/`append`/`insert`/`spread`, components use
+/// `component` with getter props and `merge` for spreads, control flow uses
+/// `cond`/`each`, and statically described subtrees become `template`/`clone`.
+namespace bsh.compiler
+
+const NO_NODE: u64 = 0xffff_ffff_ffff_ffffu64
+
+const PRIMITIVE_NAMES: [str; 17] = [
+    "View", "Text", "Scroll", "Overlay", "Shader", "ShaderEffect",
+    "ShaderTransition", "ScreenEffect", "ScreenTransition", "Image", "WebView",
+    "Video", "List", "Canvas", "Input", "Dialog", "InputAccessoryView",
+]
+
+@derive(Copy, Eq)
+enum BindKind { Import, Const, Mutable }
+
+priv struct Binding {
+    name: str
+    kind: BindKind
+    top_level: bool
+    scope_start: u64
+    scope_end: u64
+    /// 0 ordinary, 1 host primitive, 2 `List`, 3 native component.
+    prim_kind: u8
+    prim_core: str
+}
+
+priv struct Ctx {
+    alias: str
+    vars: u64 = 0
+    templates: Vec<str> = []
+    template_ids: Map<str, u64> = Map.new()
+    changed: bool = false
+}
+
+@derive(Copy, Eq)
+enum Mode { Getter, Value }
+
+@derive(Copy, Eq)
+enum TagKind { Host, Component, If, Each }
+
+priv struct TagInfo {
+    kind: TagKind
+    core: str
+    callee: str
+}
+
+priv struct DescResult {
+    text: str
+    weight: u64
+}
+
+priv struct Item {
+    is_static: bool
+    value: str
+}
+
+priv struct NameSlot {
+    has: bool
+    name: str
+}
+
+priv struct FlowAttr {
+    name: str
+    value: str
+}
+
+priv enum RefResult {
+    Statement { text: str }
+    Value { node: u64 }
+}
+
+priv fn is_reserved_attr_name(w: str) -> bool {
+    w == "class" || w == "else" || w == "for" || w == "default" || w == "in"
+        || w == "new" || w == "delete" || w == "return" || w == "function"
+        || w == "void" || w == "typeof" || w == "with" || w == "switch"
+        || w == "case" || w == "instanceof" || w == "yield" || w == "await"
+        || w == "let" || w == "const" || w == "var" || w == "if" || w == "do"
+        || w == "while" || w == "throw" || w == "try" || w == "catch"
+        || w == "finally" || w == "break" || w == "continue" || w == "debugger"
+        || w == "export" || w == "extends" || w == "import" || w == "super"
+        || w == "this" || w == "null" || w == "true" || w == "false"
+        || w == "enum" || w == "static" || w == "implements" || w == "interface"
+        || w == "package" || w == "private" || w == "protected" || w == "public"
+}
+
+/// Replace reserved JSX attribute names (such as `else=` and `class=`) with
+/// same-length ordinary identifiers before parsing. Spans stay byte-identical;
+/// code generation still reads the original source text.
+priv fn sanitize_reserved_attrs(src: str) -> str {
+    let bytes: [u8] = src
+    let n = bytes.len
+    let out = ""
+    let seg: u64 = 0
+    let i: u64 = 0
+    let quote_b: u8 = 0u8
+    let escaped = false
+    while i < n {
+        let b = bytes[i]
+        if quote_b != 0u8 {
+            if quote_b != 96u8 && (b == 10u8 || b == 13u8) {
+                quote_b = 0u8
+                i += 1u64
+                continue
+            }
+            if escaped {
+                escaped = false
+                i += 1u64
+                continue
+            }
+            if b == 92u8 {
+                escaped = true
+                i += 1u64
+                continue
+            }
+            if b == quote_b { quote_b = 0u8 }
+            i += 1u64
+            continue
+        }
+        if b == 34u8 || b == 39u8 || b == 96u8 {
+            quote_b = b
+            i += 1u64
+            continue
+        }
+        if b == 47u8 && i + 1u64 < n && bytes[i + 1u64] == 47u8 {
+            i += 2u64
+            while i < n && bytes[i] != 10u8 { i += 1u64 }
+            continue
+        }
+        if b == 47u8 && i + 1u64 < n && bytes[i + 1u64] == 42u8 {
+            i += 2u64
+            while i + 1u64 < n && !(bytes[i] == 42u8 && bytes[i + 1u64] == 47u8) { i += 1u64 }
+            if i + 1u64 < n { i += 2u64 } else { i = n }
+            continue
+        }
+        if is_ident_start(b) {
+            let prev: u8 = if i > 0u64 { bytes[i - 1u64] } else { 0u8 }
+            let start = i
+            i += 1u64
+            while i < n && is_ident_continue(bytes[i]) { i += 1u64 }
+            let word = src[start..i]
+            if prev != 46u8 && is_reserved_attr_name(word) {
+                let k = i
+                while k < n && (bytes[k] == 32u8 || bytes[k] == 9u8 || bytes[k] == 10u8 || bytes[k] == 13u8) {
+                    k += 1u64
+                }
+                if k < n && bytes[k] == 61u8 && (k + 1u64 >= n || bytes[k + 1u64] != 61u8) {
+                    if start > seg { out.push(src[seg..start]) }
+                    out.push_byte(95u8)
+                    let p = start + 1u64
+                    while p < i {
+                        out.push_byte(120u8)
+                        p += 1u64
+                    }
+                    seg = i
+                }
+            }
+            continue
+        }
+        i += 1u64
+    }
+    if seg < n { out.push(src[seg..n]) }
+    out
+}
+
+/// Lower every JSX element in `src`.
+pub fn lower(src: str) -> str needs { Parser } fails { CompileError } {
+    let parse_src = sanitize_reserved_attrs(src)
+    let tree = parse(parse_src)?
+    let bindings = collect_bindings(src, tree)
+    let ctx = Ctx { alias: choose_alias(src) }
+    let rewritten = rewrite_node(src, tree, bindings, 0u64, mut ctx)?
+    if !ctx.changed { return src.clone() }
+    let out = ""
+    out.push("import * as ")
+    out.push(ctx.alias)
+    out.push(" from \"nsh:rt\";\n")
+    let i: u64 = 0
+    while i < ctx.templates.len() {
+        let desc: str = match ctx.templates.get_view(i) {
+            .Some(d) => d.to_owned()
+            .None => ""
+        }
+        let decl = "__nsh_ht$i"
+        out.push("const $decl = ")
+        out.push(ctx.helper("template"))
+        out.push("(")
+        out.push(desc)
+        out.push(");\n")
+        i += 1
+    }
+    out.push(rewritten)
+    out
+}
+
+priv fn choose_alias(src: str) -> str {
+    let alias = "__nsh_rt"
+    while src.contains(alias) {
+        alias.push("_")
+    }
+    alias
+}
+
+priv fn Ctx.helper(c: Ctx, name: str) -> str {
+    let out = c.alias.clone()
+    out.push(".")
+    out.push(name)
+    out
+}
+
+priv fn Ctx.new_var(mut c: Ctx) -> str {
+    let n = c.vars
+    c.vars = n + 1u64
+    "__nsh_hv$n"
+}
+
+priv fn Ctx.add_template(mut c: Ctx, desc: str) -> u64 {
+    if c.template_ids.lookup_str(desc) is .Some(id) { return id }
+    let id = c.templates.len()
+    c.template_ids.insert(desc.clone(), id)
+    c.templates.push(desc.clone())
+    id
+}
+
+priv fn err(message: str, offset: u64) -> CompileError {
+    CompileError { message: message.clone(), offset: offset }
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' || b == '$'
+}
+
+priv fn is_ident_continue(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn hex_value(b: u8) -> i64 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i64() }
+    if b >= 'a' && b <= 'f' { return (b - 'a' + 10u8).to_i64() }
+    if b >= 'A' && b <= 'F' { return (b - 'A' + 10u8).to_i64() }
+    -1i64
+}
+
+priv fn starts_keyword(s: str, kw: str) -> bool {
+    if !s.starts_with(kw) { return false }
+    if s.len() == kw.len() { return true }
+    let b = s.byte(kw.len())
+    !is_ident_continue(b)
+}
+
+priv fn trim_node_text(src: str, tree: Tree, idx: u64) -> str {
+    let start = tree.nodes[idx].start
+    let end = tree.nodes[idx].end
+    src[start..end].trim()
+}
+
+priv fn node_text(src: str, tree: Tree, idx: u64) -> str {
+    let start = tree.nodes[idx].start
+    let end = tree.nodes[idx].end
+    src[start..end].clone()
+}
+
+priv fn trim_jsx_ws(s: str) -> str {
+    let bytes: [u8] = s
+    let start: u64 = 0
+    let end = s.len()
+    while start < end && is_jsx_ws(bytes[start]) { start += 1u64 }
+    while end > start && is_jsx_ws(bytes[end - 1u64]) { end -= 1u64 }
+    s[start..end].clone()
+}
+
+priv fn is_jsx_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn is_spacing(text: str) -> bool {
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < bytes.len {
+        if bytes[i] != ' ' && bytes[i] != '\t' { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// JSX text as React and Solid render it, with entities decoded. Empty means
+/// the text was whitespace-only and is dropped.
+priv fn clean_text(raw: str) -> str {
+    let lines: Vec<str> = []
+    let bytes: [u8] = raw
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len {
+        let b = bytes[i]
+        if b == '\n' || b == '\r' {
+            lines.push(raw[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    lines.push(raw[start..].clone())
+    let last_non_empty: u64 = 0
+    let j: u64 = 0
+    while j < lines.len() {
+        let line: str = match lines.get_view(j) {
+            .Some(l) => l.to_owned()
+            .None => ""
+        }
+        let lb: [u8] = line
+        let has = false
+        let k: u64 = 0
+        while k < lb.len {
+            if lb[k] != ' ' && lb[k] != '\t' {
+                has = true
+                break
+            }
+            k += 1u64
+        }
+        if has { last_non_empty = j }
+        j += 1u64
+    }
+    let out = ""
+    let m: u64 = 0
+    while m < lines.len() {
+        let raw_line: str = match lines.get_view(m) {
+            .Some(l) => l.to_owned()
+            .None => ""
+        }
+        let line = raw_line.replace("\t", " ")
+        let lb: [u8] = line
+        let a: u64 = 0
+        let b = line.len()
+        if m != 0 {
+            while a < b && lb[a] == ' ' { a += 1u64 }
+        }
+        if m != lines.len() - 1u64 {
+            while b > a && lb[b - 1u64] == ' ' { b -= 1u64 }
+        }
+        if a < b {
+            out.push(line[a..b])
+            if m != last_non_empty { out.push(" ") }
+        }
+        m += 1u64
+    }
+    if out.is_empty() { return "" }
+    decode_entities(out)
+}
+
+priv fn decode_entities(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let out = ""
+    let bytes: [u8] = s
+    let n = s.len()
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if bytes[i] == '&' {
+            let end: u64 = 0
+            let k = i + 1u64
+            while k < n && k < i + 12u64 {
+                if bytes[k] == ';' {
+                    end = k
+                    break
+                }
+                k += 1u64
+            }
+            if end > i + 1u64 {
+                let entity = s[i + 1u64..end]
+                if decode_entity(entity) is .Some(decoded) {
+                    if i > seg_start { out.push(s[seg_start..i]) }
+                    out.push(decoded)
+                    i = end + 1u64
+                    seg_start = i
+                    continue
+                }
+            }
+        }
+        i += 1u64
+    }
+    if seg_start < n { out.push(s[seg_start..n]) }
+    out
+}
+
+priv fn decode_entity(entity: str) -> Option<str> {
+    if entity == "amp" { return .Some("&") }
+    if entity == "lt" { return .Some("<") }
+    if entity == "gt" { return .Some(">") }
+    if entity == "quot" { return .Some("\"") }
+    if entity == "apos" { return .Some("'") }
+    if entity == "nbsp" { return .Some("\u{a0}") }
+    if entity.len() < 2 || entity.byte(0) != '#' { return .None }
+    let cp: u64 = 0
+    if entity.len() >= 3 && (entity.byte(1) == 'x' || entity.byte(1) == 'X') {
+        let digits = entity[2u64..]
+        if digits.len() == 0 || digits.len() > 6 { return .None }
+        let v = try { std.num.parse_u64_radix(digits, 16u8)? } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow {} => return .None,
+        }
+        cp = v
+    } else {
+        let digits = entity[1u64..]
+        if digits.len() == 0 || digits.len() > 5 { return .None }
+        let v = try { std.num.parse_u64(digits)? } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow {} => return .None,
+        }
+        cp = v
+    }
+    if cp >= 1114112u64 { return .None }
+    if cp >= 55296u64 && cp <= 57343u64 { return .None }
+    .Some(std.text.from_scalar(cp.to_u32()))
+}
+
+priv fn decode_attr_string(src: str, tree: Tree, idx: u64) -> str {
+    let start = tree.nodes[idx].start
+    let end = tree.nodes[idx].end
+    if end < start + 2u64 { return "" }
+    decode_entities(src[start + 1u64..end - 1u64].clone())
+}
+
+priv fn decode_quoted_body(src: str, start: u64, end: u64) -> str {
+    let out = ""
+    let bytes: [u8] = src
+    let seg = start
+    let i = start
+    while i < end {
+        if bytes[i] != '\\' {
+            i += 1u64
+            continue
+        }
+        if i > seg { out.push(src[seg..i]) }
+        i += 1u64
+        if i >= end {
+            seg = i
+            break
+        }
+        let b = bytes[i]
+        if b == '\n' || b == '\r' {
+            if b == '\r' && i + 1u64 < end && bytes[i + 1u64] == '\n' { i += 2u64 } else { i += 1u64 }
+            seg = i
+            continue
+        }
+        if b == 'u' {
+            i += 1u64
+            if i < end && bytes[i] == '{' {
+                i += 1u64
+                let cp: u64 = 0
+                let digits: u64 = 0
+                while i < end && bytes[i] != '}' {
+                    let h = hex_value(bytes[i])
+                    if h < 0i64 { break }
+                    cp = cp * 16u64 + h.to_u64()
+                    digits += 1u64
+                    i += 1u64
+                }
+                if i < end && bytes[i] == '}' { i += 1u64 }
+                if digits > 0u64 && cp < 1114112u64 && !(cp >= 55296u64 && cp <= 57343u64) {
+                    std.text.push_scalar(mut out, cp.to_u32())
+                } else {
+                    std.text.push_scalar(mut out, 0xfffdu32)
+                }
+                seg = i
+                continue
+            }
+            let cp: u64 = 0
+            let count: u64 = 0
+            while count < 4u64 && i < end {
+                let h = hex_value(bytes[i])
+                if h < 0i64 { break }
+                cp = cp * 16u64 + h.to_u64()
+                i += 1u64
+                count += 1u64
+            }
+            if count == 4u64 && cp >= 55296u64 && cp <= 56319u64 {
+                // High surrogate: combine a following \uXXXX if possible.
+                if i + 1u64 < end && bytes[i] == '\\' && bytes[i + 1u64] == 'u' {
+                    let save = i
+                    i += 2u64
+                    let lo: u64 = 0
+                    let lc: u64 = 0
+                    while lc < 4u64 && i < end {
+                        let h = hex_value(bytes[i])
+                        if h < 0i64 { break }
+                        lo = lo * 16u64 + h.to_u64()
+                        i += 1u64
+                        lc += 1u64
+                    }
+                    if lc == 4u64 && lo >= 56320u64 && lo <= 57343u64 {
+                        cp = 65536u64 + (cp - 55296u64) * 1024u64 + (lo - 56320u64)
+                    } else {
+                        i = save
+                    }
+                }
+            }
+            if cp < 1114112u64 && !(cp >= 55296u64 && cp <= 57343u64) {
+                std.text.push_scalar(mut out, cp.to_u32())
+            } else {
+                std.text.push_scalar(mut out, 0xfffdu32)
+            }
+            seg = i
+            continue
+        }
+        if b == 'x' {
+            i += 1u64
+            let cp: u64 = 0
+            let count: u64 = 0
+            while count < 2u64 && i < end {
+                let h = hex_value(bytes[i])
+                if h < 0i64 { break }
+                cp = cp * 16u64 + h.to_u64()
+                i += 1u64
+                count += 1u64
+            }
+            if count == 2u64 {
+                std.text.push_scalar(mut out, cp.to_u32())
+            } else {
+                out.push("x")
+            }
+            seg = i
+            continue
+        }
+        let ch: str = if b == 'n' {
+            "\n"
+        } else if b == 'r' {
+            "\r"
+        } else if b == 't' {
+            "\t"
+        } else if b == 'b' {
+            "\u{8}"
+        } else if b == 'f' {
+            "\u{c}"
+        } else if b == 'v' {
+            "\u{b}"
+        } else if b == '0' {
+            "\u{0}"
+        } else if b == '\\' {
+            "\\"
+        } else if b == 39u8 {
+            "'"
+        } else if b == 34u8 {
+            "\""
+        } else if b == 96u8 {
+            "`"
+        } else if b == '$' {
+            "$"
+        } else {
+            let scalar_start = i
+            let scalar_end = utf8_scalar_end(src, i, end)
+            i = scalar_end - 1u64
+            src[scalar_start..scalar_end].clone()
+        }
+        out.push(ch)
+        i += 1u64
+        seg = i
+    }
+    if seg < end { out.push(src[seg..end]) }
+    out
+}
+
+priv fn utf8_scalar_end(src: str, at: u64, end: u64) -> u64 {
+    if at >= end { return at }
+    let b = src.byte(at)
+    let len: u64 = if b < 0x80u8 {
+        1u64
+    } else if (b & 0xe0u8) == 0xc0u8 {
+        2u64
+    } else if (b & 0xf0u8) == 0xe0u8 {
+        3u64
+    } else if (b & 0xf8u8) == 0xf0u8 {
+        4u64
+    } else {
+        1u64
+    }
+    if at + len <= end { at + len } else { end }
+}
+
+priv fn decode_js_string(src: str, tree: Tree, idx: u64) -> str {
+    let start = tree.nodes[idx].start
+    let end = tree.nodes[idx].end
+    if end < start + 2u64 { return "" }
+    decode_quoted_body(src, start + 1u64, end - 1u64)
+}
+
+const HEX_DIGITS: str = "0123456789abcdef"
+
+priv fn push_hex_digit(mut out: str, v: u8) {
+    let i = (v & 15u8).to_u64()
+    out.push(HEX_DIGITS[i..i + 1u64])
+}
+
+priv fn quote(s: str) -> str {
+    let out = "\""
+    let bytes: [u8] = s
+    let n = s.len()
+    let seg: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        if b == 34u8 || b == '\\' || b < 0x20 {
+            if i > seg { out.push(s[seg..i]) }
+            if b == 34u8 {
+                out.push("\\\"")
+            } else if b == '\\' {
+                out.push("\\\\")
+            } else if b == '\n' {
+                out.push("\\n")
+            } else if b == '\r' {
+                out.push("\\r")
+            } else if b == '\t' {
+                out.push("\\t")
+            } else if b == 8u8 {
+                out.push("\\b")
+            } else if b == 12u8 {
+                out.push("\\f")
+            } else {
+                out.push("\\u00")
+                push_hex_digit(mut out, (b >> 4u8) & 15u8)
+                push_hex_digit(mut out, b & 15u8)
+            }
+            seg = i + 1u64
+        }
+        i += 1u64
+    }
+    if seg < n { out.push(s[seg..n]) }
+    out.push("\"")
+    out
+}
+
+priv fn key(name: str) -> str {
+    if name.len() == 0 { return quote(name) }
+    let bytes: [u8] = name
+    if !is_ident_start(bytes[0]) { return quote(name) }
+    let i: u64 = 1
+    while i < bytes.len {
+        if !is_ident_continue(bytes[i]) { return quote(name) }
+        i += 1u64
+    }
+    name.clone()
+}
+
+priv fn is_event(name: str) -> bool {
+    if name.len() <= 2 || !name.starts_with("on") { return false }
+    let b = name.byte(2)
+    b >= 'A' && b <= 'Z'
+}
+
+priv fn packable(name: str) -> bool {
+    if is_event(name) || name.starts_with("$") { return false }
+    !(name == "ref" || name == "children" || name == "component" || name == "componentSlot"
+        || name == "ios" || name == "android" || name == "macos" || name == "windows"
+        || name == "desktop" || name == "web" || name == "tooltip" || name == "dragPreview"
+        || name == "canDrop" || name == "contextMenu" || name == "panActivation")
+}
+
+priv fn pascal(tag: str) -> str {
+    let out = ""
+    let bytes: [u8] = tag
+    let i: u64 = 0
+    while i < bytes.len {
+        if bytes[i] == '-' || bytes[i] == '_' {
+            i += 1u64
+            continue
+        }
+        let start = i
+        while i < bytes.len && bytes[i] != '-' && bytes[i] != '_' { i += 1u64 }
+        let b = bytes[start]
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+            if start + 1u64 < i { out.push(tag[start + 1u64..i]) }
+        } else {
+            out.push(tag[start..i])
+        }
+    }
+    out
+}
+
+priv fn distance(a: str, b: str) -> u64 {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let row: Vec<u64> = []
+    let j: u64 = 0
+    while j <= bb.len {
+        row.push(j)
+        j += 1u64
+    }
+    let i: u64 = 0
+    while i < ab.len {
+        let prev_row = row[0]
+        row[0] = i + 1u64
+        let jj: u64 = 0
+        while jj < bb.len {
+            let a_ch = ascii_lower_byte(ab[i])
+            let b_ch = ascii_lower_byte(bb[jj])
+            let cost: u64 = if a_ch == b_ch { 0u64 } else { 1u64 }
+            let next = std.num.min(prev_row + cost, std.num.min(row[jj] + 1u64, row[jj + 1u64] + 1u64))
+            prev_row = row[jj + 1u64]
+            row[jj + 1u64] = next
+            jj += 1u64
+        }
+        i += 1u64
+    }
+    row[bb.len]
+}
+
+/// The closest candidate to a lowercase tag name, used only for diagnostics.
+priv fn best_tag_candidate(tag: str, bindings: Vec<Binding>, pos: u64) -> str {
+    let wanted = pascal(tag)
+    let candidates: Vec<str> = []
+    candidates.push("If")
+    candidates.push("Each")
+    let bi: u64 = 0
+    while bi < bindings.len() {
+        if bindings.get_view(bi) is .Some(b) {
+            if b.scope_start <= pos && pos < b.scope_end && b.name.len() > 0 {
+                let first = b.name.byte(0)
+                if first >= 'A' && first <= 'Z' { candidates.push(b.name.clone()) }
+            }
+        }
+        bi += 1u64
+    }
+    let pi: u64 = 0
+    while pi < PRIMITIVE_NAMES.len() {
+        candidates.push(PRIMITIVE_NAMES[pi].clone())
+        pi += 1u64
+    }
+    let ci: u64 = 0
+    while ci < candidates.len() {
+        if candidates.get_view(ci) is .Some(c) {
+            if std.text.eq_ignore_ascii_case(c, wanted) { return c.to_owned() }
+        }
+        ci += 1u64
+    }
+    let ci2: u64 = 0
+    while ci2 < candidates.len() {
+        if candidates.get_view(ci2) is .Some(c) {
+            if c.starts_with(wanted) { return c.to_owned() }
+        }
+        ci2 += 1u64
+    }
+    let best = ""
+    let best_d: u64 = 0xffff_ffffu64
+    let ci3: u64 = 0
+    while ci3 < candidates.len() {
+        if candidates.get_view(ci3) is .Some(c) {
+            let d = distance(c, wanted)
+            let limit = std.num.max(2u64, c.len() / 4u64)
+            if d <= limit && d < best_d {
+                best_d = d
+                best = c.to_owned()
+            }
+        }
+        ci3 += 1u64
+    }
+    best
+}
+
+priv fn module_of(name: str) -> str {
+    if name == "View" || name == "Text" || name == "Scroll" || name == "Overlay"
+        || name == "Shader" || name == "ShaderEffect" || name == "ShaderTransition"
+        || name == "ScreenEffect" || name == "ScreenTransition" || name == "Image"
+        || name == "WebView" || name == "Video" || name == "List" || name == "Canvas" {
+        return "nsh"
+    }
+    if name == "Input" || name == "Dialog" { return "nsh/base" }
+    if name == "InputAccessoryView" { return "nsh/mobile" }
+    ""
+}
+
+priv fn primitive_kind(module: str, export_name: str) -> u8 {
+    if module == "nsh" {
+        if export_name == "List" { return 2u8 }
+        if export_name == "Canvas" { return 3u8 }
+        if export_name == "View" || export_name == "Text" || export_name == "Scroll"
+            || export_name == "Overlay" || export_name == "Shader" || export_name == "ShaderEffect"
+            || export_name == "ShaderTransition" || export_name == "ScreenEffect"
+            || export_name == "ScreenTransition" || export_name == "Image"
+            || export_name == "WebView" || export_name == "Video" {
+            return 1u8
+        }
+        return 0u8
+    }
+    if module == "nsh/base" {
+        if export_name == "Input" { return 1u8 }
+        if export_name == "Dialog" { return 3u8 }
+        return 0u8
+    }
+    if module == "nsh/mobile" && export_name == "InputAccessoryView" { return 3u8 }
+    0u8
+}
+
+priv fn primitive_core(module: str, export_name: str) -> str {
+    if module == "nsh" {
+        if export_name == "View" { return "view" }
+        if export_name == "Text" { return "text" }
+        if export_name == "Scroll" { return "scroll" }
+        if export_name == "Overlay" { return "overlay" }
+        if export_name == "Shader" { return "shader" }
+        if export_name == "ShaderEffect" { return "shadereffect" }
+        if export_name == "ShaderTransition" { return "shadertransition" }
+        if export_name == "ScreenEffect" { return "screeneffect" }
+        if export_name == "ScreenTransition" { return "screentransition" }
+        if export_name == "Image" { return "image" }
+        if export_name == "WebView" { return "webview" }
+        if export_name == "Video" { return "video" }
+    }
+    if module == "nsh/base" && export_name == "Input" { return "input" }
+    ""
+}
+
+priv fn core_name(core: str) -> str {
+    if core == "view" { return "View" }
+    if core == "text" { return "Text" }
+    if core == "scroll" { return "Scroll" }
+    if core == "overlay" { return "Overlay" }
+    if core == "shader" { return "Shader" }
+    if core == "shadereffect" { return "ShaderEffect" }
+    if core == "shadertransition" { return "ShaderTransition" }
+    if core == "screeneffect" { return "ScreenEffect" }
+    if core == "screentransition" { return "ScreenTransition" }
+    if core == "image" { return "Image" }
+    if core == "webview" { return "WebView" }
+    if core == "video" { return "Video" }
+    if core == "input" { return "Input" }
+    core.clone()
+}
+
+// ---- Bindings and imports ----
+
+priv fn add_binding(
+    mut bindings: Vec<Binding>,
+    name: str,
+    kind: BindKind,
+    top_level: bool,
+    scope_start: u64,
+    scope_end: u64,
+    prim_kind: u8,
+    prim_core: str,
+) {
+    bindings.push(Binding {
+        name: name.clone(),
+        kind,
+        top_level,
+        scope_start,
+        scope_end,
+        prim_kind,
+        prim_core: prim_core.clone(),
+    })
+}
+
+priv fn collect_bindings(src: str, tree: Tree) -> Vec<Binding> {
+    let bindings: Vec<Binding> = []
+    let total = src.len()
+    let count = tree.nodes[0].children.len()
+    let i: u64 = 0
+    while i < count {
+        let child = tree.nodes[0].children[i]
+        let kind = tree.nodes[child].kind
+        let start = tree.nodes[child].start
+        let end = tree.nodes[child].end
+        let text = src[start..end].trim_start()
+        if kind == .Other && is_import_statement(text) {
+            parse_import(src, tree, child, total, mut bindings)
+        } else {
+            collect_decl(src, tree, child, 0u64, total, true, mut bindings)
+        }
+        i += 1u64
+    }
+    bindings
+}
+
+priv fn is_import_statement(text: str) -> bool {
+    if !text.starts_with("import") { return false }
+    if text.len() == 6u64 { return false }
+    let b = text.byte(6)
+    if b == '{' || b == '*' || b == 39u8 || b == 34u8 { return true }
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn parse_import(
+    src: str,
+    tree: Tree,
+    node_idx: u64,
+    total: u64,
+    mut bindings: Vec<Binding>,
+) {
+    let start = tree.nodes[node_idx].start
+    let count = tree.nodes[node_idx].children.len()
+    let source_node: u64 = NO_NODE
+    let i: u64 = 0
+    while i < count {
+        let child = tree.nodes[node_idx].children[i]
+        if tree.nodes[child].kind == .String {
+            source_node = child
+            break
+        }
+        i += 1u64
+    }
+    if source_node == NO_NODE { return }
+    let module = decode_js_string(src, tree, source_node)
+    let string_start = tree.nodes[source_node].start
+    let clause = src[start + 6u64..string_start].trim().clone()
+    if clause.ends_with("from") {
+        clause = clause[0..clause.len() - 4u64].trim().clone()
+    }
+    let bytes: [u8] = clause
+    let open = find_byte(bytes, '{', 0u64)
+    if open != NO_NODE {
+        let close = find_byte(bytes, '}', open + 1u64)
+        if close == NO_NODE { return }
+        let before = clause[0..open].trim()
+        if before.len() > 0u64 {
+            let head = trim_comma_and_ws(before)
+            if head.len() > 0u64 {
+                add_import_head(head, 0u64, total, mut bindings)
+            }
+        }
+        let inner = clause[open + 1u64..close].clone()
+        let specs = inner.split(",")
+        let si: u64 = 0
+        while si < specs.len() {
+            if specs.get_view(si) is .Some(spec_view) {
+                let spec = spec_view.to_owned().trim().clone()
+                if spec.len() > 0u64 {
+                    let as_at = spec.find(" as ") ?? NO_NODE
+                    let imported: str = ""
+                    let local: str = ""
+                    if as_at != NO_NODE {
+                        imported = spec[0..as_at].trim().clone()
+                        local = spec[as_at + 4u64..].trim().clone()
+                    } else {
+                        imported = spec.clone()
+                        local = spec.clone()
+                    }
+                    let imp = strip_quotes_local(imported)
+                    let loc = strip_quotes_local(local)
+                    let pk = primitive_kind(module, imp)
+                    let pc = primitive_core(module, imp)
+                    add_binding(mut bindings, loc, .Import, true, 0u64, total, pk, pc)
+                }
+            }
+            si += 1u64
+        }
+    } else {
+        add_import_head(clause, 0u64, total, mut bindings)
+    }
+}
+
+priv fn trim_comma_and_ws(s: str) -> str {
+    let t = s.trim()
+    let cut = t.len()
+    while cut > 0u64 && (t.byte(cut - 1u64) == ',' || t.byte(cut - 1u64) == ' ' || t.byte(cut - 1u64) == '\t') {
+        cut -= 1u64
+    }
+    t[0..cut].clone()
+}
+
+priv fn strip_quotes_local(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2u64 && (t.byte(0) == 34u8 || t.byte(0) == 39u8) {
+        return t[1u64..t.len() - 1u64].clone()
+    }
+    t.clone()
+}
+
+priv fn add_import_head(
+    head: str,
+    scope_start: u64,
+    scope_end: u64,
+    mut bindings: Vec<Binding>,
+) {
+    let t = head.trim()
+    if t.len() == 0u64 { return }
+    if t.starts_with("*") {
+        let as_at = t.find(" as ") ?? NO_NODE
+        let local: str = if as_at != NO_NODE { t[as_at + 4u64..].trim().clone() } else { t.clone() }
+        add_binding(mut bindings, local, .Import, true, scope_start, scope_end, 0u8, "")
+        return
+    }
+    let comma = t.find(",") ?? NO_NODE
+    if comma != NO_NODE {
+        let first = t[0..comma].trim()
+        if first.len() > 0u64 {
+            add_binding(mut bindings, first, .Import, true, scope_start, scope_end, 0u8, "")
+        }
+        let rest = t[comma + 1u64..].trim()
+        if rest.len() > 0u64 {
+            add_import_head(rest, scope_start, scope_end, mut bindings)
+        }
+        return
+    }
+    let ident = trim_comma_and_ws(t)
+    if ident.len() > 0u64 {
+        add_binding(mut bindings, ident, .Import, true, scope_start, scope_end, 0u8, "")
+    }
+}
+
+priv fn find_byte(bytes: [u8], needle: u8, from: u64) -> u64 {
+    let i = from
+    while i < bytes.len {
+        if bytes[i] == needle { return i }
+        i += 1u64
+    }
+    NO_NODE
+}
+
+/// Walk declarations and parameter bindings with block scopes. This is a
+/// lightweight lexical scan over the Tree-sitter tree; it is deliberately
+/// conservative for ordinary JavaScript syntax produced by esbuild.
+priv fn collect_decl(
+    src: str,
+    tree: Tree,
+    idx: u64,
+    scope_start: u64,
+    scope_end: u64,
+    top_level: bool,
+    mut bindings: Vec<Binding>,
+) {
+    let kind = tree.nodes[idx].kind
+    let start = tree.nodes[idx].start
+    let end = tree.nodes[idx].end
+    let text = src[start..end].trim()
+    if kind == .ArrowFunction {
+        let arrow = find_arrow_node(src, tree, idx)
+        let body_scope_start = start
+        let body_scope_end = end
+        if arrow != NO_NODE {
+            let params_text = src[start..arrow].trim().clone()
+            if starts_keyword(params_text, "async") || params_text.starts_with("async(") {
+                params_text = params_text[5u64..].trim().clone()
+            }
+            parse_params_text(params_text, body_scope_start, body_scope_end, false, mut bindings)
+        }
+        recurse_decl(src, tree, idx, body_scope_start, body_scope_end, false, mut bindings)
+        return
+    }
+    if kind == .FunctionExpression {
+        let params = find_params_node(src, tree, idx)
+        let body_scope_start = start
+        let body_scope_end = end
+        let pstart: u64 = if params != NO_NODE { tree.nodes[params].start } else { end }
+        let count = tree.nodes[idx].children.len()
+        let ci: u64 = 0
+        while ci < count {
+            let ch = tree.nodes[idx].children[ci]
+            if tree.nodes[ch].kind == .Identifier && tree.nodes[ch].start < pstart {
+                let name = node_text(src, tree, ch)
+                add_binding(mut bindings, name, .Mutable, false, body_scope_start, body_scope_end, 0u8, "")
+            }
+            ci += 1u64
+        }
+        if params != NO_NODE {
+            let ptext = node_text(src, tree, params)
+            parse_params_text(ptext, body_scope_start, body_scope_end, false, mut bindings)
+        }
+        recurse_decl(src, tree, idx, body_scope_start, body_scope_end, false, mut bindings)
+        return
+    }
+    if kind == .Other && (starts_keyword(text, "function") || starts_keyword(text, "async")) {
+        let is_fn = starts_keyword(text, "function")
+        if starts_keyword(text, "async") {
+            let rest = text[5u64..].trim_start()
+            is_fn = starts_keyword(rest, "function")
+        }
+        if is_fn {
+            let params = find_params_node(src, tree, idx)
+            let pstart: u64 = if params != NO_NODE { tree.nodes[params].start } else { end }
+            let count = tree.nodes[idx].children.len()
+            let ci: u64 = 0
+            while ci < count {
+                let ch = tree.nodes[idx].children[ci]
+                if tree.nodes[ch].kind == .Identifier && tree.nodes[ch].start < pstart {
+                    let name = node_text(src, tree, ch)
+                    add_binding(mut bindings, name, .Mutable, top_level, scope_start, scope_end, 0u8, "")
+                    break
+                }
+                ci += 1u64
+            }
+            if params != NO_NODE {
+                let ptext = node_text(src, tree, params)
+                parse_params_text(ptext, start, end, false, mut bindings)
+            }
+            recurse_decl(src, tree, idx, start, end, false, mut bindings)
+            return
+        }
+    }
+    if kind == .Other && (starts_keyword(text, "const") || starts_keyword(text, "let") || starts_keyword(text, "var")) {
+        let is_const = starts_keyword(text, "const")
+        let bkind: BindKind = if is_const { .Const } else { .Mutable }
+        let count = tree.nodes[idx].children.len()
+        let ci: u64 = 0
+        while ci < count {
+            let decl = tree.nodes[idx].children[ci]
+            if tree.nodes[decl].kind == .Other {
+                let first = first_meaningful_child(tree, decl)
+                if first != NO_NODE {
+                    let dkind = tree.nodes[first].kind
+                    if dkind == .Identifier {
+                        let name = node_text(src, tree, first)
+                        add_binding(mut bindings, name, bkind, top_level, scope_start, scope_end, 0u8, "")
+                    } else {
+                        let ptext = node_text(src, tree, first)
+                        let names: Vec<str> = []
+                        collect_pattern_names(ptext, mut names)
+                        let ni: u64 = 0
+                        while ni < names.len() {
+                            if names.get_view(ni) is .Some(n) {
+                                add_binding(mut bindings, n.to_owned(), bkind, top_level, scope_start, scope_end, 0u8, "")
+                            }
+                            ni += 1u64
+                        }
+                    }
+                }
+            }
+            ci += 1u64
+        }
+        recurse_decl(src, tree, idx, scope_start, scope_end, top_level, mut bindings)
+        return
+    }
+    if kind == .Other && text.starts_with("class") && starts_keyword(text, "class") {
+        let count = tree.nodes[idx].children.len()
+        let ci: u64 = 0
+        while ci < count {
+            let ch = tree.nodes[idx].children[ci]
+            if tree.nodes[ch].kind == .Identifier {
+                let name = node_text(src, tree, ch)
+                add_binding(mut bindings, name, .Mutable, top_level, scope_start, scope_end, 0u8, "")
+                break
+            }
+            ci += 1u64
+        }
+    }
+    if kind == .Other && text.starts_with("{") && text.ends_with("}") {
+        // A statement block (object literals are Kind.Object).
+        recurse_decl(src, tree, idx, start, end, false, mut bindings)
+        return
+    }
+    recurse_decl(src, tree, idx, scope_start, scope_end, top_level, mut bindings)
+}
+
+priv fn recurse_decl(
+    src: str,
+    tree: Tree,
+    idx: u64,
+    scope_start: u64,
+    scope_end: u64,
+    top_level: bool,
+    mut bindings: Vec<Binding>,
+) {
+    let count = tree.nodes[idx].children.len()
+    let i: u64 = 0
+    while i < count {
+        let ch = tree.nodes[idx].children[i]
+        if tree.nodes[ch].kind != .Comment {
+            collect_decl(src, tree, ch, scope_start, scope_end, top_level, mut bindings)
+        }
+        i += 1u64
+    }
+}
+
+priv fn find_params_node(src: str, tree: Tree, idx: u64) -> u64 {
+    let count = tree.nodes[idx].children.len()
+    let i: u64 = 0
+    while i < count {
+        let ch = tree.nodes[idx].children[i]
+        if tree.nodes[ch].kind == .Other {
+            let st = tree.nodes[ch].start
+            let en = tree.nodes[ch].end
+            let t = src[st..en].trim()
+            if t.starts_with("(") { return ch }
+        }
+        i += 1u64
+    }
+    NO_NODE
+}
+
+priv fn find_arrow_node(src: str, tree: Tree, idx: u64) -> u64 {
+    let start = tree.nodes[idx].start
+    let end = tree.nodes[idx].end
+    let bytes: [u8] = src
+    let i = start
+    let depth: i64 = 0i64
+    let quote_b: u8 = 0u8
+    let escaped = false
+    while i + 1u64 < end {
+        let b = bytes[i]
+        if quote_b != 0u8 {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == quote_b {
+                quote_b = 0u8
+            }
+            i += 1u64
+            continue
+        }
+        if b == 34u8 || b == 39u8 || b == 96u8 {
+            quote_b = b
+            i += 1u64
+            continue
+        }
+        if b == '(' || b == '[' || b == '{' { depth += 1i64 }
+        else if b == ')' || b == ']' || b == '}' { if depth > 0i64 { depth -= 1i64 } }
+        if depth == 0i64 && b == '=' && bytes[i + 1u64] == '>' { return i }
+        i += 1u64
+    }
+    NO_NODE
+}
+
+priv fn parse_params_text(
+    text: str,
+    scope_start: u64,
+    scope_end: u64,
+    top_level: bool,
+    mut bindings: Vec<Binding>,
+) {
+    let t = text.trim().clone()
+    if t.starts_with("(") && t.ends_with(")") && t.len() >= 2u64 {
+        t = t[1u64..t.len() - 1u64].clone()
+    }
+    if t.len() == 0 { return }
+    let parts = split_top_level(t, ',')
+    let i: u64 = 0
+    while i < parts.len() {
+        if parts.get_view(i) is .Some(part_view) {
+            let part = part_view.clone().trim().clone()
+            let seg = part
+            if seg.starts_with("...") { seg = seg[3u64..].trim().clone() }
+            let eq = find_top_level_char(seg, '=')
+            if eq != NO_NODE { seg = seg[0..eq].trim().clone() }
+            if seg.len() == 0 { i += 1u64; continue }
+            if seg.starts_with("{") || seg.starts_with("[") {
+                let names: Vec<str> = []
+                collect_pattern_names(seg, mut names)
+                let ni: u64 = 0
+                while ni < names.len() {
+                    if names.get_view(ni) is .Some(n) {
+                        add_binding(mut bindings, n.to_owned(), .Mutable, top_level, scope_start, scope_end, 0u8, "")
+                    }
+                    ni += 1u64
+                }
+            } else {
+                let sb: [u8] = seg
+                let end: u64 = 0
+                while end < sb.len && is_ident_continue(sb[end]) { end += 1u64 }
+                if end > 0u64 {
+                    let name = seg[0..end].clone()
+                    add_binding(mut bindings, name, .Mutable, top_level, scope_start, scope_end, 0u8, "")
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn split_top_level(text: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = text
+    let start: u64 = 0
+    let i: u64 = 0
+    let depth: i64 = 0i64
+    let quote_b: u8 = 0u8
+    let escaped = false
+    while i < bytes.len {
+        let b = bytes[i]
+        if quote_b != 0u8 {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == quote_b {
+                quote_b = 0u8
+            }
+            i += 1u64
+            continue
+        }
+        if b == 34u8 || b == 39u8 || b == 96u8 {
+            quote_b = b
+            i += 1u64
+            continue
+        }
+        if b == '(' || b == '[' || b == '{' { depth += 1i64 }
+        else if b == ')' || b == ']' || b == '}' { if depth > 0i64 { depth -= 1i64 } }
+        if depth == 0i64 && b == sep {
+            out.push(text[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out.push(text[start..].clone())
+    out
+}
+
+priv fn find_top_level_char(text: str, needle: u8) -> u64 {
+    let bytes: [u8] = text
+    let i: u64 = 0
+    let depth: i64 = 0i64
+    let quote_b: u8 = 0u8
+    let escaped = false
+    while i < bytes.len {
+        let b = bytes[i]
+        if quote_b != 0u8 {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == quote_b {
+                quote_b = 0u8
+            }
+            i += 1u64
+            continue
+        }
+        if b == 34u8 || b == 39u8 || b == 96u8 {
+            quote_b = b
+            i += 1u64
+            continue
+        }
+        if b == '(' || b == '[' || b == '{' { depth += 1i64 }
+        else if b == ')' || b == ']' || b == '}' { if depth > 0i64 { depth -= 1i64 } }
+        if depth == 0i64 && b == needle { return i }
+        i += 1u64
+    }
+    NO_NODE
+}
+
+/// Collect likely binding identifiers from a destructuring pattern. Property
+/// keys before `:` are skipped; this is intentionally forgiving because the
+/// parser API has no field names.
+priv fn collect_pattern_names(text: str, mut out: Vec<str>) {
+    let bytes: [u8] = text
+    let i: u64 = 0
+    let quote_b: u8 = 0u8
+    let escaped = false
+    while i < bytes.len {
+        let b = bytes[i]
+        if quote_b != 0u8 {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == quote_b {
+                quote_b = 0u8
+            }
+            i += 1u64
+            continue
+        }
+        if b == 34u8 || b == 39u8 || b == 96u8 {
+            quote_b = b
+            i += 1u64
+            continue
+        }
+        if is_ident_start(b) {
+            let start = i
+            i += 1u64
+            while i < bytes.len && is_ident_continue(bytes[i]) { i += 1u64 }
+            let word = text[start..i].clone()
+            if word == "true" || word == "false" || word == "null" || word == "undefined"
+                || word == "const" || word == "let" || word == "var" {
+                continue
+            }
+            let k = i
+            while k < bytes.len && (bytes[k] == ' ' || bytes[k] == '\t' || bytes[k] == '\n' || bytes[k] == '\r') {
+                k += 1u64
+            }
+            if k < bytes.len && bytes[k] == ':' {
+                // Property key.
+                continue
+            }
+            out.push(word)
+            continue
+        }
+        i += 1u64
+    }
+}
+
+priv fn find_binding(bindings: Vec<Binding>, name: str, pos: u64) -> Option<u64> {
+    let best: u64 = NO_NODE
+    let best_span: u64 = NO_NODE
+    let i: u64 = 0
+    while i < bindings.len() {
+        if bindings.get_view(i) is .Some(b) {
+            if b.name == name && b.scope_start <= pos && pos < b.scope_end {
+                let span = b.scope_end - b.scope_start
+                if best == NO_NODE || span < best_span {
+                    best = i
+                    best_span = span
+                }
+            }
+        }
+        i += 1u64
+    }
+    if best == NO_NODE { .None } else { .Some(best) }
+}
+
+priv fn assignable(bindings: Vec<Binding>, name: str, pos: u64) -> bool {
+    match find_binding(bindings, name, pos) {
+        .Some(i) => match bindings.get_view(i) {
+            .Some(b) => b.kind == .Mutable
+            .None => false
+        }
+        .None => false
+    }
+}
+
+// ---- Tree navigation ----
+
+priv fn first_meaningful_child(tree: Tree, idx: u64) -> u64 {
+    let count = tree.nodes[idx].children.len()
+    let i: u64 = 0
+    while i < count {
+        let ch = tree.nodes[idx].children[i]
+        if tree.nodes[ch].kind != .Comment {
+            return ch
+        }
+        i += 1u64
+    }
+    NO_NODE
+}
+
+priv fn find_child_kind(tree: Tree, idx: u64, kind: Kind) -> u64 {
+    let count = tree.nodes[idx].children.len()
+    let i: u64 = 0
+    while i < count {
+        let ch = tree.nodes[idx].children[i]
+        if tree.nodes[ch].kind == kind { return ch }
+        i += 1u64
+    }
+    NO_NODE
+}
+
+priv fn opening_of(tree: Tree, el_idx: u64) -> u64 {
+    if tree.nodes[el_idx].kind == .JsxSelfClosingElement { return el_idx }
+    find_child_kind(tree, el_idx, .JsxOpeningElement)
+}
+
+priv fn closing_of(tree: Tree, el_idx: u64) -> u64 {
+    if tree.nodes[el_idx].kind == .JsxSelfClosingElement { return NO_NODE }
+    find_child_kind(tree, el_idx, .JsxClosingElement)
+}
+
+priv fn opening_name(tree: Tree, opening: u64) -> u64 {
+    if opening == NO_NODE { return NO_NODE }
+    let count = tree.nodes[opening].children.len()
+    let i: u64 = 0
+    while i < count {
+        let ch = tree.nodes[opening].children[i]
+        let k = tree.nodes[ch].kind
+        if k != .Comment && k != .JsxAttribute && k != .JsxExpression {
+            return ch
+        }
+        i += 1u64
+    }
+    NO_NODE
+}
+
+priv fn unwrap_node(src: str, tree: Tree, idx: u64) -> u64 {
+    let cur = idx
+    let guard: u64 = 0
+    while cur != NO_NODE && guard < 64u64 {
+        if tree.nodes[cur].kind != .Other { return cur }
+        let start = tree.nodes[cur].start
+        let end = tree.nodes[cur].end
+        let text = src[start..end].trim()
+        if text.len() < 2u64 || text.byte(0) != '(' || text.byte(text.len() - 1u64) != ')' {
+            return cur
+        }
+        let count = tree.nodes[cur].children.len()
+        let only: u64 = NO_NODE
+        let meaningful: u64 = 0
+        let i: u64 = 0
+        while i < count {
+            let ch = tree.nodes[cur].children[i]
+            if tree.nodes[ch].kind != .Comment {
+                meaningful += 1u64
+                only = ch
+            }
+            i += 1u64
+        }
+        if meaningful != 1u64 || only == NO_NODE { return cur }
+        if tree.nodes[only].start < start + 1u64 || tree.nodes[only].end > end - 1u64 { return cur }
+        cur = only
+        guard += 1u64
+    }
+    cur
+}
+
+priv fn jsx_expression_inner(tree: Tree, idx: u64) -> u64 {
+    let count = tree.nodes[idx].children.len()
+    let i: u64 = 0
+    while i < count {
+        let ch = tree.nodes[idx].children[i]
+        if tree.nodes[ch].kind != .Comment {
+            return ch
+        }
+        i += 1u64
+    }
+    NO_NODE
+}
+
+priv fn spread_argument(tree: Tree, spread_idx: u64) -> u64 {
+    first_meaningful_child(tree, spread_idx)
+}
+
+priv fn is_function_node(src: str, tree: Tree, idx: u64) -> bool {
+    let i = unwrap_node(src, tree, idx)
+    if i == NO_NODE { return false }
+    let k = tree.nodes[i].kind
+    if k == .ArrowFunction || k == .FunctionExpression { return true }
+    if k == .Other {
+        let t = trim_node_text(src, tree, i)
+        if starts_keyword(t, "function") { return true }
+        if starts_keyword(t, "async") {
+            let rest = t[5u64..].trim_start()
+            if starts_keyword(rest, "function") { return true }
+        }
+    }
+    false
+}
+
+priv fn is_jsx_node_unwrapped(src: str, tree: Tree, idx: u64) -> bool {
+    let i = unwrap_node(src, tree, idx)
+    if i == NO_NODE { return false }
+    let k = tree.nodes[i].kind
+    k == .JsxElement || k == .JsxSelfClosingElement
+}
+
+priv fn is_dynamic_node(src: str, tree: Tree, idx: u64) -> bool {
+    if idx == NO_NODE { return false }
+    let kind = tree.nodes[idx].kind
+    if kind == .ArrowFunction || kind == .FunctionExpression { return false }
+    if kind == .CallExpression || kind == .MemberExpression || kind == .SubscriptExpression
+        || kind == .JsxElement || kind == .JsxSelfClosingElement {
+        return true
+    }
+    if kind == .Other {
+        let start = tree.nodes[idx].start
+        let end = tree.nodes[idx].end
+        let text = src[start..end].trim_start()
+        if starts_keyword(text, "new") { return true }
+        if starts_keyword(text, "function") { return false }
+        if starts_keyword(text, "async") {
+            let rest = text[5u64..].trim_start()
+            if starts_keyword(rest, "function") { return false }
+        }
+    }
+    let count = tree.nodes[idx].children.len()
+    let i: u64 = 0
+    while i < count {
+        let ch = tree.nodes[idx].children[i]
+        if tree.nodes[ch].kind != .Comment && is_dynamic_node(src, tree, ch) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+// ---- Constant literals and templates ----
+
+priv fn is_template_literal(src: str, tree: Tree, idx: u64) -> bool {
+    let start = tree.nodes[idx].start
+    let end = tree.nodes[idx].end
+    if end <= start { return false }
+    let text = src[start..end].trim()
+    text.len() >= 2u64 && text.byte(0) == 96u8 && text.byte(text.len() - 1u64) == 96u8
+}
+
+priv fn template_has_substitution(src: str, tree: Tree, idx: u64) -> bool {
+    let count = tree.nodes[idx].children.len()
+    let i: u64 = 0
+    while i < count {
+        let ch = tree.nodes[idx].children[i]
+        let st = tree.nodes[ch].start
+        let en = tree.nodes[ch].end
+        let t = src[st..en].trim_start()
+        if t.starts_with("$${") { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn parse_number_literal(text: str) -> Option<f64> {
+    let t = text.trim().replace("_", "")
+    if t.len() == 0 { return .None }
+    if t.len() > 2u64 && t.byte(0) == '0' && (t.byte(1) == 'x' || t.byte(1) == 'X') {
+        let v = try { std.num.parse_u64_radix(t[2u64..], 16u8)? } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow {} => return .None,
+        }
+        return .Some(v.to_f64())
+    }
+    if t.len() > 2u64 && t.byte(0) == '0' && (t.byte(1) == 'b' || t.byte(1) == 'B') {
+        let v = try { std.num.parse_u64_radix(t[2u64..], 2u8)? } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow {} => return .None,
+        }
+        return .Some(v.to_f64())
+    }
+    if t.len() > 2u64 && t.byte(0) == '0' && (t.byte(1) == 'o' || t.byte(1) == 'O') {
+        let v = try { std.num.parse_u64_radix(t[2u64..], 8u8)? } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow {} => return .None,
+        }
+        return .Some(v.to_f64())
+    }
+    let v = try { std.num.parse_f64(t)? } catch {
+        std.Malformed { .. } => return .None,
+    }
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+priv fn expand_exponent(s: str) -> str {
+    let e_at = s.find("e") ?? NO_NODE
+    if e_at == NO_NODE { return s.clone() }
+    let mantissa = s[0..e_at].clone()
+    let exp_text = s[e_at + 1u64..]
+    let exp = try { std.num.parse_i64(exp_text)? } catch {
+        std.Malformed { .. } => return s.clone(),
+        std.Overflow {} => return s.clone(),
+    }
+    let negative = mantissa.starts_with("-")
+    if negative { mantissa = mantissa[1u64..].clone() }
+    let dot = mantissa.find(".") ?? NO_NODE
+    let digits = ""
+    if dot != NO_NODE {
+        digits.push(mantissa[0..dot])
+        digits.push(mantissa[dot + 1u64..])
+    } else {
+        digits = mantissa.clone()
+    }
+    let point: i64 = 1i64 + exp
+    let out = ""
+    if negative { out.push("-") }
+    if point <= 0i64 {
+        out.push("0.")
+        let z: i64 = 0i64
+        while z < -point {
+            out.push("0")
+            z += 1i64
+        }
+        out.push(digits)
+    } else if point >= digits.len().to_i64() {
+        out.push(digits)
+        let z = digits.len().to_i64()
+        while z < point {
+            out.push("0")
+            z += 1i64
+        }
+    } else {
+        let at = point.to_u64()
+        out.push(digits[0..at])
+        out.push(".")
+        out.push(digits[at..])
+    }
+    out
+}
+
+priv fn number_to_js(v: f64) -> str {
+    let s = ""
+    s.push_f64_shortest_compact(v)
+    if s.contains("e") || s.contains("E") { return expand_exponent(s) }
+    s
+}
+
+priv fn constant_node(src: str, tree: Tree, idx: u64) -> Option<str> {
+    if idx == NO_NODE { return .None }
+    let i = unwrap_node(src, tree, idx)
+    if i == NO_NODE { return .None }
+    let kind = tree.nodes[i].kind
+    if kind == .String {
+        return .Some(quote(decode_js_string(src, tree, i)))
+    }
+    if kind == .Number {
+        let text = node_text(src, tree, i)
+        let n = match parse_number_literal(text) {
+            .Some(v) => v
+            .None => return .None
+        }
+        return .Some(number_to_js(n))
+    }
+    if kind == .True { return .Some("true") }
+    if kind == .False { return .Some("false") }
+    if kind == .Null { return .Some("null") }
+    if kind == .Other {
+        if is_template_literal(src, tree, i) && !template_has_substitution(src, tree, i) {
+            let start = tree.nodes[i].start
+            let end = tree.nodes[i].end
+            let body = decode_quoted_body(src, start + 1u64, end - 1u64)
+            return .Some(quote(body))
+        }
+        let text = trim_node_text(src, tree, i)
+        if text.starts_with("-") && text.len() > 1u64 && text.byte(1) != '-' {
+            let child = first_meaningful_child(tree, i)
+            if child != NO_NODE {
+                let c = unwrap_node(src, tree, child)
+                if c != NO_NODE && tree.nodes[c].kind == .Number {
+                    let ctext = node_text(src, tree, c)
+                    let n = match parse_number_literal(ctext) {
+                        .Some(v) => v
+                        .None => return .None
+                    }
+                    if n == 0.0 { return .Some("-0") }
+                    let negative = "-"
+                    negative.push(number_to_js(n))
+                    return .Some(negative)
+                }
+            }
+            return .None
+        }
+    }
+    if kind == .Array {
+        let start = tree.nodes[i].start
+        let end = tree.nodes[i].end
+        let children: Vec<u64> = []
+        let count = tree.nodes[i].children.len()
+        let ci: u64 = 0
+        while ci < count {
+            let ch = tree.nodes[i].children[ci]
+            if tree.nodes[ch].kind != .Comment { children.push(ch) }
+            ci += 1u64
+        }
+        // Detect elisions / spreads.
+        let ci2: u64 = 0
+        while ci2 < children.len() {
+            let ch = children[ci2]
+            if tree.nodes[ch].kind == .SpreadElement { return .None }
+            let gap_start = if ci2 == 0u64 { start + 1u64 } else { tree.nodes[children[ci2 - 1u64]].end }
+            let gap = src[gap_start..tree.nodes[ch].start]
+            let commas = count_commas_outside_comments(gap)
+            if ci2 == 0u64 {
+                if commas > 0u64 { return .None }
+            } else if commas > 1u64 {
+                return .None
+            }
+            ci2 += 1u64
+        }
+        if children.len() == 0u64 {
+            let inner = src[start + 1u64..end - 1u64]
+            if inner.contains(",") { return .None }
+        } else {
+            let last_child = children[children.len() - 1u64]
+            let tail = src[tree.nodes[last_child].end..end - 1u64]
+            if count_commas_outside_comments(tail) > 1u64 { return .None }
+        }
+        let items: Vec<str> = []
+        let ai: u64 = 0
+        while ai < children.len() {
+            let ch = children[ai]
+            match constant_node(src, tree, ch) {
+                .Some(v) => items.push(v)
+                .None => return .None
+            }
+            ai += 1u64
+        }
+        return .Some("[${join_strings(items, ", ")}]")
+    }
+    if kind == .Object {
+        let items: Vec<str> = []
+        let count = tree.nodes[i].children.len()
+        let ci: u64 = 0
+        while ci < count {
+            let ch = tree.nodes[i].children[ci]
+            if tree.nodes[ch].kind == .Comment { ci += 1u64; continue }
+            if tree.nodes[ch].kind == .SpreadElement { return .None }
+            if tree.nodes[ch].kind != .Other { return .None }
+            let pair = ch
+            let ptext = trim_node_text(src, tree, pair)
+            if ptext.len() == 0 || ptext.byte(0) == '[' { return .None }
+            let colon = find_top_level_char(ptext, ':')
+            if colon == NO_NODE { return .None }
+            // Reject methods/getters/setters by checking the text before ':'.
+            let key_part = ptext[0..colon].trim()
+            let key_name: str = if key_part.len() >= 2u64 && (key_part.byte(0) == 34u8 || key_part.byte(0) == 39u8) {
+                // Find the value child, then decode the key from its prefix.
+                decode_raw_string_slice(key_part)
+            } else if key_part.len() > 0u64 && is_ident_start(key_part.byte(0)) {
+                let kb: [u8] = key_part
+                let kend: u64 = 0
+                while kend < kb.len && is_ident_continue(kb[kend]) { kend += 1u64 }
+                if kend != kb.len { return .None }
+                key_part.clone()
+            } else {
+                return .None
+            }
+            if key_name == "__proto__" { return .None }
+            let pchildren: Vec<u64> = []
+            let pc = tree.nodes[pair].children.len()
+            let pi: u64 = 0
+            while pi < pc {
+                let x = tree.nodes[pair].children[pi]
+                if tree.nodes[x].kind != .Comment { pchildren.push(x) }
+                pi += 1u64
+            }
+            if pchildren.len() < 2u64 { return .None }
+            let value = pchildren[pchildren.len() - 1u64]
+            let val = match constant_node(src, tree, value) {
+                .Some(v) => v
+                .None => return .None
+            }
+            items.push("${key(key_name)}: $val")
+            ci += 1u64
+        }
+        return .Some("{ ${join_strings(items, ", ")} }")
+    }
+    .None
+}
+
+priv fn decode_raw_string_slice(s: str) -> str {
+    // `s` is already a raw JS string literal fragment.
+    decode_quoted_body(s, 1u64, s.len() - 1u64)
+}
+
+priv fn count_commas_outside_comments(gap: str) -> u64 {
+    // Raw gaps between array children only contain commas/whitespace/comments.
+    if !gap.contains(",") { return 0u64 }
+    let count: u64 = 0
+    let bytes: [u8] = gap
+    let i: u64 = 0
+    while i < bytes.len {
+        let b = bytes[i]
+        if b == '/' && i + 1u64 < bytes.len && bytes[i + 1u64] == '/' {
+            while i < bytes.len && bytes[i] != '\n' { i += 1u64 }
+            continue
+        }
+        if b == '/' && i + 1u64 < bytes.len && bytes[i + 1u64] == '*' {
+            i += 2u64
+            while i + 1u64 < bytes.len && !(bytes[i] == '*' && bytes[i + 1u64] == '/') { i += 1u64 }
+            if i + 1u64 < bytes.len { i += 2u64 }
+            continue
+        }
+        if b == ',' { count += 1u64 }
+        i += 1u64
+    }
+    count
+}
+
+priv fn join_strings(items: Vec<str>, sep: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0u64 { out.push(sep) }
+        if items.get_view(i) is .Some(v) { out.push(v.to_owned()) }
+        i += 1u64
+    }
+    out
+}
+
+priv fn jsx_string_value(src: str, tree: Tree, idx: u64) -> str {
+    decode_attr_string(src, tree, idx)
+}
+
+priv fn static_host_core(
+    src: str,
+    tree: Tree,
+    bindings: Vec<Binding>,
+    name_idx: u64,
+    pos: u64,
+) -> Option<str> {
+    if name_idx == NO_NODE || tree.nodes[name_idx].kind != .Identifier { return .None }
+    let name = node_text(src, tree, name_idx)
+    match find_binding(bindings, name, pos) {
+        .Some(i) => match bindings.get_view(i) {
+            .Some(b) => {
+                if b.top_level && b.prim_kind == 1u8 && (b.prim_core == "view" || b.prim_core == "text") {
+                    .Some(b.prim_core.clone())
+                } else {
+                    .None
+                }
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn element_attrs(opening: u64, tree: Tree) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let count = tree.nodes[opening].children.len()
+    let i: u64 = 0
+    while i < count {
+        let ch = tree.nodes[opening].children[i]
+        let k = tree.nodes[ch].kind
+        if k == .JsxAttribute || k == .JsxExpression { out.push(ch) }
+        i += 1u64
+    }
+    out
+}
+
+priv fn attr_name_at(src: str, tree: Tree, attr_idx: u64) -> u64 {
+    let count = tree.nodes[attr_idx].children.len()
+    let i: u64 = 0
+    while i < count {
+        let ch = tree.nodes[attr_idx].children[i]
+        if tree.nodes[ch].kind != .Comment { return ch }
+        i += 1u64
+    }
+    NO_NODE
+}
+
+priv fn attr_value_at(tree: Tree, attr_idx: u64) -> u64 {
+    let count = tree.nodes[attr_idx].children.len()
+    let seen_name = false
+    let i: u64 = 0
+    while i < count {
+        let ch = tree.nodes[attr_idx].children[i]
+        if tree.nodes[ch].kind != .Comment {
+            if !seen_name {
+                seen_name = true
+            } else {
+                return ch
+            }
+        }
+        i += 1u64
+    }
+    NO_NODE
+}
+
+priv fn attr_name_silent(src: str, tree: Tree, attr_idx: u64) -> NameSlot {
+    let n = attr_name_at(src, tree, attr_idx)
+    if n == NO_NODE { return NameSlot { has: false, name: "" } }
+    let k = tree.nodes[n].kind
+    if k == .PropertyIdentifier || k == .Identifier {
+        return NameSlot { has: true, name: node_text(src, tree, n) }
+    }
+    NameSlot { has: false, name: "" }
+}
+
+priv fn attr_name(src: str, tree: Tree, attr_idx: u64) -> str fails { CompileError } {
+    let n = attr_name_at(src, tree, attr_idx)
+    if n == NO_NODE { return "" }
+    let k = tree.nodes[n].kind
+    if k == .PropertyIdentifier || k == .Identifier {
+        return node_text(src, tree, n)
+    }
+    let start = tree.nodes[attr_idx].start
+    fail err("namespaced props are not supported", start)
+}
+
+priv fn static_desc(
+    src: str,
+    tree: Tree,
+    bindings: Vec<Binding>,
+    el_idx: u64,
+    depth: u64,
+) -> Option<DescResult> {
+    if depth > 64u64 { return .None }
+    let kind = tree.nodes[el_idx].kind
+    let self_closing = kind == .JsxSelfClosingElement
+    let opening = opening_of(tree, el_idx)
+    if opening == NO_NODE { return .None }
+    let name_idx = opening_name(tree, opening)
+    if name_idx == NO_NODE { return .None }
+    let core = match static_host_core(src, tree, bindings, name_idx, tree.nodes[el_idx].start) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let weight: u64 = 1
+    let props: Vec<str> = []
+    let names: Vec<str> = []
+    let attrs = element_attrs(opening, tree)
+    let ai: u64 = 0
+    while ai < attrs.len() {
+        let attr = attrs[ai]
+        if tree.nodes[attr].kind != .JsxAttribute { return .None }
+        let nslot = attr_name_silent(src, tree, attr)
+        if !nslot.has { return .None }
+        let name = nslot.name.clone()
+        if !packable(name) { return .None }
+        let dup = false
+        let ni: u64 = 0
+        while ni < names.len() {
+            if names.get_view(ni) is .Some(old) { if old == name { dup = true; break } }
+            ni += 1u64
+        }
+        if dup { return .None }
+        names.push(name.clone())
+        let val_node = attr_value_at(tree, attr)
+        let val: str = ""
+        if val_node == NO_NODE {
+            val = "true"
+        } else if tree.nodes[val_node].kind == .String {
+            val = quote(jsx_string_value(src, tree, val_node))
+        } else if tree.nodes[val_node].kind == .JsxExpression {
+            let inner = jsx_expression_inner(tree, val_node)
+            if inner == NO_NODE || tree.nodes[inner].kind == .SpreadElement { return .None }
+            match constant_node(src, tree, inner) {
+                .Some(v) => val = v
+                .None => return .None
+            }
+        } else {
+            return .None
+        }
+        props.push("${key(name)}: $val")
+        weight += 1u64
+        ai += 1u64
+    }
+    let desc = "["
+    desc.push(quote(core))
+    desc.push(", ")
+    if props.len() == 0u64 {
+        desc.push("null")
+    } else {
+        desc.push("{ ")
+        desc.push(join_strings(props, ", "))
+        desc.push(" }")
+    }
+    let shows_text = core == "text"
+    if !self_closing {
+        let count = tree.nodes[el_idx].children.len()
+        let ci: u64 = 0
+        while ci < count {
+            let ch = tree.nodes[el_idx].children[ci]
+            let ck = tree.nodes[ch].kind
+            if ck == .Comment || ck == .JsxOpeningElement || ck == .JsxClosingElement {
+                ci += 1u64
+                continue
+            }
+            if ck == .JsxText || ck == .HtmlCharacterReference {
+                let raw = ""
+                while ci < count {
+                    let tc = tree.nodes[el_idx].children[ci]
+                    let tk = tree.nodes[tc].kind
+                    if tk == .JsxText || tk == .HtmlCharacterReference {
+                        raw.push(src[tree.nodes[tc].start..tree.nodes[tc].end])
+                        ci += 1u64
+                    } else if tk == .Comment {
+                        ci += 1u64
+                    } else {
+                        break
+                    }
+                }
+                let text = clean_text(raw)
+                if text.len() > 0u64 {
+                    if !shows_text {
+                        if is_spacing(text) { continue }
+                        return .None
+                    }
+                    desc.push(", ")
+                    desc.push(quote(text))
+                    weight += 1u64
+                }
+                continue
+            }
+            if ck == .JsxExpression {
+                let inner = jsx_expression_inner(tree, ch)
+                if inner != NO_NODE { return .None }
+            } else if ck == .JsxElement || ck == .JsxSelfClosingElement {
+                match static_desc(src, tree, bindings, ch, depth + 1u64) {
+                    .Some(child) => {
+                        desc.push(", ")
+                        desc.push(child.text)
+                        weight += child.weight
+                    }
+                    .None => return .None
+                }
+            } else {
+                return .None
+            }
+            ci += 1u64
+        }
+    }
+    desc.push("]")
+    .Some(DescResult { text: desc, weight })
+}
+
+priv fn static_template(
+    src: str,
+    tree: Tree,
+    bindings: Vec<Binding>,
+    el_idx: u64,
+    mut ctx: Ctx,
+) -> Option<str> {
+    let desc = match static_desc(src, tree, bindings, el_idx, 0u64) {
+        .Some(d) => d
+        .None => return .None
+    }
+    if desc.weight < 2u64 { return .None }
+    let id = ctx.add_template(desc.text)
+    let clone = ctx.helper("clone")
+    .Some("${clone}(__nsh_ht$id)")
+}
+
+// ---- Expression rewriting and JSX code generation ----
+
+priv fn rewrite_node(
+    src: str,
+    tree: Tree,
+    bindings: Vec<Binding>,
+    idx: u64,
+    mut ctx: Ctx,
+) -> str fails { CompileError } {
+    if idx == NO_NODE { return "" }
+    let kind = tree.nodes[idx].kind
+    if kind == .JsxElement || kind == .JsxSelfClosingElement {
+        return element_code(src, tree, bindings, idx, mut ctx)?
+    }
+    let start = tree.nodes[idx].start
+    let end = tree.nodes[idx].end
+    let out = ""
+    let cursor = start
+    let count = tree.nodes[idx].children.len()
+    let i: u64 = 0
+    while i < count {
+        let ch = tree.nodes[idx].children[i]
+        let cs = tree.nodes[ch].start
+        let ce = tree.nodes[ch].end
+        if cs < cursor || ce > end {
+            i += 1u64
+            continue
+        }
+        if cs > cursor { out.push(src[cursor..cs]) }
+        let part = rewrite_node(src, tree, bindings, ch, mut ctx)?
+        out.push(part)
+        cursor = ce
+        i += 1u64
+    }
+    if cursor < end { out.push(src[cursor..end]) }
+    out
+}
+
+priv fn arrow_body(code: str) -> str {
+    let t = code.trim_start()
+    if t.len() == 0u64 { return code.clone() }
+    let needs = t.byte(0) == '{' || split_top_level(code, ',').len() > 1u64
+    if !needs { return code.clone() }
+    let out = "("
+    out.push(code)
+    out.push(")")
+    out
+}
+
+priv fn value_expr(
+    src: str,
+    tree: Tree,
+    bindings: Vec<Binding>,
+    expr_idx: u64,
+    mode: Mode,
+    mut ctx: Ctx,
+) -> str fails { CompileError } {
+    let dynamic = mode == .Value && is_dynamic_node(src, tree, expr_idx) && !is_function_node(src, tree, expr_idx)
+    let hole = rewrite_node(src, tree, bindings, expr_idx, mut ctx)?
+    if dynamic {
+        let body = arrow_body(hole)
+        return "() => $body"
+    }
+    hole
+}
+
+priv fn attr_string(src: str, tree: Tree, idx: u64) -> str {
+    quote(jsx_string_value(src, tree, idx))
+}
+
+priv fn meaningful_child_count(src: str, tree: Tree, el_idx: u64) -> u64 {
+    if tree.nodes[el_idx].kind == .JsxSelfClosingElement { return 0u64 }
+    let opening = opening_of(tree, el_idx)
+    let closing = closing_of(tree, el_idx)
+    let count = tree.nodes[el_idx].children.len()
+    let total: u64 = 0
+    let ci: u64 = 0
+    while ci < count {
+        let ch = tree.nodes[el_idx].children[ci]
+        if ch == opening || ch == closing { ci += 1u64; continue }
+        let k = tree.nodes[ch].kind
+        if k == .Comment { ci += 1u64; continue }
+        if k == .JsxText || k == .HtmlCharacterReference {
+            let raw = ""
+            while ci < count {
+                let tc = tree.nodes[el_idx].children[ci]
+                if tc == opening || tc == closing { break }
+                let tk = tree.nodes[tc].kind
+                if tk == .JsxText || tk == .HtmlCharacterReference {
+                    raw.push(src[tree.nodes[tc].start..tree.nodes[tc].end])
+                    ci += 1u64
+                } else if tk == .Comment {
+                    ci += 1u64
+                } else {
+                    break
+                }
+            }
+            if clean_text(raw).len() > 0u64 { total += 1u64 }
+            continue
+        }
+        if k == .JsxExpression {
+            let inner = jsx_expression_inner(tree, ch)
+            if inner != NO_NODE { total += 1u64 }
+        } else if k == .JsxElement || k == .JsxSelfClosingElement {
+            total += 1u64
+        }
+        ci += 1u64
+    }
+    total
+}
+
+priv fn element_has_children(src: str, tree: Tree, el_idx: u64) -> bool {
+    meaningful_child_count(src, tree, el_idx) > 0u64
+}
+
+priv fn collect_child_values(
+    src: str,
+    tree: Tree,
+    bindings: Vec<Binding>,
+    el_idx: u64,
+    mode: Mode,
+    mut ctx: Ctx,
+) -> Vec<str> fails { CompileError } {
+    let values: Vec<str> = []
+    if tree.nodes[el_idx].kind == .JsxSelfClosingElement { return values }
+    let opening = opening_of(tree, el_idx)
+    let closing = closing_of(tree, el_idx)
+    let count = tree.nodes[el_idx].children.len()
+    let ci: u64 = 0
+    while ci < count {
+        let ch = tree.nodes[el_idx].children[ci]
+        if ch == opening || ch == closing { ci += 1u64; continue }
+        let k = tree.nodes[ch].kind
+        if k == .Comment { ci += 1u64; continue }
+        if k == .JsxText || k == .HtmlCharacterReference {
+            let raw = ""
+            while ci < count {
+                let tc = tree.nodes[el_idx].children[ci]
+                if tc == opening || tc == closing { break }
+                let tk = tree.nodes[tc].kind
+                if tk == .JsxText || tk == .HtmlCharacterReference {
+                    raw.push(src[tree.nodes[tc].start..tree.nodes[tc].end])
+                    ci += 1u64
+                } else if tk == .Comment {
+                    ci += 1u64
+                } else {
+                    break
+                }
+            }
+            let text = clean_text(raw)
+            if text.len() > 0u64 { values.push(quote(text)) }
+            continue
+        }
+        if k == .JsxExpression {
+            let inner = jsx_expression_inner(tree, ch)
+            if inner != NO_NODE {
+                if tree.nodes[inner].kind == .SpreadElement {
+                    fail err("spread children are not supported", tree.nodes[inner].start)
+                }
+                let value = value_expr(src, tree, bindings, inner, mode, mut ctx)?
+                values.push(value)
+            }
+            ci += 1u64
+            continue
+        }
+        if k == .JsxElement || k == .JsxSelfClosingElement {
+            let value = element_code(src, tree, bindings, ch, mut ctx)?
+            values.push(value)
+            ci += 1u64
+            continue
+        }
+        ci += 1u64
+    }
+    values
+}
+
+priv fn requires_namespaced(src: str, tree: Tree, name_idx: u64) -> bool {
+    if name_idx == NO_NODE { return false }
+    let start = tree.nodes[name_idx].start
+    let end = tree.nodes[name_idx].end
+    src[start..end].contains(":")
+}
+
+priv fn import_hint(name: str, bindings: Vec<Binding>, pos: u64) -> str {
+    if find_binding(bindings, name, pos) is .Some(_) { return "" }
+    if name == "If" || name == "Each" { return " (a global: no import)" }
+    let module = module_of(name)
+    if module.len() > 0u64 {
+        let hint = " and `import { $name } from "
+        hint.push(quote(module))
+        hint.push("`")
+        return hint
+    }
+    ""
+}
+
+priv fn lowercase_error(
+    tag: str,
+    bindings: Vec<Binding>,
+    pos: u64,
+) -> CompileError {
+    let best = best_tag_candidate(tag, bindings, pos)
+    let message = "lowercase tag <$tag>: tags are PascalCase components"
+    if best.len() > 0u64 {
+        message.push(": write <$best>")
+        message.push(import_hint(best, bindings, pos))
+    } else {
+        message.push(": write the component name (`<View>`, imported from ")
+        message.push(quote("nsh"))
+        message.push(")")
+    }
+    err(message, pos)
+}
+
+priv fn resolve_tag(
+    src: str,
+    tree: Tree,
+    bindings: Vec<Binding>,
+    name_idx: u64,
+    pos: u64,
+    mut ctx: Ctx,
+) -> TagInfo fails { CompileError } {
+    if name_idx == NO_NODE {
+        fail err("JSX element has no tag", pos)
+    }
+    let kind = tree.nodes[name_idx].kind
+    if kind == .Identifier {
+        let tag = node_text(src, tree, name_idx)
+        if tag.len() > 0u64 {
+            let b = tag.byte(0)
+            if (b >= 'a' && b <= 'z') || tag.contains("-") {
+                fail lowercase_error(tag, bindings, tree.nodes[name_idx].start)
+            }
+        }
+        match find_binding(bindings, tag, pos) {
+            .Some(bi) => {
+                let pk: u8 = 0u8
+                let pc: str = ""
+                let top: bool = false
+                if bindings.get_view(bi) is .Some(b) {
+                    pk = b.prim_kind
+                    pc = b.prim_core.clone()
+                    top = b.top_level
+                } else {
+                    pk = 0u8
+                    pc = ""
+                    top = false
+                }
+                if top && pk == 1u8 {
+                    return TagInfo { kind: .Host, core: pc, callee: "" }
+                }
+                if top && pk == 2u8 {
+                    return TagInfo { kind: .Component, core: "", callee: ctx.helper("list") }
+                }
+                return TagInfo { kind: .Component, core: "", callee: tag }
+            }
+            .None => {
+                if tag == "If" { return TagInfo { kind: .If, core: "", callee: "" } }
+                if tag == "Each" { return TagInfo { kind: .Each, core: "", callee: "" } }
+                let module = module_of(tag)
+                if module.len() > 0u64 {
+                    let message = "<$tag> names nothing in scope: add `import { $tag } from "
+                    message.push(quote(module))
+                    message.push("`")
+                    fail err(message, tree.nodes[name_idx].start)
+                }
+                fail err("<$tag> names nothing in scope", tree.nodes[name_idx].start)
+            }
+        }
+    }
+    if kind == .MemberExpression {
+        let callee = rewrite_node(src, tree, bindings, name_idx, mut ctx)?
+        return TagInfo { kind: .Component, core: "", callee }
+    }
+    if requires_namespaced(src, tree, name_idx) {
+        fail err("namespaced tags are not supported", tree.nodes[name_idx].start)
+    }
+    let text = node_text(src, tree, name_idx)
+    if text == "this" {
+        fail err("`this` is not a component", tree.nodes[name_idx].start)
+    }
+    // A parser-only identifier name (for example one with an escaped char).
+    if text.len() > 0u64 && (text.byte(0) >= 'a' && text.byte(0) <= 'z') {
+        fail lowercase_error(text, bindings, tree.nodes[name_idx].start)
+    }
+    TagInfo { kind: .Component, core: "", callee: text }
+}
+
+priv fn element_code(
+    src: str,
+    tree: Tree,
+    bindings: Vec<Binding>,
+    el_idx: u64,
+    mut ctx: Ctx,
+) -> str fails { CompileError } {
+    ctx.changed = true
+    let is_self = tree.nodes[el_idx].kind == .JsxSelfClosingElement
+    let opening = opening_of(tree, el_idx)
+    if opening == NO_NODE {
+        return fragment_code(src, tree, bindings, el_idx, mut ctx)?
+    }
+    let name_idx = opening_name(tree, opening)
+    if !is_self && name_idx == NO_NODE {
+        return fragment_code(src, tree, bindings, el_idx, mut ctx)?
+    }
+    let tag = resolve_tag(src, tree, bindings, name_idx, tree.nodes[el_idx].start, mut ctx)?
+    if tag.kind == .Host {
+        if static_template(src, tree, bindings, el_idx, mut ctx) is .Some(instance) {
+            return instance
+        }
+        let body = ""
+        let v = host_code(src, tree, bindings, el_idx, tag.core, mut ctx, mut body)?
+        return "(() => { $body return $v; })()"
+    }
+    if tag.kind == .Component {
+        return component_code(src, tree, bindings, el_idx, tag.callee, mut ctx)?
+    }
+    if tag.kind == .If {
+        return if_code(src, tree, bindings, el_idx, mut ctx)?
+    }
+    each_code(src, tree, bindings, el_idx, mut ctx)?
+}
+
+priv fn fragment_code(
+    src: str,
+    tree: Tree,
+    bindings: Vec<Binding>,
+    el_idx: u64,
+    mut ctx: Ctx,
+) -> str fails { CompileError } {
+    let values = collect_child_values(src, tree, bindings, el_idx, .Value, mut ctx)?
+    "[${join_strings(values, ", ")}]"
+}
+
+priv fn lone_function_child(src: str, tree: Tree, el_idx: u64) -> u64 {
+    if tree.nodes[el_idx].kind == .JsxSelfClosingElement { return NO_NODE }
+    let opening = opening_of(tree, el_idx)
+    let closing = closing_of(tree, el_idx)
+    let count = tree.nodes[el_idx].children.len()
+    let found: u64 = NO_NODE
+    let ci: u64 = 0
+    while ci < count {
+        let ch = tree.nodes[el_idx].children[ci]
+        if ch == opening || ch == closing { ci += 1u64; continue }
+        let k = tree.nodes[ch].kind
+        if k == .Comment { ci += 1u64; continue }
+        if k == .JsxText || k == .HtmlCharacterReference {
+            let raw = ""
+            while ci < count {
+                let tc = tree.nodes[el_idx].children[ci]
+                if tc == opening || tc == closing { break }
+                let tk = tree.nodes[tc].kind
+                if tk == .JsxText || tk == .HtmlCharacterReference {
+                    raw.push(src[tree.nodes[tc].start..tree.nodes[tc].end])
+                    ci += 1u64
+                } else if tk == .Comment {
+                    ci += 1u64
+                } else {
+                    break
+                }
+            }
+            if clean_text(raw).len() > 0u64 { return NO_NODE }
+            continue
+        }
+        if k == .JsxExpression {
+            let inner = jsx_expression_inner(tree, ch)
+            if inner != NO_NODE {
+                if found != NO_NODE { return NO_NODE }
+                if !is_function_node(src, tree, inner) { return NO_NODE }
+                found = inner
+            }
+            ci += 1u64
+            continue
+        }
+        return NO_NODE
+    }
+    found
+}
+
+priv fn ref_target(
+    src: str,
+    tree: Tree,
+    bindings: Vec<Binding>,
+    expr_idx: u64,
+    node_var: str,
+    pos: u64,
+    mut ctx: Ctx,
+) -> RefResult fails { CompileError } {
+    let i = unwrap_node(src, tree, expr_idx)
+    if i == NO_NODE { return .Value { node: expr_idx } }
+    let kind = tree.nodes[i].kind
+    if kind == .Identifier {
+        let name = node_text(src, tree, i)
+        let ref_helper = ctx.helper("ref")
+        if assignable(bindings, name, tree.nodes[i].start) {
+            return .Statement { text: "$ref_helper($name, $node_var) || ($name = $node_var);" }
+        }
+        return .Statement { text: "$ref_helper($name, $node_var, ${quote(name)});" }
+    }
+    if kind == .MemberExpression {
+        let count = tree.nodes[i].children.len()
+        let obj: u64 = NO_NODE
+        let prop: u64 = NO_NODE
+        let ci: u64 = 0
+        while ci < count {
+            let ch = tree.nodes[i].children[ci]
+            let ck = tree.nodes[ch].kind
+            if ck == .Comment { ci += 1u64; continue }
+            let st = tree.nodes[ch].start
+            let en = tree.nodes[ch].end
+            if src[st..en].trim() == "?." { ci += 1u64; continue }
+            if obj == NO_NODE { obj = ch } else { prop = ch }
+            ci += 1u64
+        }
+        if obj != NO_NODE && prop != NO_NODE && tree.nodes[prop].kind == .PropertyIdentifier {
+            let between = src[tree.nodes[obj].end..tree.nodes[prop].start].trim()
+            if between.contains(".") && !between.contains("?") {
+                let obj_code = rewrite_node(src, tree, bindings, obj, mut ctx)?
+                let prop_name = node_text(src, tree, prop)
+                let ref_helper = ctx.helper("ref")
+                return .Statement {
+                    text: "((__nsh_ho, __nsh_hk) => $ref_helper(__nsh_ho[__nsh_hk], $node_var) || (__nsh_ho[__nsh_hk] = $node_var))($obj_code, ${quote(prop_name)});"
+                }
+            }
+        }
+        return .Value { node: i }
+    }
+    if kind == .SubscriptExpression {
+        let count = tree.nodes[i].children.len()
+        let obj: u64 = NO_NODE
+        let key: u64 = NO_NODE
+        let ci: u64 = 0
+        while ci < count {
+            let ch = tree.nodes[i].children[ci]
+            let ck = tree.nodes[ch].kind
+            if ck == .Comment { ci += 1u64; continue }
+            let st = tree.nodes[ch].start
+            let en = tree.nodes[ch].end
+            if src[st..en].trim() == "?." { ci += 1u64; continue }
+            if obj == NO_NODE { obj = ch } else { key = ch }
+            ci += 1u64
+        }
+        if obj != NO_NODE && key != NO_NODE {
+            let between = src[tree.nodes[obj].end..tree.nodes[key].start].trim()
+            if !between.contains("?") {
+                let obj_code = rewrite_node(src, tree, bindings, obj, mut ctx)?
+                let key_code = rewrite_node(src, tree, bindings, key, mut ctx)?
+                let ref_helper = ctx.helper("ref")
+                return .Statement {
+                    text: "((__nsh_ho, __nsh_hk) => $ref_helper(__nsh_ho[__nsh_hk], $node_var) || (__nsh_ho[__nsh_hk] = $node_var))($obj_code, $key_code);"
+                }
+            }
+        }
+        return .Value { node: i }
+    }
+    .Value { node: i }
+}
+
+priv fn prop_stmt(ctx: Ctx, v: str, name: str, value: str) -> str {
+    let prop = ctx.helper("prop")
+    "$prop($v, ${quote(name)}, $value);"
+}
+
+priv fn host_attr(
+    src: str,
+    tree: Tree,
+    bindings: Vec<Binding>,
+    v: str,
+    name: str,
+    expr_idx: u64,
+    pos: u64,
+    mut ctx: Ctx,
+    mut body: str,
+) fails { CompileError } {
+    if name == "ref" {
+        match ref_target(src, tree, bindings, expr_idx, v, pos, mut ctx)? {
+            .Statement { text } => {
+                body.push(text)
+                return
+            }
+            .Value { node } => {
+                let hole = rewrite_node(src, tree, bindings, node, mut ctx)?
+                let stmt = prop_stmt(ctx, v, name, hole)
+                body.push(stmt)
+                return
+            }
+        }
+    }
+    let dynamic: bool = false
+    if is_event(name) {
+        let i = unwrap_node(src, tree, expr_idx)
+        let is_id = i != NO_NODE && tree.nodes[i].kind == .Identifier
+        dynamic = !is_function_node(src, tree, expr_idx) && !is_id
+    } else {
+        dynamic = is_dynamic_node(src, tree, expr_idx)
+    }
+    let hole = rewrite_node(src, tree, bindings, expr_idx, mut ctx)?
+    if dynamic {
+        let bind = ctx.helper("bindProp")
+        let body_expr = arrow_body(hole)
+        body.push("$bind($v, ${quote(name)}, () => $body_expr);")
+    } else {
+        let stmt = prop_stmt(ctx, v, name, hole)
+        body.push(stmt)
+    }
+}
+
+priv fn host_code(
+    src: str,
+    tree: Tree,
+    bindings: Vec<Binding>,
+    el_idx: u64,
+    core: str,
+    mut ctx: Ctx,
+    mut body: str,
+) -> str fails { CompileError } {
+    let v = ctx.new_var()
+    let element = ctx.helper("element")
+    body.push("const $v = $element(${quote(core)});")
+    let has_children = element_has_children(src, tree, el_idx)
+    let opening = opening_of(tree, el_idx)
+    let attrs = element_attrs(opening, tree)
+    let names: Vec<NameSlot> = []
+    let ai: u64 = 0
+    while ai < attrs.len() {
+        let attr = attrs[ai]
+        if tree.nodes[attr].kind == .JsxAttribute {
+            names.push(attr_name_silent(src, tree, attr))
+        } else {
+            names.push(NameSlot { has: false, name: "" })
+        }
+        ai += 1u64
+    }
+    let idx: u64 = 0
+    while idx < attrs.len() {
+        let attr = attrs[idx]
+        let ak = tree.nodes[attr].kind
+        if ak == .JsxAttribute {
+            let name = attr_name(src, tree, attr)?
+            if name.len() == 0u64 { idx += 1u64; continue }
+            if name == "children" && has_children { idx += 1u64; continue }
+            let val_node = attr_value_at(tree, attr)
+            if val_node == NO_NODE {
+                let stmt = prop_stmt(ctx, v, name, "true")
+                body.push(stmt)
+            } else {
+                let vk = tree.nodes[val_node].kind
+                if vk == .String {
+                    let value = attr_string(src, tree, val_node)
+                    let stmt = prop_stmt(ctx, v, name, value)
+                    body.push(stmt)
+                } else if vk == .JsxExpression {
+                    let inner = jsx_expression_inner(tree, val_node)
+                    if inner != NO_NODE {
+                        if tree.nodes[inner].kind == .SpreadElement {
+                            fail err("spread attribute values are not supported", tree.nodes[inner].start)
+                        }
+                        host_attr(src, tree, bindings, v, name, inner, tree.nodes[el_idx].start, mut ctx, mut body)?
+                    }
+                } else if vk == .JsxElement || vk == .JsxSelfClosingElement {
+                    let value = element_code(src, tree, bindings, val_node, mut ctx)?
+                    let stmt = prop_stmt(ctx, v, name, value)
+                    body.push(stmt)
+                }
+            }
+        } else if ak == .JsxExpression {
+            let inner = jsx_expression_inner(tree, attr)
+            if inner == NO_NODE { idx += 1u64; continue }
+            if tree.nodes[inner].kind != .SpreadElement {
+                fail err("spread attributes must be {...expr}", tree.nodes[attr].start)
+            }
+            let arg = spread_argument(tree, inner)
+            if arg == NO_NODE { idx += 1u64; continue }
+            let dynamic = is_dynamic_node(src, tree, arg)
+            let code = rewrite_node(src, tree, bindings, arg, mut ctx)?
+            let source: str = ""
+            if dynamic {
+                let body_expr = arrow_body(code)
+                source = "() => $body_expr"
+            } else {
+                source = code
+            }
+            let later: Vec<str> = []
+            let li = idx + 1u64
+            let lj = li
+            while lj < names.len() {
+                if names.get_view(lj) is .Some(slot) {
+                    if slot.has {
+                        let n = slot.name.clone()
+                        let seen = false
+                        let li2: u64 = 0
+                        while li2 < later.len() {
+                            if later.get_view(li2) is .Some(old) { if old == n { seen = true; break } }
+                            li2 += 1u64
+                        }
+                        if !seen { later.push(n) }
+                    }
+                }
+                lj += 1u64
+            }
+            let spread = ctx.helper("spread")
+            if later.len() == 0u64 {
+                body.push("$spread($v, $source);")
+            } else {
+                let skip = ""
+                let si: u64 = 0
+                while si < later.len() {
+                    if si > 0u64 { skip.push(", ") }
+                    if later.get_view(si) is .Some(n) {
+                        skip.push(quote(n.clone()))
+                        skip.push(": 1")
+                    }
+                    si += 1u64
+                }
+                body.push("$spread($v, $source, { $skip });")
+            }
+        }
+        idx += 1u64
+    }
+    let shows_text = core == "text"
+    if !shows_text {
+        check_unshown_text(src, tree, el_idx, core)?
+    }
+    host_children(src, tree, bindings, v, el_idx, shows_text, mut ctx, mut body)?
+    v
+}
+
+priv fn host_children(
+    src: str,
+    tree: Tree,
+    bindings: Vec<Binding>,
+    v: str,
+    el_idx: u64,
+    shows_text: bool,
+    mut ctx: Ctx,
+    mut body: str,
+) fails { CompileError } {
+    let items: Vec<Item> = []
+    if tree.nodes[el_idx].kind == .JsxSelfClosingElement { return }
+    let opening = opening_of(tree, el_idx)
+    let closing = closing_of(tree, el_idx)
+    let count = tree.nodes[el_idx].children.len()
+    let ci: u64 = 0
+    while ci < count {
+        let ch = tree.nodes[el_idx].children[ci]
+        if ch == opening || ch == closing { ci += 1u64; continue }
+        let k = tree.nodes[ch].kind
+        if k == .Comment { ci += 1u64; continue }
+        if k == .JsxText || k == .HtmlCharacterReference {
+            let raw = ""
+            while ci < count {
+                let tc = tree.nodes[el_idx].children[ci]
+                if tc == opening || tc == closing { break }
+                let tk = tree.nodes[tc].kind
+                if tk == .JsxText || tk == .HtmlCharacterReference {
+                    raw.push(src[tree.nodes[tc].start..tree.nodes[tc].end])
+                    ci += 1u64
+                } else if tk == .Comment {
+                    ci += 1u64
+                } else {
+                    break
+                }
+            }
+            let text_val = clean_text(raw)
+            if text_val.len() > 0u64 && (shows_text || !is_spacing(text_val)) {
+                let tv = ctx.new_var()
+                let make = ctx.helper("text")
+                body.push("const $tv = $make(${quote(text_val)});")
+                items.push(Item { is_static: true, value: tv })
+            }
+            continue
+        }
+        if k == .JsxExpression {
+            let inner = jsx_expression_inner(tree, ch)
+            if inner != NO_NODE {
+                if tree.nodes[inner].kind == .SpreadElement {
+                    fail err("spread children are not supported", tree.nodes[inner].start)
+                }
+                let value = value_expr(src, tree, bindings, inner, .Value, mut ctx)?
+                items.push(Item { is_static: false, value })
+            }
+            ci += 1u64
+            continue
+        }
+        if k == .JsxElement || k == .JsxSelfClosingElement {
+            let child_opening = opening_of(tree, ch)
+            let child_name = opening_name(tree, child_opening)
+            let is_fragment = tree.nodes[ch].kind == .JsxElement && child_name == NO_NODE
+            if is_fragment {
+                let value = fragment_code(src, tree, bindings, ch, mut ctx)?
+                items.push(Item { is_static: false, value })
+            } else {
+                let tag = resolve_tag(src, tree, bindings, child_name, tree.nodes[ch].start, mut ctx)?
+                if tag.kind == .Host {
+                    if static_template(src, tree, bindings, ch, mut ctx) is .Some(instance) {
+                        let cv = ctx.new_var()
+                        body.push("const $cv = $instance;")
+                        items.push(Item { is_static: true, value: cv })
+                    } else {
+                        let cv = host_code(src, tree, bindings, ch, tag.core, mut ctx, mut body)?
+                        items.push(Item { is_static: true, value: cv })
+                    }
+                } else if tag.kind == .Component {
+                    let value = component_code(src, tree, bindings, ch, tag.callee, mut ctx)?
+                    items.push(Item { is_static: false, value })
+                } else if tag.kind == .If {
+                    let value = if_code(src, tree, bindings, ch, mut ctx)?
+                    items.push(Item { is_static: false, value })
+                } else {
+                    let value = each_code(src, tree, bindings, ch, mut ctx)?
+                    items.push(Item { is_static: false, value })
+                }
+            }
+            ci += 1u64
+            continue
+        }
+        ci += 1u64
+    }
+    let has_static = false
+    let i: u64 = 0
+    while i < items.len() {
+        if items.get_view(i) is .Some(it) { if it.is_static { has_static = true } }
+        i += 1u64
+    }
+    if has_static {
+        let append = ctx.helper("append")
+        let ai: u64 = 0
+        while ai < items.len() {
+            if items.get_view(ai) is .Some(it) {
+                if it.is_static {
+                    body.push("$append($v, ${it.value.clone()});")
+                }
+            }
+            ai += 1u64
+        }
+    }
+    let insert = ctx.helper("insert")
+    let di: u64 = 0
+    while di < items.len() {
+        let is_dyn: bool = if items.get_view(di) is .Some(it) { !it.is_static } else { false }
+        if !is_dyn { di += 1u64; continue }
+        let run: Vec<str> = []
+        while di < items.len() {
+            if items.get_view(di) is .Some(it) {
+                if it.is_static { break }
+                run.push(it.value.clone())
+            } else {
+                break
+            }
+            di += 1u64
+        }
+        let value: str = ""
+        if run.len() == 1u64 {
+            value = match run.get_view(0u64) { .Some(x) => x.to_owned(), .None => "" }
+        } else {
+            value = "[${join_strings(run, ", ")}]"
+        }
+        let marker: str = ""
+        let mi = di
+        while mi < items.len() {
+            if items.get_view(mi) is .Some(it) {
+                if it.is_static {
+                    marker = it.value.clone()
+                    break
+                }
+            }
+            mi += 1u64
+        }
+        if marker.len() > 0u64 {
+            body.push("$insert($v, $value, $marker);")
+        } else {
+            body.push("$insert($v, $value);")
+        }
+    }
+}
+
+priv fn check_unshown_text(
+    src: str,
+    tree: Tree,
+    el_idx: u64,
+    core: str,
+) fails { CompileError } {
+    if tree.nodes[el_idx].kind == .JsxSelfClosingElement { return }
+    let element = core_name(core)
+    let opening = opening_of(tree, el_idx)
+    let closing = closing_of(tree, el_idx)
+    let count = tree.nodes[el_idx].children.len()
+    let ci: u64 = 0
+    while ci < count {
+        let ch = tree.nodes[el_idx].children[ci]
+        if ch == opening || ch == closing { ci += 1u64; continue }
+        let k = tree.nodes[ch].kind
+        if k == .Comment { ci += 1u64; continue }
+        if k == .JsxText || k == .HtmlCharacterReference {
+            let raw = ""
+            let at = tree.nodes[ch].start
+            while ci < count {
+                let tc = tree.nodes[el_idx].children[ci]
+                if tc == opening || tc == closing { break }
+                let tk = tree.nodes[tc].kind
+                if tk == .JsxText || tk == .HtmlCharacterReference {
+                    raw.push(src[tree.nodes[tc].start..tree.nodes[tc].end])
+                    ci += 1u64
+                } else if tk == .Comment {
+                    ci += 1u64
+                } else {
+                    break
+                }
+            }
+            let text = clean_text(raw)
+            if text.len() > 0u64 && !is_spacing(text) {
+                let rb: [u8] = raw
+                let lead: u64 = 0
+                while lead < rb.len && is_jsx_ws(rb[lead]) { lead += 1u64 }
+                fail_unshown(element, text, at + lead)?
+            }
+            continue
+        }
+        if k == .JsxExpression {
+            let inner = jsx_expression_inner(tree, ch)
+            if inner != NO_NODE {
+                let i = unwrap_node(src, tree, inner)
+                if i != NO_NODE {
+                    let ik = tree.nodes[i].kind
+                    let literal = ""
+                    let has = false
+                    if ik == .String {
+                        literal = decode_js_string(src, tree, i)
+                        has = true
+                    } else if ik == .Number {
+                        literal = node_text(src, tree, i)
+                        has = true
+                    } else if ik == .Other && is_template_literal(src, tree, i) && !template_has_substitution(src, tree, i) {
+                        let st = tree.nodes[i].start
+                        let en = tree.nodes[i].end
+                        literal = decode_quoted_body(src, st + 1u64, en - 1u64)
+                        has = true
+                    }
+                    if has {
+                        fail_unshown(element, literal, tree.nodes[i].start)?
+                    }
+                }
+            }
+            ci += 1u64
+            continue
+        }
+        ci += 1u64
+    }
+    ()
+}
+
+priv fn fail_unshown(element: str, text: str, offset: u64) fails { CompileError } {
+    let trimmed = trim_jsx_ws(text)
+    let shown: str = ""
+    let more: str = ""
+    let count = utf8_scalar_count(trimmed)
+    if count > 24u64 {
+        let at = utf8_byte_at_scalar(trimmed, 24u64)
+        shown = trimmed[0..at].clone()
+        more = "…"
+    } else {
+        shown = trimmed
+        more = ""
+    }
+    let message = "text in <"
+    message.push(element)
+    message.push("> is not shown: text shows in a <Text> (`<Text>")
+    message.push(shown)
+    message.push(more)
+    message.push("</Text>`)")
+    fail err(message, offset)
+}
+
+priv fn utf8_scalar_count(s: str) -> u64 {
+    let bytes: [u8] = s
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len {
+        if (bytes[i] & 0xc0u8) != 0x80u8 { n += 1u64 }
+        i += 1u64
+    }
+    n
+}
+
+priv fn utf8_byte_at_scalar(s: str, want: u64) -> u64 {
+    let bytes: [u8] = s
+    let seen: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len {
+        if (bytes[i] & 0xc0u8) != 0x80u8 {
+            if seen == want { return i }
+            seen += 1u64
+        }
+        i += 1u64
+    }
+    bytes.len
+}
+
+priv fn component_code(
+    src: str,
+    tree: Tree,
+    bindings: Vec<Binding>,
+    el_idx: u64,
+    callee: str,
+    mut ctx: Ctx,
+) -> str fails { CompileError } {
+    let opening = opening_of(tree, el_idx)
+    let attrs = element_attrs(opening, tree)
+    let parts: Vec<str> = []
+    let props: Vec<str> = []
+    let function_source = false
+    let ai: u64 = 0
+    while ai < attrs.len() {
+        let attr = attrs[ai]
+        let ak = tree.nodes[attr].kind
+        if ak == .JsxAttribute {
+            let name = attr_name(src, tree, attr)?
+            if name.len() == 0u64 { ai += 1u64; continue }
+            let k = key(name)
+            let val_node = attr_value_at(tree, attr)
+            if val_node == NO_NODE {
+                props.push("$k: true")
+            } else {
+                let vk = tree.nodes[val_node].kind
+                if vk == .String {
+                    let value = attr_string(src, tree, val_node)
+                    props.push("$k: $value")
+                } else if vk == .JsxExpression {
+                    let inner = jsx_expression_inner(tree, val_node)
+                    if inner != NO_NODE {
+                        if tree.nodes[inner].kind == .SpreadElement {
+                            fail err("spread attribute values are not supported", tree.nodes[inner].start)
+                        }
+                        let expr_node = inner
+                        if name == "ref" {
+                            match ref_target(src, tree, bindings, inner, "__nsh_hr", tree.nodes[el_idx].start, mut ctx)? {
+                                .Statement { text } => {
+                                    props.push("ref(__nsh_hr) { $text }")
+                                    ai += 1u64
+                                    continue
+                                }
+                                .Value { node } => { expr_node = node }
+                            }
+                        }
+                        let dynamic = is_dynamic_node(src, tree, expr_node)
+                        let hole = rewrite_node(src, tree, bindings, expr_node, mut ctx)?
+                        if dynamic {
+                            props.push("get $k() { return $hole; }")
+                        } else {
+                            props.push("$k: $hole")
+                        }
+                    }
+                } else if vk == .JsxElement || vk == .JsxSelfClosingElement {
+                    let value = element_code(src, tree, bindings, val_node, mut ctx)?
+                    props.push("get $k() { return $value; }")
+                }
+            }
+        } else if ak == .JsxExpression {
+            let inner = jsx_expression_inner(tree, attr)
+            if inner != NO_NODE && tree.nodes[inner].kind == .SpreadElement {
+                let arg = spread_argument(tree, inner)
+                if arg != NO_NODE {
+                    if props.len() > 0u64 {
+                        parts.push("{ ${join_strings(props, ", ")} }")
+                        props.clear()
+                    }
+                    if is_dynamic_node(src, tree, arg) { function_source = true }
+                    let code = rewrite_node(src, tree, bindings, arg, mut ctx)?
+                    if is_dynamic_node(src, tree, arg) {
+                        let body_expr = arrow_body(code)
+                        parts.push("() => $body_expr")
+                    } else {
+                        parts.push(code)
+                    }
+                }
+            }
+        }
+        ai += 1u64
+    }
+    let count = meaningful_child_count(src, tree, el_idx)
+    let mode: Mode = if count > 1u64 { .Value } else { .Getter }
+    let values = collect_child_values(src, tree, bindings, el_idx, mode, mut ctx)?
+    if values.len() > 0u64 {
+        let value = if values.len() == 1u64 {
+            match values.get_view(0u64) { .Some(v) => v.to_owned(), .None => "" }
+        } else {
+            "[${join_strings(values, ", ")}]"
+        }
+        props.push("get children() { return $value; }")
+    }
+    if props.len() > 0u64 || parts.len() == 0u64 {
+        parts.push("{ ${join_strings(props, ", ")} }")
+    }
+    let props_expr: str = ""
+    if parts.len() == 1u64 && !function_source {
+        props_expr = match parts.get_view(0u64) { .Some(v) => v.to_owned(), .None => "" }
+    } else {
+        let merge = ctx.helper("merge")
+        props_expr = "$merge(${join_strings(parts, ", ")})"
+    }
+    let component = ctx.helper("component")
+    "$component($callee, $props_expr)"
+}
+
+priv fn flow_allowed(is_if: bool, name: str) -> bool {
+    if is_if { name == "when" || name == "else" } else { name == "of" || name == "key" }
+}
+
+priv fn flow_allowed_text(is_if: bool) -> str {
+    if is_if { "`when`, `else`" } else { "`of`, `key`" }
+}
+
+priv fn flow_attrs(
+    src: str,
+    tree: Tree,
+    bindings: Vec<Binding>,
+    el_idx: u64,
+    el_name: str,
+    is_if: bool,
+    mut ctx: Ctx,
+) -> Vec<FlowAttr> fails { CompileError } {
+    let opening = opening_of(tree, el_idx)
+    let attrs = element_attrs(opening, tree)
+    let out: Vec<FlowAttr> = []
+    let ai: u64 = 0
+    while ai < attrs.len() {
+        let attr = attrs[ai]
+        let ak = tree.nodes[attr].kind
+        if ak == .JsxAttribute {
+            let name = attr_name(src, tree, attr)?
+            if name.len() == 0u64 { ai += 1u64; continue }
+            if !flow_allowed(is_if, name) {
+                fail err("<$el_name> takes ${flow_allowed_text(is_if)}, not `$name`", tree.nodes[attr].start)
+            }
+            let val_node = attr_value_at(tree, attr)
+            let value: str = ""
+            if val_node == NO_NODE {
+                value = "true"
+            } else {
+                let vk = tree.nodes[val_node].kind
+                if vk == .String {
+                    value = attr_string(src, tree, val_node)
+                } else if vk == .JsxExpression {
+                    let inner = jsx_expression_inner(tree, val_node)
+                    if inner == NO_NODE { ai += 1u64; continue }
+                    if tree.nodes[inner].kind == .SpreadElement {
+                        fail err("spread attribute values are not supported", tree.nodes[inner].start)
+                    }
+                    if name == "else" && !is_jsx_node_unwrapped(src, tree, inner) {
+                        value = value_expr(src, tree, bindings, inner, .Value, mut ctx)?
+                    } else {
+                        value = rewrite_node(src, tree, bindings, inner, mut ctx)?
+                    }
+                } else if vk == .JsxElement || vk == .JsxSelfClosingElement {
+                    value = element_code(src, tree, bindings, val_node, mut ctx)?
+                } else {
+                    value = "undefined"
+                }
+            }
+            out.push(FlowAttr { name, value })
+        } else if ak == .JsxExpression {
+            fail err("<$el_name> takes no spread props", tree.nodes[attr].start)
+        }
+        ai += 1u64
+    }
+    out
+}
+
+priv fn flow_get(attrs: Vec<FlowAttr>, name: str) -> Option<str> {
+    let i: u64 = 0
+    while i < attrs.len() {
+        if attrs.get_view(i) is .Some(a) {
+            if a.name == name { return .Some(a.value.clone()) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn if_code(
+    src: str,
+    tree: Tree,
+    bindings: Vec<Binding>,
+    el_idx: u64,
+    mut ctx: Ctx,
+) -> str fails { CompileError } {
+    let attrs = flow_attrs(src, tree, bindings, el_idx, "If", true, mut ctx)?
+    let when = match flow_get(attrs, "when") {
+        .Some(v) => v
+        .None => fail err("<If> needs `when`", tree.nodes[el_idx].start)
+    }
+    let cond = ctx.helper("cond")
+    let lone = lone_function_child(src, tree, el_idx)
+    if lone != NO_NODE {
+        let render = rewrite_node(src, tree, bindings, lone, mut ctx)?
+        let branches = "() => { let __nsh_hl; return ($render)(() => { const __nsh_hx = __nsh_hw(); return __nsh_hx ? (__nsh_hl = __nsh_hx) : __nsh_hl; }); }"
+        let with_else: str = ""
+        match flow_get(attrs, "else") {
+            .Some(otherwise) => {
+                let else_body = arrow_body(otherwise)
+                with_else = "$branches, () => $else_body"
+            }
+            .None => { with_else = branches }
+        }
+        let when_body = arrow_body(when)
+        return "((__nsh_hw) => $cond(__nsh_hw, $with_else))(() => $when_body)"
+    }
+    let values = collect_child_values(src, tree, bindings, el_idx, .Value, mut ctx)?
+    let then: str = ""
+    if values.len() == 0u64 {
+        then = "undefined"
+    } else if values.len() == 1u64 {
+        then = match values.get_view(0u64) { .Some(v) => v.to_owned(), .None => "undefined" }
+    } else {
+        then = "[${join_strings(values, ", ")}]"
+    }
+    let when_body = arrow_body(when)
+    let then_body = arrow_body(then)
+    match flow_get(attrs, "else") {
+        .Some(otherwise) => {
+            let else_body = arrow_body(otherwise)
+            "$cond(() => $when_body, () => $then_body, () => $else_body)"
+        }
+        .None => "$cond(() => $when_body, () => $then_body)"
+    }
+}
+
+priv fn each_code(
+    src: str,
+    tree: Tree,
+    bindings: Vec<Binding>,
+    el_idx: u64,
+    mut ctx: Ctx,
+) -> str fails { CompileError } {
+    let attrs = flow_attrs(src, tree, bindings, el_idx, "Each", false, mut ctx)?
+    let of = match flow_get(attrs, "of") {
+        .Some(v) => v
+        .None => fail err("<Each> needs `of`", tree.nodes[el_idx].start)
+    }
+    let render_node: u64 = NO_NODE
+    if tree.nodes[el_idx].kind != .JsxSelfClosingElement {
+    let opening = opening_of(tree, el_idx)
+    let closing = closing_of(tree, el_idx)
+    let count = tree.nodes[el_idx].children.len()
+    let ci: u64 = 0
+    while ci < count {
+        let ch = tree.nodes[el_idx].children[ci]
+        if ch == opening || ch == closing { ci += 1u64; continue }
+        let k = tree.nodes[ch].kind
+        if k == .Comment { ci += 1u64; continue }
+        if k == .JsxText || k == .HtmlCharacterReference {
+            let raw = ""
+            let at = tree.nodes[ch].start
+            while ci < count {
+                let tc = tree.nodes[el_idx].children[ci]
+                if tc == opening || tc == closing { break }
+                let tk = tree.nodes[tc].kind
+                if tk == .JsxText || tk == .HtmlCharacterReference {
+                    raw.push(src[tree.nodes[tc].start..tree.nodes[tc].end])
+                    ci += 1u64
+                } else if tk == .Comment {
+                    ci += 1u64
+                } else {
+                    break
+                }
+            }
+            if clean_text(raw).len() > 0u64 {
+                fail err("<Each> takes one child: a function rendering an item, `{(item, index) => …}`", at)
+            }
+            continue
+        }
+        if k == .JsxExpression {
+            let inner = jsx_expression_inner(tree, ch)
+            if inner != NO_NODE {
+                if render_node != NO_NODE {
+                    fail err("<Each> takes one child: a function rendering an item, `{(item, index) => …}`", tree.nodes[ch].start)
+                }
+                render_node = inner
+            }
+            ci += 1u64
+            continue
+        }
+        fail err("<Each> takes one child: a function rendering an item, `{(item, index) => …}`", tree.nodes[ch].start)
+    }
+    }
+    if render_node == NO_NODE {
+        fail err("<Each> takes one child: a function rendering an item, `{(item, index) => …}`", tree.nodes[el_idx].start)
+    }
+    let render = rewrite_node(src, tree, bindings, render_node, mut ctx)?
+    let each = ctx.helper("each")
+    let of_body = arrow_body(of)
+    match flow_get(attrs, "key") {
+        .Some(k) => "$each(() => $of_body, $render, $k)"
+        .None => "$each(() => $of_body, $render)"
+    }
+}

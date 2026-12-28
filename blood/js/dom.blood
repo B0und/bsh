@@ -1,0 +1,975 @@
+/// The native renderer side of the JS runtime: `nsh`'s `mount`, the
+/// `nsh:rt` JSX helpers, `nsh/desktop`'s `Window`, and the private operation
+/// log the engine drains.
+namespace bsh.js
+
+priv const DOM_ROOT: u32 = 1
+priv const DOM_MAX_DEPTH: u32 = 64
+
+priv const DOM_OP_MOUNT: u32 = 100
+priv const DOM_OP_DISPOSE: u32 = 101
+priv const DOM_OP_ELEMENT: u32 = 102
+priv const DOM_OP_TEXT: u32 = 103
+priv const DOM_OP_APPEND: u32 = 104
+priv const DOM_OP_INSERT: u32 = 105
+priv const DOM_OP_PROP: u32 = 106
+priv const DOM_OP_BIND_PROP: u32 = 107
+priv const DOM_OP_TEMPLATE: u32 = 108
+priv const DOM_OP_CLONE: u32 = 109
+priv const DOM_OP_COMPONENT: u32 = 110
+priv const DOM_OP_SETUP: u32 = 111
+priv const DOM_OP_TARGET: u32 = 112
+priv const DOM_OP_WINDOW: u32 = 113
+priv const DOM_OP_HOST: u32 = 114
+priv const DOM_OP_BIND_PROP_RUN: u32 = 120
+priv const DOM_OP_INSERT_RUN: u32 = 121
+priv const DOM_OP_MOUNT_RUN: u32 = 122
+
+/// A resolved child: a node handle id or a JS string reference.
+@derive(Copy)
+priv enum DomItem {
+    Node(u32),
+    Text(u32),
+}
+
+/// Installs the DOM and JSX exports on the three module objects and creates
+/// the root node (id 1) plus the private state lists. Other modules register
+/// the objects after all workers have added their exports.
+pub fn Cx.install_dom(cx: Cx, nsh: u32, rt: u32, desktop: u32) needs { Native } {
+    let nodes = Native.list(cx)
+    let ops = Native.list(cx)
+    cx.set(STATE, "nodes", nodes)
+    cx.set(STATE, "ops", ops)
+    cx.set(STATE, "next", cx.num(2))
+    let root = dom_record_new(cx, "root", 0)
+    Native.put(cx, nodes, DOM_ROOT, root)
+
+    cx.set(nsh, "mount", Native.function(cx, DOM_OP_MOUNT, UNDEFINED))
+    cx.set(nsh, "View", dom_host_function(cx, "view"))
+    cx.set(nsh, "Text", dom_host_function(cx, "text"))
+    cx.set(nsh, "Scroll", dom_host_function(cx, "scroll"))
+    cx.set(nsh, "Overlay", dom_host_function(cx, "overlay"))
+    cx.set(nsh, "Image", dom_host_function(cx, "image"))
+    cx.set(nsh, "WebView", dom_host_function(cx, "webview"))
+    cx.set(nsh, "Video", dom_host_function(cx, "video"))
+    cx.set(nsh, "Shader", dom_host_function(cx, "shader"))
+    cx.set(nsh, "ShaderEffect", dom_host_function(cx, "shadereffect"))
+    cx.set(nsh, "ShaderTransition", dom_host_function(cx, "shadertransition"))
+    cx.set(nsh, "ScreenEffect", dom_host_function(cx, "screeneffect"))
+    cx.set(nsh, "ScreenTransition", dom_host_function(cx, "screentransition"))
+
+    cx.set(desktop, "Window", Native.function(cx, DOM_OP_WINDOW, UNDEFINED))
+
+    cx.set(rt, "element", Native.function(cx, DOM_OP_ELEMENT, UNDEFINED))
+    cx.set(rt, "text", Native.function(cx, DOM_OP_TEXT, UNDEFINED))
+    cx.set(rt, "append", Native.function(cx, DOM_OP_APPEND, UNDEFINED))
+    cx.set(rt, "insert", Native.function(cx, DOM_OP_INSERT, UNDEFINED))
+    cx.set(rt, "prop", Native.function(cx, DOM_OP_PROP, UNDEFINED))
+    cx.set(rt, "bindProp", Native.function(cx, DOM_OP_BIND_PROP, UNDEFINED))
+    cx.set(rt, "template", Native.function(cx, DOM_OP_TEMPLATE, UNDEFINED))
+    cx.set(rt, "clone", Native.function(cx, DOM_OP_CLONE, UNDEFINED))
+    cx.set(rt, "component", Native.function(cx, DOM_OP_COMPONENT, UNDEFINED))
+    cx.set(rt, "setup", Native.function(cx, DOM_OP_SETUP, UNDEFINED))
+    cx.set(rt, "target", Native.function(cx, DOM_OP_TARGET, UNDEFINED))
+}
+
+priv fn dom_host_function(cx: Cx, kind: str) -> u32 needs { Native } {
+    Native.function(cx, DOM_OP_HOST, Native.string(cx, kind))
+}
+
+/// Dispatch for the DOM's private op range (100..199).
+pub fn Cx.dom(cx: Cx, op: u32, capture: u32, args: [u32]) -> u32 needs { Native } {
+    match op {
+        DOM_OP_MOUNT => dom_mount(cx, args),
+        DOM_OP_DISPOSE => dom_dispose(cx, capture),
+        DOM_OP_ELEMENT => dom_element(cx, args),
+        DOM_OP_TEXT => dom_text(cx, args),
+        DOM_OP_APPEND => dom_append(cx, args),
+        DOM_OP_INSERT => dom_insert(cx, args),
+        DOM_OP_PROP => dom_prop(cx, args),
+        DOM_OP_BIND_PROP => dom_bind_prop(cx, args),
+        DOM_OP_TEMPLATE => dom_template(cx, args),
+        DOM_OP_CLONE => dom_clone(cx, args),
+        DOM_OP_COMPONENT => dom_component(cx, args),
+        DOM_OP_SETUP => dom_setup(cx, args),
+        DOM_OP_TARGET => dom_target(cx, args),
+        DOM_OP_WINDOW => dom_window(cx, args),
+        DOM_OP_HOST => dom_host(cx, capture, args),
+        DOM_OP_BIND_PROP_RUN => dom_bind_prop_run(cx, capture),
+        DOM_OP_INSERT_RUN => dom_insert_run(cx, capture),
+        DOM_OP_MOUNT_RUN => dom_mount_run(cx, capture, args),
+        _ => Native.raise(cx, "Unknown native DOM operation"),
+    }
+}
+
+// --- Private state -----------------------------------------------------------
+
+priv fn dom_nodes(cx: Cx) -> u32 needs { Native } {
+    Native.get(cx, STATE, "nodes")
+}
+
+priv fn dom_ops(cx: Cx) -> u32 needs { Native } {
+    Native.get(cx, STATE, "ops")
+}
+
+priv fn dom_record(cx: Cx, id: u32) -> u32 needs { Native } {
+    Native.at(cx, dom_nodes(cx), id)
+}
+
+priv fn dom_has_node(cx: Cx, id: u32) -> bool needs { Native } {
+    id != 0 && cx.kind(dom_record(cx, id)) == .Object
+}
+
+priv fn dom_field(cx: Cx, id: u32, key: str) -> u32 needs { Native } {
+    if !dom_has_node(cx, id) {
+        return UNDEFINED
+    }
+    cx.get(dom_record(cx, id), key)
+}
+
+priv fn dom_parent(cx: Cx, id: u32) -> u32 needs { Native } {
+    if !dom_has_node(cx, id) {
+        return 0
+    }
+    Native.index(cx, dom_field(cx, id, "parent"))
+}
+
+priv fn dom_set_parent(cx: Cx, child: u32, parent: u32) needs { Native } {
+    if dom_has_node(cx, child) {
+        cx.set(dom_record(cx, child), "parent", cx.num(parent))
+    }
+}
+
+priv fn dom_record_new(cx: Cx, kind: str, owner: u32) -> u32 needs { Native } {
+    let rec = Native.object(cx)
+    cx.set(rec, "props", Native.object(cx))
+    cx.set(rec, "owner", cx.num(owner))
+    cx.set(rec, "parent", cx.num(0))
+    cx.set(rec, "children", Native.list(cx))
+    cx.set(rec, "kind", Native.string(cx, kind))
+    rec
+}
+
+priv fn dom_alloc_id(cx: Cx) -> u32 needs { Native } {
+    let current = Native.index(cx, Native.get(cx, STATE, "next"))
+    let id = if current < 2 { 2 } else { current }
+    let next = id + 2
+    if next < id {
+        let _ = Native.raise(cx, "nsh: node ids ran out")
+        return 0
+    }
+    cx.set(STATE, "next", cx.num(next))
+    id
+}
+
+priv fn dom_emit(cx: Cx, tag: str, id: u32, a: u32, b: u32) needs { Native } {
+    let row = Native.list(cx)
+    cx.push(row, Native.string(cx, tag))
+    cx.push(row, cx.num(id))
+    cx.push(row, a)
+    cx.push(row, b)
+    cx.push(dom_ops(cx), row)
+}
+
+priv fn dom_create_element_id(cx: Cx, kind: str) -> u32 needs { Native } {
+    let id = dom_alloc_id(cx)
+    if id == 0 {
+        return 0
+    }
+    let rec = dom_record_new(cx, kind, cx.owner())
+    Native.put(cx, dom_nodes(cx), id, rec)
+    dom_emit(cx, "create", id, Native.string(cx, kind), cx.num(0))
+    id
+}
+
+priv fn dom_create_text_id(cx: Cx, content: str) -> u32 needs { Native } {
+    let id = dom_alloc_id(cx)
+    if id == 0 {
+        return 0
+    }
+    let rec = dom_record_new(cx, "#text", cx.owner())
+    cx.set(rec, "raw", cx.flag(true))
+    let value = Native.string(cx, content)
+    cx.set(rec, "text", value)
+    Native.put(cx, dom_nodes(cx), id, rec)
+    dom_emit(cx, "text", id, value, cx.num(0))
+    id
+}
+
+priv fn dom_set_raw_text(cx: Cx, id: u32, content: str) -> u32 needs { Native } {
+    if !dom_has_node(cx, id) {
+        return Native.raise(cx, "nsh: not a node")
+    }
+    let value = Native.string(cx, content)
+    cx.set(dom_record(cx, id), "text", value)
+    dom_emit(cx, "text", id, value, cx.num(0))
+    0
+}
+
+priv fn dom_is_raw_text(cx: Cx, id: u32) -> bool needs { Native } {
+    if !dom_has_node(cx, id) {
+        return false
+    }
+    Native.truthy(cx, dom_field(cx, id, "raw")) != 0
+}
+
+priv fn dom_node_id(cx: Cx, value: u32) -> u32 needs { Native } {
+    if value == UNDEFINED || value == EXCEPTION {
+        return 0
+    }
+    Native.node_id(cx, value)
+}
+
+priv fn dom_expect_node(cx: Cx, value: u32) -> u32 needs { Native } {
+    let id = dom_node_id(cx, value)
+    if id == 0 || !dom_has_node(cx, id) {
+        return 0
+    }
+    id
+}
+
+priv fn dom_store_prop(cx: Cx, id: u32, key: str, value: u32) -> u32 needs { Native } {
+    if !dom_has_node(cx, id) {
+        return 0
+    }
+    let props = cx.get(dom_record(cx, id), "props")
+    cx.set(props, key, value)
+    dom_emit(cx, "prop", id, Native.string(cx, key), value)
+    0
+}
+
+// --- Child lists -------------------------------------------------------------
+
+priv fn dom_read_ids(cx: Cx, list: u32) -> Vec<u32> needs { Native } {
+    let ids: Vec<u32> = []
+    if cx.kind(list) != .Array {
+        return ids
+    }
+    let len = Native.length(cx, list)
+    let i: u32 = 0
+    while i < len {
+        let value = Native.at(cx, list, i)
+        ids.push(Native.index(cx, value))
+        i += 1
+    }
+    ids
+}
+
+priv fn dom_write_ids(cx: Cx, list: u32, ids: Vec<u32>) needs { Native } {
+    let len = ids.len().to_u32()
+    let i: u32 = 0
+    while i < len {
+        Native.put(cx, list, i, cx.num(ids[i.to_u64()]))
+        i += 1
+    }
+    Native.truncate(cx, list, len)
+}
+
+priv fn dom_read_children(cx: Cx, parent: u32) -> Vec<u32> needs { Native } {
+    let ids: Vec<u32> = []
+    if !dom_has_node(cx, parent) {
+        return ids
+    }
+    dom_read_ids(cx, cx.get(dom_record(cx, parent), "children"))
+}
+
+priv fn dom_write_children(cx: Cx, parent: u32, ids: Vec<u32>) needs { Native } {
+    if !dom_has_node(cx, parent) {
+        return
+    }
+    dom_write_ids(cx, cx.get(dom_record(cx, parent), "children"), ids)
+}
+
+priv fn dom_next_sibling(cx: Cx, parent: u32, child: u32) -> u32 needs { Native } {
+    let children = dom_read_children(cx, parent)
+    let i: u64 = 0
+    while i < children.len() {
+        if children[i] == child {
+            if i + 1 < children.len() {
+                return children[i + 1]
+            }
+            return 0
+        }
+        i += 1
+    }
+    0
+}
+
+priv fn dom_is_ancestor(cx: Cx, ancestor: u32, node: u32) -> bool needs { Native } {
+    let at = node
+    let guard: u32 = 0
+    while at != 0 && guard < 1_000_000 {
+        if at == ancestor {
+            return true
+        }
+        at = dom_parent(cx, at)
+        guard += 1
+    }
+    false
+}
+
+priv fn dom_detach(cx: Cx, child: u32) needs { Native } {
+    let parent = dom_parent(cx, child)
+    if parent == 0 {
+        return
+    }
+    if dom_has_node(cx, parent) {
+        let children = dom_read_children(cx, parent)
+        let kept: Vec<u32> = []
+        let i: u64 = 0
+        while i < children.len() {
+            if children[i] != child {
+                kept.push(children[i])
+            }
+            i += 1
+        }
+        dom_write_children(cx, parent, kept)
+    }
+    dom_set_parent(cx, child, 0)
+}
+
+priv fn dom_insert_before(cx: Cx, parent: u32, child: u32, before: u32) -> u32 needs { Native } {
+    if !dom_has_node(cx, parent) || !dom_has_node(cx, child) {
+        return Native.raise(cx, "nsh: not a node")
+    }
+    if child == parent || dom_is_ancestor(cx, child, parent) {
+        return Native.raise(cx, "nsh: a node cannot be inserted into itself")
+    }
+    let anchor: u32 = 0
+    if before != 0 && before != child && dom_has_node(cx, before) && dom_parent(cx, before) == parent {
+        anchor = before
+    }
+    if dom_parent(cx, child) == parent {
+        let next = dom_next_sibling(cx, parent, child)
+        if next == anchor {
+            return 0
+        }
+    }
+    dom_detach(cx, child)
+    let children = dom_read_children(cx, parent)
+    let out: Vec<u32> = []
+    let placed = false
+    let i: u64 = 0
+    while i < children.len() {
+        let other = children[i]
+        if anchor != 0 && other == anchor && !placed {
+            out.push(child)
+            placed = true
+        }
+        out.push(other)
+        i += 1
+    }
+    if !placed {
+        out.push(child)
+    }
+    dom_write_children(cx, parent, out)
+    dom_set_parent(cx, child, parent)
+    dom_emit(cx, "insert", parent, cx.num(child), cx.num(anchor))
+    0
+}
+
+priv fn dom_clear_subtree(cx: Cx, id: u32) needs { Native } {
+    if !dom_has_node(cx, id) {
+        return
+    }
+    let children = dom_read_children(cx, id)
+    let i: u64 = 0
+    while i < children.len() {
+        dom_clear_subtree(cx, children[i])
+        i += 1
+    }
+    let rec = dom_record(cx, id)
+    cx.set(rec, "props", Native.object(cx))
+    cx.set(rec, "children", Native.list(cx))
+    cx.set(rec, "parent", cx.num(0))
+    Native.put(cx, dom_nodes(cx), id, UNDEFINED)
+}
+
+priv fn dom_remove_and_delete(cx: Cx, parent: u32, child: u32) -> u32 needs { Native } {
+    if !dom_has_node(cx, parent) || !dom_has_node(cx, child) {
+        return 0
+    }
+    if dom_parent(cx, child) != parent {
+        return 0
+    }
+    let children = dom_read_children(cx, parent)
+    let kept: Vec<u32> = []
+    let i: u64 = 0
+    while i < children.len() {
+        if children[i] != child {
+            kept.push(children[i])
+        }
+        i += 1
+    }
+    dom_write_children(cx, parent, kept)
+    dom_set_parent(cx, child, 0)
+    dom_emit(cx, "remove", parent, cx.num(child), cx.num(0))
+    dom_emit(cx, "delete", child, cx.num(0), cx.num(0))
+    dom_clear_subtree(cx, child)
+    0
+}
+
+// --- JSX values and dynamic children -----------------------------------------
+
+priv fn dom_is_dynamic(cx: Cx, value: u32, depth: u32) -> bool needs { Native } {
+    if depth > DOM_MAX_DEPTH {
+        return false
+    }
+    if cx.kind(value) == .Function {
+        return true
+    }
+    if cx.kind(value) == .Array {
+        let len = Native.length(cx, value)
+        let i: u32 = 0
+        while i < len {
+            let item = Native.at(cx, value, i)
+            if dom_is_dynamic(cx, item, depth + 1) {
+                return true
+            }
+            i += 1
+        }
+    }
+    false
+}
+
+priv fn dom_resolve(cx: Cx, value: u32, mut out: Vec<DomItem>, depth: u32) -> u32 needs { Native } {
+    if depth > DOM_MAX_DEPTH {
+        let _ = Native.raise(cx, "nsh: children nested too deeply")
+        return EXCEPTION
+    }
+    let node = dom_node_id(cx, value)
+    if node != 0 {
+        out.push(.Node(node))
+        return 0
+    }
+    match cx.kind(value) {
+        .Empty | .Bool => 0,
+        .String => {
+            out.push(.Text(value))
+            0
+        }
+        .Number => {
+            let text = Native.to_string(cx, value)
+            out.push(.Text(text))
+            0
+        }
+        .Function => {
+            let called = Native.call(cx, value, UNDEFINED, [])
+            if called == EXCEPTION || Native.failed(cx) != 0 {
+                return EXCEPTION
+            }
+            dom_resolve(cx, called, mut out, depth + 1)
+        }
+        .Array => {
+            let len = Native.length(cx, value)
+            let i: u32 = 0
+            while i < len {
+                let item = Native.at(cx, value, i)
+                if item == EXCEPTION {
+                    return EXCEPTION
+                }
+                let status = dom_resolve(cx, item, mut out, depth + 1)
+                if status != 0 {
+                    return status
+                }
+                i += 1
+            }
+            0
+        }
+        .Object => 0,
+    }
+}
+
+priv fn dom_materialize(cx: Cx, items: Vec<DomItem>, reuse: u32) -> Option<Vec<u32>> needs { Native } {
+    if reuse != 0 && items.len() == 1 && dom_is_raw_text(cx, reuse) {
+        match items[0] {
+            .Text(text) => {
+                let content = cx.text(text)
+                let status = dom_set_raw_text(cx, reuse, content)
+                if status != 0 {
+                    return .None
+                }
+                let ids: Vec<u32> = []
+                ids.push(reuse)
+                return .Some(ids)
+            }
+            .Node(_) => {}
+        }
+    }
+    let ids: Vec<u32> = []
+    let i: u64 = 0
+    while i < items.len() {
+        match items[i] {
+            .Node(id) => ids.push(id),
+            .Text(text) => {
+                let content = cx.text(text)
+                let id = dom_create_text_id(cx, content)
+                if id == 0 {
+                    return .None
+                }
+                ids.push(id)
+            }
+        }
+        i += 1
+    }
+    .Some(ids)
+}
+
+priv fn dom_reconcile(cx: Cx, parent: u32, old: Vec<u32>, new: Vec<u32>, marker: u32) -> u32 needs { Native } {
+    let i: u64 = 0
+    while i < old.len() {
+        let id = old[i]
+        if !new.contains(id) {
+            let status = dom_remove_and_delete(cx, parent, id)
+            if status != 0 {
+                return status
+            }
+        }
+        i += 1
+    }
+    let anchor: u32 = 0
+    if marker != 0 && dom_has_node(cx, marker) && dom_parent(cx, marker) == parent {
+        anchor = marker
+    }
+    let k = new.len()
+    while k > 0 {
+        k -= 1
+        let id = new[k]
+        let status = dom_insert_before(cx, parent, id, anchor)
+        if status != 0 {
+            return status
+        }
+        anchor = id
+    }
+    0
+}
+
+priv fn dom_insert_id(cx: Cx, parent: u32, value: u32, marker: u32) -> u32 needs { Native } {
+    if !dom_has_node(cx, parent) {
+        return Native.raise(cx, "nsh: not a node")
+    }
+    if dom_is_dynamic(cx, value, 0) {
+        let shown = Native.list(cx)
+        let capture = Native.list(cx)
+        cx.push(capture, cx.num(parent))
+        cx.push(capture, cx.num(marker))
+        cx.push(capture, value)
+        cx.push(capture, shown)
+        let run = Native.function(cx, DOM_OP_INSERT_RUN, capture)
+        let result = cx.render_effect(run)
+        if result == EXCEPTION || Native.failed(cx) != 0 {
+            return EXCEPTION
+        }
+        return 0
+    }
+    let items: Vec<DomItem> = []
+    let status = dom_resolve(cx, value, mut items, 0)
+    if status != 0 {
+        return status
+    }
+    let .Some(ids) = dom_materialize(cx, items, 0) else {
+        return EXCEPTION
+    }
+    let i: u64 = 0
+    while i < ids.len() {
+        let status = dom_insert_before(cx, parent, ids[i], marker)
+        if status != 0 {
+            return status
+        }
+        i += 1
+    }
+    0
+}
+
+priv fn dom_show_effect(cx: Cx, capture: u32) -> u32 needs { Native } {
+    let parent = Native.index(cx, Native.at(cx, capture, 0))
+    let marker = Native.index(cx, Native.at(cx, capture, 1))
+    let value = Native.at(cx, capture, 2)
+    let shown = Native.at(cx, capture, 3)
+    let old = dom_read_ids(cx, shown)
+    let items: Vec<DomItem> = []
+    let status = dom_resolve(cx, value, mut items, 0)
+    if status != 0 {
+        return status
+    }
+    let reuse = if old.len() == 1 { old[0] } else { 0 }
+    let .Some(new) = dom_materialize(cx, items, reuse) else {
+        return EXCEPTION
+    }
+    let status = dom_reconcile(cx, parent, old, new, marker)
+    if status != 0 {
+        return status
+    }
+    dom_write_ids(cx, shown, new)
+    0
+}
+
+// --- Exported operations -----------------------------------------------------
+
+priv fn dom_mount(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let app = arg(args, 0)
+    if cx.kind(app) != .Function {
+        return Native.raise(cx, "nsh: mount expects a component")
+    }
+    let props_arg = arg(args, 1)
+    let props = if cx.kind(props_arg) == .Object {
+        props_arg
+    } else {
+        Native.object(cx)
+    }
+    let before_ids = dom_read_children(cx, DOM_ROOT)
+    let before = Native.list(cx)
+    let i: u64 = 0
+    while i < before_ids.len() {
+        cx.push(before, cx.num(before_ids[i]))
+        i += 1
+    }
+    let owner = cx.new_owner(0)
+    let render = Native.function(cx, DOM_OP_MOUNT_RUN, app)
+    let outcome = cx.run_owned(owner, render, [props])
+    if outcome == EXCEPTION || Native.failed(cx) != 0 {
+        cx.dispose(owner)
+        return EXCEPTION
+    }
+    let capture = Native.list(cx)
+    cx.push(capture, cx.num(owner))
+    cx.push(capture, before)
+    cx.push(capture, cx.flag(false))
+    Native.function(cx, DOM_OP_DISPOSE, capture)
+}
+
+priv fn dom_mount_run(cx: Cx, app: u32, args: [u32]) -> u32 needs { Native } {
+    let props = arg(args, 0)
+    let out = Native.call(cx, app, UNDEFINED, [props])
+    if out == EXCEPTION || Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let status = dom_insert_id(cx, DOM_ROOT, out, 0)
+    if status == 0 {
+        UNDEFINED
+    } else {
+        EXCEPTION
+    }
+}
+
+priv fn dom_dispose(cx: Cx, capture: u32) -> u32 needs { Native } {
+    let owner = Native.index(cx, Native.at(cx, capture, 0))
+    let before_value = Native.at(cx, capture, 1)
+    let done = Native.at(cx, capture, 2)
+    if Native.truthy(cx, done) != 0 {
+        return UNDEFINED
+    }
+    Native.put(cx, capture, 2, cx.flag(true))
+    cx.dispose(owner)
+    let before = dom_read_ids(cx, before_value)
+    let current = dom_read_children(cx, DOM_ROOT)
+    let i: u64 = 0
+    while i < current.len() {
+        let id = current[i]
+        if !before.contains(id) {
+            let status = dom_remove_and_delete(cx, DOM_ROOT, id)
+            if status != 0 {
+                return EXCEPTION
+            }
+        }
+        i += 1
+    }
+    UNDEFINED
+}
+
+priv fn dom_element(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let kind = cx.text(arg(args, 0))
+    let id = dom_create_element_id(cx, kind)
+    if id == 0 {
+        return EXCEPTION
+    }
+    Native.node(cx, id)
+}
+
+priv fn dom_text(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let content = cx.text(arg(args, 0))
+    let id = dom_create_text_id(cx, content)
+    if id == 0 {
+        return EXCEPTION
+    }
+    Native.node(cx, id)
+}
+
+priv fn dom_append(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let parent = dom_expect_node(cx, arg(args, 0))
+    if parent == 0 {
+        return Native.raise(cx, "nsh: not a node")
+    }
+    let child = dom_expect_node(cx, arg(args, 1))
+    if child == 0 {
+        return Native.raise(cx, "nsh: not a node")
+    }
+    let status = dom_insert_before(cx, parent, child, 0)
+    if status == 0 {
+        UNDEFINED
+    } else {
+        EXCEPTION
+    }
+}
+
+priv fn dom_insert(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let parent = dom_expect_node(cx, arg(args, 0))
+    if parent == 0 {
+        return Native.raise(cx, "nsh: not a node")
+    }
+    let value = arg(args, 1)
+    let marker = dom_node_id(cx, arg(args, 2))
+    let status = dom_insert_id(cx, parent, value, marker)
+    if status == 0 {
+        UNDEFINED
+    } else {
+        EXCEPTION
+    }
+}
+
+priv fn dom_prop(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let id = dom_expect_node(cx, arg(args, 0))
+    if id == 0 {
+        return Native.raise(cx, "nsh: not a node")
+    }
+    let key = cx.text(arg(args, 1))
+    let value = arg(args, 2)
+    let status = dom_store_prop(cx, id, key, value)
+    if status == 0 {
+        UNDEFINED
+    } else {
+        EXCEPTION
+    }
+}
+
+priv fn dom_bind_prop(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let id = dom_expect_node(cx, arg(args, 0))
+    if id == 0 {
+        return Native.raise(cx, "nsh: not a node")
+    }
+    let key = cx.text(arg(args, 1))
+    let getter = arg(args, 2)
+    if cx.kind(getter) != .Function {
+        return Native.raise(cx, "nsh: bindProp expects a function")
+    }
+    let capture = Native.list(cx)
+    cx.push(capture, cx.num(id))
+    cx.push(capture, Native.string(cx, key))
+    cx.push(capture, getter)
+    let run = Native.function(cx, DOM_OP_BIND_PROP_RUN, capture)
+    let result = cx.render_effect(run)
+    if result == EXCEPTION || Native.failed(cx) != 0 {
+        EXCEPTION
+    } else {
+        UNDEFINED
+    }
+}
+
+priv fn dom_bind_prop_run(cx: Cx, capture: u32) -> u32 needs { Native } {
+    let id = Native.index(cx, Native.at(cx, capture, 0))
+    let key = cx.text(Native.at(cx, capture, 1))
+    let getter = Native.at(cx, capture, 2)
+    if cx.kind(getter) != .Function {
+        return UNDEFINED
+    }
+    let value = Native.call(cx, getter, UNDEFINED, [])
+    if value == EXCEPTION || Native.failed(cx) != 0 {
+        return EXCEPTION
+    }
+    let status = dom_store_prop(cx, id, key, value)
+    if status == 0 {
+        UNDEFINED
+    } else {
+        EXCEPTION
+    }
+}
+
+priv fn dom_template(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let desc = arg(args, 0)
+    if cx.kind(desc) != .Array {
+        return Native.raise(cx, "nsh: a template is an array")
+    }
+    let object = Native.object(cx)
+    cx.set(object, "$$nshTemplate", cx.flag(true))
+    cx.set(object, "desc", desc)
+    object
+}
+
+priv fn dom_build_template(cx: Cx, desc: u32, depth: u32) -> u32 needs { Native } {
+    if depth > DOM_MAX_DEPTH {
+        let _ = Native.raise(cx, "nsh: a template nests too deeply")
+        return 0
+    }
+    if cx.kind(desc) == .String {
+        let content = cx.text(desc)
+        return dom_create_text_id(cx, content)
+    }
+    if cx.kind(desc) != .Array {
+        let _ = Native.raise(cx, "nsh: a template's node is an array or a string")
+        return 0
+    }
+    let len = Native.length(cx, desc)
+    if len < 2 {
+        let _ = Native.raise(cx, "nsh: a template's node is an array or a string")
+        return 0
+    }
+    let tag = cx.text(Native.at(cx, desc, 0))
+    let id = dom_create_element_id(cx, tag)
+    if id == 0 {
+        return 0
+    }
+    let props = Native.at(cx, desc, 1)
+    if cx.kind(props) == .Object {
+        let keys = Native.keys(cx, props)
+        if keys == EXCEPTION {
+            return 0
+        }
+        let count = Native.length(cx, keys)
+        let i: u32 = 0
+        while i < count {
+            let key_value = Native.at(cx, keys, i)
+            let key = cx.text(key_value)
+            let value = cx.get(props, key)
+            let status = dom_store_prop(cx, id, key, value)
+            if status != 0 {
+                return 0
+            }
+            i += 1
+        }
+    }
+    let j: u32 = 2
+    while j < len {
+        let child = Native.at(cx, desc, j)
+        let child_id = dom_build_template(cx, child, depth + 1)
+        if child_id == 0 {
+            return 0
+        }
+        let status = dom_insert_before(cx, id, child_id, 0)
+        if status != 0 {
+            return 0
+        }
+        j += 1
+    }
+    id
+}
+
+priv fn dom_clone(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let template = arg(args, 0)
+    if cx.kind(template) != .Object {
+        return Native.raise(cx, "nsh: not a template")
+    }
+    if Native.truthy(cx, cx.get(template, "$$nshTemplate")) == 0 {
+        return Native.raise(cx, "nsh: not a template")
+    }
+    let desc = cx.get(template, "desc")
+    if cx.kind(desc) != .Array {
+        return Native.raise(cx, "nsh: not a template")
+    }
+    let id = dom_build_template(cx, desc, 0)
+    if id == 0 {
+        return EXCEPTION
+    }
+    Native.node(cx, id)
+}
+
+priv fn dom_component(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let component = arg(args, 0)
+    if cx.kind(component) != .Function {
+        return Native.raise(cx, "nsh: not a component")
+    }
+    let props = arg(args, 1)
+    let owner = cx.owner()
+    if owner == 0 {
+        Native.call(cx, component, UNDEFINED, [props])
+    } else {
+        cx.run_owned(owner, component, [props])
+    }
+}
+
+priv fn dom_window(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let props = arg(args, 0)
+    if cx.kind(props) != .Object {
+        return UNDEFINED
+    }
+    let children = cx.get(props, "children")
+    if children == EXCEPTION {
+        return EXCEPTION
+    }
+    children
+}
+
+priv fn dom_host(cx: Cx, capture: u32, args: [u32]) -> u32 needs { Native } {
+    let kind = cx.text(capture)
+    let id = dom_create_element_id(cx, kind)
+    if id == 0 {
+        return EXCEPTION
+    }
+    let props = arg(args, 0)
+    if cx.kind(props) == .Object {
+        let keys = Native.keys(cx, props)
+        if keys == EXCEPTION {
+            return EXCEPTION
+        }
+        let count = Native.length(cx, keys)
+        let i: u32 = 0
+        while i < count {
+            let key_value = Native.at(cx, keys, i)
+            let key = cx.text(key_value)
+            let value = cx.get(props, key)
+            if value == EXCEPTION {
+                return EXCEPTION
+            }
+            if key == "children" {
+                let status = dom_insert_id(cx, id, value, 0)
+                if status != 0 {
+                    return EXCEPTION
+                }
+            } else {
+                let status = dom_store_prop(cx, id, key, value)
+                if status != 0 {
+                    return EXCEPTION
+                }
+            }
+            i += 1
+        }
+    }
+    Native.node(cx, id)
+}
+
+priv fn dom_setup(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let tailwind = arg(args, 0)
+    if cx.kind(tailwind) == .String {
+        let status = dom_store_prop(cx, DOM_ROOT, "tailwindTheme", tailwind)
+        if status != 0 {
+            return EXCEPTION
+        }
+    }
+    let theme = arg(args, 1)
+    if cx.kind(theme) == .String {
+        let status = dom_store_prop(cx, DOM_ROOT, "uiTheme", theme)
+        if status != 0 {
+            return EXCEPTION
+        }
+    }
+    cx.set(STATE, "appearance", arg(args, 2))
+    cx.set(STATE, "statusBar", arg(args, 3))
+    cx.set(STATE, "appInfo", arg(args, 4))
+    UNDEFINED
+}
+
+priv fn dom_target(cx: Cx, args: [u32]) -> u32 needs { Native } {
+    let release = arg(args, 0)
+    if cx.kind(release) == .String {
+        cx.set(STATE, "target", release)
+    }
+    UNDEFINED
+}
+
+priv fn dom_insert_run(cx: Cx, capture: u32) -> u32 needs { Native } {
+    let status = dom_show_effect(cx, capture)
+    if status == 0 {
+        UNDEFINED
+    } else {
+        EXCEPTION
+    }
+}

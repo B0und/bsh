@@ -1,0 +1,338 @@
+/// Linux GTK4 host for a Native Shell JS bundle. GTK and widget state live
+/// on the main loop thread; a dedicated worker owns the QuickJS Engine and
+/// never touches GTK. The two sides exchange a bounded POD command queue and
+/// a bounded reply channel; one shared hot box hands the source and the sole
+/// sink handle to the worker once. Only snapshots and plain strings cross the
+/// thread boundary.
+namespace bsh.linux
+
+const WINDOW_WIDTH: f32 = 420.0
+const WINDOW_HEIGHT: f32 = 600.0
+const REPLY_CAPACITY: u64 = 8u64
+
+priv enum WorkerReply {
+    Snapshot { snapshot: Snapshot }
+    Error { message: str }
+    Closed
+}
+
+/// One-shot handoff to the worker: the bundle source plus the only Sink.
+/// The Sink is linear, so the hot box transfers it once across the thread
+/// boundary without sharing it or requiring std.rt internals.
+priv struct WorkerStartup {
+    source: str
+    sink: std.sync.Sink<WorkerReply>
+}
+
+priv fn discard_startup(move startup: WorkerStartup) {
+    let WorkerStartup { source, sink } = move startup
+    let _ = move source
+    std.sync.Sink.release<WorkerReply>(move sink)
+}
+
+priv fn push_reply(
+    surface: u64,
+    sink: std.sync.Sink<WorkerReply>,
+    move reply: WorkerReply,
+) needs { Wake } {
+    match std.sync.Sink.send<WorkerReply>(sink, move reply) {
+        .Ok(_) => {}
+        .Err(std.sync.SendError.Full { item }) => { let _ = move item }
+        .Err(std.sync.SendError.Closed { item }) => { let _ = move item }
+    }
+    Wake.wake(surface)
+}
+
+priv fn send_error(
+    surface: u64,
+    sink: std.sync.Sink<WorkerReply>,
+    move message: str,
+) needs { Wake } {
+    push_reply(surface, sink, .Error { message: move message })
+}
+
+priv fn send_closed(surface: u64, sink: std.sync.Sink<WorkerReply>) needs { Wake } {
+    push_reply(surface, sink, .Closed)
+}
+
+priv fn emit_snapshot(
+    surface: u64,
+    sink: std.sync.Sink<WorkerReply>,
+    tree: bsh.render.Tree,
+    viewport: bsh.geometry.Size,
+) needs { Wake } {
+    let snapshot = snapshot_tree(tree, viewport)
+    push_reply(surface, sink, .Snapshot { snapshot: move snapshot })
+}
+
+priv fn drain_replies(channel: std.sync.Channel<WorkerReply>) -> Vec<WorkerReply> {
+    let out: Vec<WorkerReply> = []
+    let more = true
+    while more {
+        match channel.try_recv() {
+            .Ok(reply) => out.push(move reply),
+            .Err(_) => more = false,
+        }
+    }
+    out
+}
+
+priv fn run_worker(surface: u64, startup_box: u64) needs { bsh.js.Native, Wake, WorkerWait } {
+    let startup = match std.hot.try_box_into_inner<WorkerStartup>(startup_box) {
+        .Some(value) => value,
+        .None => return,
+    }
+    let WorkerStartup { source, sink } = move startup
+    defer std.sync.Sink.release<WorkerReply>(move sink)
+
+    let viewport = bsh.geometry.size(WINDOW_WIDTH, WINDOW_HEIGHT)
+    let engine = try {
+        bsh.js.Engine.open(viewport)?
+    } catch {
+        bsh.js.JsError { message } => {
+            send_error(surface, sink, move message)
+            send_closed(surface, sink)
+            return
+        },
+    }
+    defer engine.close()
+
+    let outcome = try {
+        let _ = engine.eval(source)?
+        emit_snapshot(surface, sink, engine.tree, viewport)
+        true
+    } catch {
+        bsh.js.JsError { message } => {
+            send_error(surface, sink, move message)
+            send_closed(surface, sink)
+            false
+        },
+    }
+    if !outcome { return }
+
+    let running = true
+    while running {
+        let commands: [WorkerCommand; 8] = [
+            WorkerCommand { kind: 0u32, code: 0u32, a: 0.0, b: 0.0, c: 0.0, d: 0.0 };
+            8
+        ]
+        let count = WorkerWait.wait(surface, mut commands)
+        let i = 0u64
+        while i < count {
+            let cmd = commands[i]
+            if cmd.kind == CMD_PRESS {
+                let outcome = try {
+                    let batch = engine.press(cmd.code)?
+                    let items = batch.items.len()
+                    if items > 0u64 {
+                        emit_snapshot(surface, sink, engine.tree, viewport)
+                    }
+                    true
+                } catch {
+                    bsh.js.JsError { message } => {
+                        send_error(surface, sink, move message)
+                        true
+                    },
+                }
+                let _ = outcome
+            } else if cmd.kind == CMD_RESIZE {
+                let next_viewport = bsh.geometry.size(cmd.a, cmd.b)
+                let outcome = try {
+                    let batch = engine.resize(next_viewport)?
+                    let items = batch.items.len()
+                    viewport = next_viewport
+                    if items > 0u64 {
+                        emit_snapshot(surface, sink, engine.tree, viewport)
+                    }
+                    true
+                } catch {
+                    bsh.js.JsError { message } => {
+                        send_error(surface, sink, move message)
+                        true
+                    },
+                }
+                let _ = outcome
+            } else if cmd.kind == CMD_SHUTDOWN {
+                running = false
+                break
+            }
+            i += 1u64
+        }
+    }
+    send_closed(surface, sink)
+}
+
+/// C ABI entry called on the pthread started by `bsh_linux_start_worker`.
+/// This is a needs-free local FFI root, so it supplies the QuickJS and worker
+/// services itself and never touches GTK or enters JS on the GTK thread.
+@c_fn("bsh_linux_worker_entry")
+pub fn worker_entry(surface: u64, startup_box: u64) -> u64 {
+    provide { bsh.js.Native, Wake, WorkerWait } {
+        run_worker(surface, startup_box)
+    }
+    0u64
+}
+
+priv fn consume_replies(
+    mut view: View,
+    move replies: Vec<WorkerReply>,
+    mut closing: bool,
+    mut worker_closed: bool,
+    mut had_error: bool,
+) -> (bool, bool, bool) needs { Gtk, std.sys.Stdio } {
+    for reply in move replies {
+        match move reply {
+            .Snapshot { snapshot } => {
+                view.apply(move snapshot)
+            }
+            .Error { message } => {
+                had_error = true
+                closing = true
+                std.sys.Stdio.eprintln("bsh-linux: $message")
+            }
+            .Closed => {
+                worker_closed = true
+            }
+        }
+    }
+    (closing, worker_closed, had_error)
+}
+
+priv fn run_host(move source: str) -> u8 needs { Gtk, std.sys.Stdio } {
+    let title: [u8] = "Native Shell"
+    let surface = Gtk.surface_open(title, WINDOW_WIDTH.to_i32(), WINDOW_HEIGHT.to_i32())
+    if surface == 0u64 {
+        std.sys.Stdio.eprintln("bsh-linux: GTK could not open a display")
+        return 2u8
+    }
+    let channel = std.sync.Channel.new<WorkerReply>(REPLY_CAPACITY)
+    let sink = channel.sink()
+    let startup = WorkerStartup { source: move source, sink: move sink }
+    let startup_box = match std.hot.try_box_new_shared<WorkerStartup>(move startup) {
+        .Ok(raw) => raw,
+        .Err(startup_back) => {
+            discard_startup(move startup_back)
+            std.sync.Channel.release<WorkerReply>(move channel)
+            std.sys.Stdio.eprintln("bsh-linux: could not allocate worker startup")
+            Gtk.surface_close(surface)
+            return 2u8
+        },
+    }
+    if Gtk.start_worker(surface, startup_box) == 0 {
+        match std.hot.try_box_into_inner<WorkerStartup>(startup_box) {
+            .Some(startup_back) => discard_startup(move startup_back),
+            .None => {},
+        }
+        std.sys.Stdio.eprintln("bsh-linux: could not start engine worker")
+        std.sync.Channel.release<WorkerReply>(move channel)
+        Gtk.surface_close(surface)
+        return 2u8
+    }
+
+    let view = View.new(surface)
+    let closing = false
+    let shutdown_sent = false
+    let worker_closed = false
+    let had_error = false
+    let done = false
+    while !done {
+        let _ = Gtk.surface_pump(surface, 0u32)
+        let events: [Event; 32] = [
+            Event { kind: 0u32, code: 0u32, a: 0.0, b: 0.0, c: 0.0, d: 0.0 };
+            32
+        ]
+        let event_count = Gtk.surface_drain_events(surface, mut events)
+        let e = 0u64
+        while e < event_count {
+            let event = events[e]
+            if event.kind == EVENT_PRESS {
+                let target = view.press_target(event.a, event.b)
+                if target != 0u32 {
+                    let _ = Gtk.worker_post(surface, CMD_PRESS, target, 0.0, 0.0, 0.0, 0.0)
+                }
+            } else if event.kind == EVENT_RESIZE {
+                if event.a > 0.0 && event.b > 0.0 {
+                    let _ = Gtk.worker_post(surface, CMD_RESIZE, 0u32, event.a, event.b, 0.0, 0.0)
+                }
+            } else if event.kind == EVENT_CLOSE {
+                closing = true
+            }
+            e += 1u64
+        }
+
+        let replies = drain_replies(channel)
+        if replies.len() > 0u64 {
+            let outcome = consume_replies(mut view, move replies, mut closing, mut worker_closed, mut had_error)
+            closing = outcome.0
+            worker_closed = outcome.1
+            had_error = outcome.2
+        }
+
+        if closing && !shutdown_sent {
+            if Gtk.worker_post(surface, CMD_SHUTDOWN, 0u32, 0.0, 0.0, 0.0, 0.0) != 0 {
+                shutdown_sent = true
+            }
+        }
+
+        if worker_closed {
+            done = true
+        }
+        if !done && Gtk.worker_finished(surface) != 0 {
+            let rest = drain_replies(channel)
+            if rest.len() > 0u64 {
+                let outcome = consume_replies(mut view, move rest, mut closing, mut worker_closed, mut had_error)
+                closing = outcome.0
+                worker_closed = outcome.1
+                had_error = outcome.2
+            }
+            if !worker_closed {
+                had_error = true
+                done = true
+            } else {
+                done = true
+            }
+        }
+        if !done {
+            let _ = Gtk.surface_pump(surface, 1u32)
+        }
+    }
+
+    if !shutdown_sent {
+        let _ = Gtk.worker_post(surface, CMD_SHUTDOWN, 0u32, 0.0, 0.0, 0.0, 0.0)
+    }
+    Gtk.join_worker(surface)
+    std.sync.Channel.release<WorkerReply>(move channel)
+    let dropped = Gtk.surface_dropped(surface)
+    if dropped > 0u64 {
+        std.sys.Stdio.eprintln("bsh-linux: dropped $dropped GTK events")
+    }
+    view.dispose()
+    Gtk.surface_close(surface)
+    if had_error { 1u8 } else { 0u8 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, Gtk } {
+        let args = std.os.args()
+        let path: str = match args.get_view(0u64) {
+            .Some(p) => p.to_owned()
+            .None => {
+                std.sys.Stdio.eprintln("usage: bsh-linux <bundle.js>")
+                return 2u8
+            }
+        }
+        let source = try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { kind, path: err_path } => {
+                std.sys.Stdio.eprintln("bsh-linux: cannot read $err_path: $kind")
+                return 2u8
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("bsh-linux: cannot read $path: invalid UTF-8")
+                return 2u8
+            },
+        }
+        run_host(move source)
+    }
+}

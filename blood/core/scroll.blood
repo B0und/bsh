@@ -1,0 +1,3687 @@
+/// Scroll views without a toolkit: offsets, wheel / touchpad / touch /
+/// keyboard scrolling with momentum, snapping, paging, rubber banding,
+/// sticky cells, the indicator as a scroll bar, the refresh spinner's
+/// state, zooming, the core's scroll requests and scroll events.
+///
+/// Ported from `nsh_core::scroll`, `scroll::wheel_glide` and
+/// `scroll::handoff`. A scroll view moves along its main axis; a zoomable
+/// one (`maximumZoomScale` above `minimumZoomScale`) along both, zoomed by
+/// touchpad and touch pinches around the pointer and by `zoomTo`. Offsets
+/// reported to the engine are UIKit's `contentOffset` (minus the leading
+/// content inset, clamped to the content). Every change goes through one
+/// place, which shows the indicator, tells the backend (`ScrollHost`
+/// records the observable `moved`, `pulled`, `report`, `redraw`,
+/// `relayout`, ticking and event outputs) and queues a coalesced report.
+namespace bsh.scroll
+
+/// Below this release speed (points per ms) a drag does not glide.
+pub const MIN_GLIDE: f32 = 0.05
+/// A glide stops below this speed (points per ms).
+pub const STOP: f32 = 0.01
+/// A wheel without a gesture (a mouse) has settled after this many ms.
+pub const WHEEL_IDLE: f64 = 150.0
+/// The indicator stays this long (ms) after the last scroll...
+pub const INDICATOR_HOLD: f64 = 700.0
+/// ...then fades out in this long.
+pub const INDICATOR_FADE: f64 = 300.0
+/// Duration of animated scrolls and bounces back (ms).
+pub const ANIMATION: f64 = 300.0
+/// The release speed (points per ms) a settled mouse wheel snaps with:
+/// fast enough to move on to the next snap point.
+pub const WHEEL_SNAP: f32 = 0.6
+/// Space between the indicator and the ends of the viewport.
+pub const INDICATOR_MARGIN: f32 = 2.0
+/// The indicator's thickness.
+pub const INDICATOR_THICK: bsh.geometry.Points = bsh.geometry.Points { value: 3.0 }
+/// How close to its edge (points) a mouse press grabs the indicator,
+/// which is much thinner than a pointer is precise...
+pub const THUMB_GRAB: f32 = 12.0
+/// ...and how far past its ends.
+pub const THUMB_SLOP: f32 = 4.0
+/// Points an arrow key scrolls, as browsers do.
+pub const KEY_LINE: bsh.geometry.Points = bsh.geometry.Points { value: 40.0 }
+/// The share of the viewport a page key scrolls (the rest stays in view).
+pub const KEY_PAGE: f32 = 0.875
+/// Duration of keyboard scrolls (ms); repeats retarget the running one.
+pub const KEY_ANIMATION: f64 = 200.0
+/// How many viewports away Home and End jump rather than animate.
+pub const KEY_JUMP_PAGES: f32 = 3.0
+/// Room kept around a view scrolled into view.
+pub const REVEAL_MARGIN: f32 = 16.0
+/// How much longer than the viewport a span may be and still count as one
+/// that fits (at a width that is no round number, a pager page is a hair
+/// longer than the pager).
+pub const ROUNDING: f32 = 0.5
+/// How far inside a viewport's edges a drag and drop starts scrolling it
+/// on its own.
+pub const AUTOSCROLL_INNER_ZONE: bsh.geometry.Points = bsh.geometry.Points { value: 16.0 }
+/// Points scrolled per period at the edge.
+pub const AUTOSCROLL_MIN_SPEED: f32 = 12.0
+/// Points scrolled per period at the end of the ramp.
+pub const AUTOSCROLL_MAX_SPEED: f32 = 64.0
+/// How far past the inner zone the speed ramps up to its most.
+pub const AUTOSCROLL_OUTER_RAMP: f32 = 80.0
+/// Duration of a mouse wheel notch's animated scroll (ms).
+pub const WHEEL_STEP_ANIMATION: f64 = 150.0
+/// How far past the top a released pull refreshes with the platform's spinner.
+pub const REFRESH_PULL: bsh.geometry.Points = bsh.geometry.Points { value: 64.0 }
+/// The room the platform's spinner keeps above the content while refreshing.
+pub const REFRESH_SPACE: bsh.geometry.Points = bsh.geometry.Points { value: 56.0 }
+
+/// A two-dimensional scroll offset, move or velocity, with typed lengths.
+@derive(Copy, Eq, Show, std.Default)
+pub struct Offset {
+    /// Horizontal length.
+    pub x: bsh.geometry.Points = bsh.geometry.Points.ZERO
+    /// Vertical length.
+    pub y: bsh.geometry.Points = bsh.geometry.Points.ZERO
+}
+
+/// An offset at `x`, `y`.
+pub fn Offset.new(x: bsh.geometry.Points, y: bsh.geometry.Points) -> Offset {
+    Offset { x: x, y: y }
+}
+
+/// The zero offset.
+pub fn Offset.zero() -> Offset {
+    Offset {}
+}
+
+/// The length along the main axis.
+pub fn Offset.along(o: Offset, horizontal: bool) -> bsh.geometry.Points {
+    if horizontal { o.x } else { o.y }
+}
+
+/// This offset with `v` along one axis.
+pub fn Offset.with(o: Offset, horizontal: bool, v: bsh.geometry.Points) -> Offset {
+    if horizontal {
+        Offset { x: v, y: o.y }
+    } else {
+        Offset { x: o.x, y: v }
+    }
+}
+
+/// Linear interpolation towards `to`.
+pub fn Offset.lerp(o: Offset, to: Offset, k: f32) -> Offset {
+    Offset {
+        x: bsh.geometry.Points.new(o.x.value + (to.x.value - o.x.value) * k),
+        y: bsh.geometry.Points.new(o.y.value + (to.y.value - o.y.value) * k),
+    }
+}
+
+/// The larger distance along an axis to `to`.
+pub fn Offset.distance(o: Offset, to: Offset) -> f32 {
+    std.f32.max(
+        std.f32.abs(to.x.value - o.x.value),
+        std.f32.abs(to.y.value - o.y.value),
+    )
+}
+
+/// This offset within `min..=max` on each axis.
+pub fn Offset.clamp(o: Offset, min: Offset, max: Offset) -> Offset {
+    Offset {
+        x: bsh.geometry.Points.new(std.f32.clamp(o.x.value, min.x.value, std.f32.max(max.x.value, min.x.value))),
+        y: bsh.geometry.Points.new(std.f32.clamp(o.y.value, min.y.value, std.f32.max(max.y.value, min.y.value))),
+    }
+}
+
+/// Sum of two offsets.
+pub fn Offset.add(o: Offset, other: Offset) -> Offset {
+    Offset {
+        x: bsh.geometry.Points.new(o.x.value + other.x.value),
+        y: bsh.geometry.Points.new(o.y.value + other.y.value),
+    }
+}
+
+/// Difference of two offsets.
+pub fn Offset.sub(o: Offset, other: Offset) -> Offset {
+    Offset {
+        x: bsh.geometry.Points.new(o.x.value - other.x.value),
+        y: bsh.geometry.Points.new(o.y.value - other.y.value),
+    }
+}
+
+/// Whether both coordinates are zero.
+pub fn Offset.is_zero(o: Offset) -> bool {
+    o.x.value == 0.0 && o.y.value == 0.0
+}
+
+/// A horizontal or vertical reading axis.
+@derive(Copy, Eq, Show, std.Default)
+pub enum Axis {
+    /// Across, left to right.
+    Horizontal
+    /// Down, top to bottom.
+    @std.Default(default) Vertical
+}
+
+/// Edge insets in points.
+@derive(Copy, Eq, Show, std.Default)
+pub struct EdgeInsets {
+    /// Space at the left edge.
+    pub left: bsh.geometry.Points = bsh.geometry.Points.ZERO
+    /// Space at the right edge.
+    pub right: bsh.geometry.Points = bsh.geometry.Points.ZERO
+    /// Space at the top edge.
+    pub top: bsh.geometry.Points = bsh.geometry.Points.ZERO
+    /// Space at the bottom edge.
+    pub bottom: bsh.geometry.Points = bsh.geometry.Points.ZERO
+}
+
+/// Insets of the same length on every edge.
+pub fn EdgeInsets.all(value: bsh.geometry.Points) -> EdgeInsets {
+    EdgeInsets { left: value, right: value, top: value, bottom: value }
+}
+
+/// A value that can be zero.
+@derive(Copy, Eq, Show, std.Default)
+pub enum SnapAlignment {
+    /// The snap point at the viewport's start.
+    @std.Default(default) Start
+    /// At its center.
+    Center
+    /// At its end.
+    End
+}
+
+/// How far a scroll view's content fades out at each end of its axis.
+@derive(Copy, Eq, Show, std.Default)
+pub struct FadingEdge {
+    /// The fade's length at the top (left) edge.
+    pub start: bsh.geometry.Points = bsh.geometry.Points.ZERO
+    /// The fade's length at the bottom (right) edge.
+    pub end: bsh.geometry.Points = bsh.geometry.Points.ZERO
+}
+
+/// The same fade length at both ends.
+pub fn FadingEdge.both(length: bsh.geometry.Points) -> FadingEdge {
+    FadingEdge { start: length, end: length }
+}
+
+/// Whether neither end fades.
+pub fn FadingEdge.is_none(value: FadingEdge) -> bool {
+    value.start.value <= 0.0 && value.end.value <= 0.0
+}
+
+/// Whether taps dismiss the keyboard.
+@derive(Copy, Eq, Show, std.Default)
+pub enum KeyboardTaps {
+    /// A tap dismisses the keyboard (default).
+    @std.Default(default) Never
+    /// Taps never dismiss the keyboard.
+    Always
+    /// Taps that nothing handles dismiss the keyboard.
+    Handled
+}
+
+/// How a scroll view scrolls (React Native's ScrollView props).
+@derive(std.Default)
+pub struct ScrollBehavior {
+    /// Stops at multiples of the viewport.
+    pub paging: bool = false
+    /// Stops at multiples of this length (0: off).
+    pub snap_interval: bsh.geometry.Points = bsh.geometry.Points.ZERO
+    /// Stops at these offsets.
+    pub snap_offsets: Vec<bsh.geometry.Points> = []
+    /// Which point of a snap page aligns with the viewport.
+    pub snap_alignment: SnapAlignment = SnapAlignment.Start
+    /// Velocity kept per millisecond after a fling (0: platform default).
+    pub deceleration: f32 = 0.0
+    /// The user can scroll it.
+    pub enabled: bool = true
+    /// It overscrolls past its edges.
+    pub bounces: bool = true
+    /// A tap at the top of the window scrolls it to its top.
+    pub scrolls_to_top: bool = true
+    /// A mouse wheel's notches glide (`smoothWheel`).
+    pub smooth_wheel: bool = false
+    /// They scroll with momentum instead (`wheelMomentum`).
+    pub wheel_momentum: bool = false
+    /// Points a mouse wheel's line scrolls; 0 for the platform's own.
+    pub wheel_line_height: bsh.geometry.Points = bsh.geometry.Points.ZERO
+    /// Room around the content.
+    pub content_inset: EdgeInsets = EdgeInsets {}
+    /// How far the scroll indicator keeps from each edge of the view.
+    pub scrollbar_inset: EdgeInsets = EdgeInsets {}
+    /// How far the content fades out at each end of the axis.
+    pub fading_edge: FadingEdge = FadingEdge {}
+    /// Whether taps dismiss the keyboard.
+    pub keyboard_taps: KeyboardTaps = KeyboardTaps.Never
+    /// A fling moves one snap point at most.
+    pub one_step: bool = false
+    /// `minimumZoomScale`.
+    pub min_zoom: f32 = 1.0
+    /// `maximumZoomScale`.
+    pub max_zoom: f32 = 1.0
+    /// `bouncesZoom`: pinching may go past the limits and springs back.
+    pub bounces_zoom: bool = true
+    /// `zoomable`: the user can pinch to zoom.
+    pub pinch: bool = true
+    /// `centerContent`: content smaller than the viewport is centered.
+    pub center_content: bool = false
+    /// `refreshIndicator`: height of the app's own indicator, or `None` for
+    /// the platform's spinner.
+    pub refresh_indicator: Option<bsh.geometry.Points> = .None
+}
+
+/// Whether the content zooms (scrolling both ways while zoomed in).
+pub fn ScrollBehavior.zooms(b: ScrollBehavior) -> bool {
+    b.max_zoom > b.min_zoom
+}
+
+/// Whether a vertical scroll view dragged to `offset` refreshes on release.
+pub fn ScrollBehavior.refreshes(b: ScrollBehavior, offset: bsh.geometry.Points) -> bool {
+    offset.value <= -b.refresh_threshold().value
+}
+
+/// How far past the top a released pull refreshes.
+pub fn ScrollBehavior.refresh_threshold(b: ScrollBehavior) -> bsh.geometry.Points {
+    match b.refresh_indicator {
+        .Some(v) => v
+        .None => REFRESH_PULL
+    }
+}
+
+/// The room kept above the content while it refreshes.
+pub fn ScrollBehavior.refresh_inset(b: ScrollBehavior) -> bsh.geometry.Points {
+    match b.refresh_indicator {
+        .Some(v) => v
+        .None => REFRESH_SPACE
+    }
+}
+
+/// Whether flings end at snap points.
+pub fn ScrollBehavior.snaps(b: ScrollBehavior) -> bool {
+    b.snap_interval.value > 0.0 || !b.snap_offsets.is_empty()
+}
+
+/// What a view takes of a touchpad scroll gesture.
+@derive(Copy, Eq, Show)
+pub enum ScrollShare {
+    /// Both axes are the view's.
+    Both
+    /// The whole gesture is the view's.
+    Alone
+    /// The view's axis is shared, then the other goes to another view.
+    Axis
+}
+
+/// What a view takes of a touchpad scroll gesture.
+pub fn ScrollBehavior.scroll_share(b: ScrollBehavior) -> ScrollShare {
+    if b.zooms() {
+        ScrollShare.Both
+    } else if b.snaps() || b.paging {
+        ScrollShare.Alone
+    } else {
+        ScrollShare.Axis
+    }
+}
+
+/// What a snapping fling ends at, as in React Native.
+pub fn ScrollBehavior.snap_target(
+    b: ScrollBehavior,
+    offset: bsh.geometry.Points,
+    projected: bsh.geometry.Points,
+    velocity: f32,
+    viewport: bsh.geometry.Points,
+    content: bsh.geometry.Points,
+) -> Option<bsh.geometry.Points> {
+    let (offset_v, projected_v, viewport_v) = (offset.value, projected.value, viewport.value)
+    let max = std.f32.max(content.value - viewport_v, 0.0)
+    let points: Vec<f32> = []
+    if b.snap_interval.value > 0.0 {
+        let interval = b.snap_interval.value
+        let shift = match b.snap_alignment {
+            .Start => 0.0
+            .Center => (viewport_v - interval) / 2.0
+            .End => viewport_v - interval
+        }
+        let n = std.f32.max(std.f32.ceil((max + shift) / interval), 0.0).to_u64()
+        let i: u64 = 0
+        while i <= n {
+            points.push(std.f32.clamp(i.to_f32() * interval - shift, 0.0, max))
+            i += 1
+        }
+    } else if !b.snap_offsets.is_empty() {
+        let i: u64 = 0
+        while i < b.snap_offsets.len() {
+            let o = b.snap_offsets[i]
+            points.push(std.f32.clamp(o.value, 0.0, max))
+            i += 1
+        }
+    } else if b.paging {
+        let page = std.f32.max(viewport_v, 1.0)
+        let n = std.f32.ceil(max / page).to_u64()
+        let i: u64 = 0
+        while i <= n {
+            points.push(std.f32.min(i.to_f32() * page, max))
+            i += 1
+        }
+    } else {
+        return .None
+    }
+    // Slower releases (points per ms) settle at the nearest point.
+    let slow: f32 = 0.3
+    let step = b.one_step || (b.paging && !b.snaps())
+    let target: Option<f32> = .None
+    if step {
+        if velocity > slow {
+            let i: u64 = 0
+            while i < points.len() {
+                let p = points[i]
+                if p > offset_v + 0.5 {
+                    target = .Some(p)
+                    break
+                }
+                i += 1
+            }
+        } else if velocity < -slow {
+            let i = points.len()
+            while i > 0 {
+                let p = points[i - 1]
+                if p < offset_v - 0.5 {
+                    target = .Some(p)
+                    break
+                }
+                i -= 1
+            }
+        } else {
+            target = nearest(points.view_of(), offset_v)
+        }
+    } else if velocity > slow {
+        let i: u64 = 0
+        while i < points.len() {
+            let p = points[i]
+            if p >= projected_v - 0.5 {
+                target = .Some(p)
+                break
+            }
+            i += 1
+        }
+    } else if velocity < -slow {
+        let i = points.len()
+        while i > 0 {
+            let p = points[i - 1]
+            if p <= projected_v + 0.5 {
+                target = .Some(p)
+                break
+            }
+            i -= 1
+        }
+    } else {
+        target = nearest(points.view_of(), projected_v)
+    }
+    let fallback = if velocity > 0.0 { max } else { 0.0 }
+    .Some(bsh.geometry.Points.new(match target {
+        .Some(v) => v
+        .None => fallback
+    }))
+}
+
+priv fn nearest(points: [f32], to: f32) -> Option<f32> {
+    let best: Option<f32> = .None
+    let best_d: f32 = 0.0
+    for p in points {
+        let d = std.f32.abs(p - to)
+        match best {
+            .None => {
+                best = .Some(p)
+                best_d = d
+            }
+            .Some(_) => {
+                if total_cmp_f32(d, best_d) is .Less {
+                    best = .Some(p)
+                    best_d = d
+                }
+            }
+        }
+    }
+    best
+}
+
+/// A sticky cell that sticks to the viewport start, or its end when `end`
+/// precedes `start`.
+@derive(Copy, Eq, std.Default)
+pub struct StickyCell {
+    /// The cell.
+    pub cell: u32 = 0
+    /// Offset from which it moves with the scroll.
+    pub start: bsh.geometry.Points = bsh.geometry.Points.ZERO
+    /// Offset at which the next sticky cell pushes it out.
+    pub end: bsh.geometry.Points = bsh.geometry.Points.ZERO
+    /// An animated value added to the offset, by animation node id.
+    pub offset: Option<u32> = .None
+    /// Pinned to the viewport on both axes rather than sticky.
+    pub pinned: bool = false
+}
+
+/// Shift in content coordinates for a scroll container whose content origin
+/// is `origin`, scrolling along `horizontal`.
+pub fn StickyCell.shift(c: StickyCell, origin: Offset, horizontal: bool, extra: bsh.geometry.Points) -> Offset {
+    if c.pinned {
+        return origin
+    }
+    let along = if horizontal { origin.x.value } else { origin.y.value }
+    let t = sticky_shift(bsh.geometry.Points.new(along + extra.value), c.start, c.end)
+    if horizontal {
+        Offset { x: t, y: bsh.geometry.Points.ZERO }
+    } else {
+        Offset { x: bsh.geometry.Points.ZERO, y: t }
+    }
+}
+
+/// Whether a wheel turned by `notches` at `time` (ms).
+@derive(Copy, Eq, Show, std.Default)
+pub struct Notches {
+    /// How many notches, without a sign; 0 means one.
+    pub count: f32 = 0.0
+    /// When it turned (ms), on any clock that only goes forward.
+    pub time: f64 = 0.0
+}
+
+/// `count` notches turned at `time` (ms).
+pub fn Notches.new(count: f32, time: f64) -> Notches {
+    Notches { count: count, time: time }
+}
+
+// How a notch moves at a speed.
+@derive(Copy, Eq)
+priv struct Feel {
+    at_once: f64
+    decay: f64
+    gain: f64
+}
+
+priv const FEEL_SLOW: Feel = Feel { at_once: 0.6, decay: 22.5, gain: 1.0 }
+priv const FEEL_MID: Feel = Feel { at_once: 0.5, decay: 30.0, gain: 1.0 }
+priv const FEEL_FAST: Feel = Feel { at_once: 0.3, decay: 40.0, gain: 1.8 }
+
+/// Notches farther apart than this (ms) are not one run.
+priv const RUN_GAP: f64 = 170.0
+/// Parts of a notch add up to it from here.
+priv const WHOLE: f64 = 0.999
+/// The shortest interval (ms) a notch's speed is measured over.
+priv const MIN_INTERVAL: f64 = 8.0
+/// The fastest speed (notches per second).
+priv const MAX_SPEED: f64 = 150.0
+/// How much of the speed measured last a new one keeps.
+priv const SPEED_KEPT: f64 = 0.55
+/// A run this long, faster than `COAST_FROM`, coasts.
+priv const COAST_NOTCHES: u32 = 3
+priv const COAST_FROM: f64 = 15.0
+priv const COAST_FULL: f64 = 50.0
+priv const COAST_TIME: f64 = 0.09
+priv const COAST_MAX: f64 = 8.0
+priv const COAST_SHARE: f64 = 0.55
+/// The coast's time constant (ms): critically damped, from rest to rest.
+priv const COAST_DECAY: f64 = 55.0
+/// What is left (points) when a glide with momentum comes to rest.
+priv const REST: f64 = 0.25
+
+@derive(Copy, Eq)
+priv struct Run {
+    sign: f64
+    notches: u32
+    part: f64
+    since: f64
+    time: f64
+    speed: f64
+    length: f64
+    left: f64
+    decay: f64
+    coast: f64
+}
+
+/// The glide in flight. `target` is kept by the caller (the wheel phase's
+/// `raw`), so a shift of the content moves it with the rest.
+@derive(Copy, Eq, std.Default)
+pub struct Glide {
+    initial: Offset = Offset {}
+    start: f64 = 0.0
+    retarget: f64 = 0.0
+    total: f64 = 0.0
+    y1: f64 = 0.0
+    run: Option<Run> = .None
+}
+
+/// One 60 Hz frame (ms): Chromium counts its durations in them.
+priv const FRAME: f64 = 1000.0 / 60.0
+/// Chromium's `kInverseDelta*`.
+priv const RAMP_START: f64 = 120.0
+priv const RAMP_END: f64 = 480.0
+priv const MIN_FRAMES: f64 = 6.0
+priv const MAX_FRAMES: f64 = 12.0
+priv const X1: f64 = 0.42
+priv const X2: f64 = 0.58
+priv const Y2: f64 = 1.0
+priv const EPSILON: f64 = 0.01
+
+/// What the wheel momentum run is doing at a speed.
+priv fn feel_at(speed: f64) -> Feel {
+    let (lo, hi, a, b) = if speed < COAST_FROM {
+        (0.0f64, COAST_FROM, FEEL_SLOW, FEEL_MID)
+    } else {
+        (COAST_FROM, COAST_FULL, FEEL_MID, FEEL_FAST)
+    }
+    let t = std.f64.clamp((speed - lo) / (hi - lo), 0.0, 1.0)
+    Feel {
+        at_once: a.at_once + (b.at_once - a.at_once) * t,
+        decay: a.decay + (b.decay - a.decay) * t,
+        gain: a.gain + (b.gain - a.gain) * t,
+    }
+}
+
+/// A cubic Bézier timing function from (0, 0) to (1, 1).
+priv struct Bezier {
+    ax: f64
+    bx: f64
+    cx: f64
+    ay: f64
+    by: f64
+    cy: f64
+}
+
+priv fn bezier_new(x1: f64, y1: f64, x2: f64, y2: f64) -> Bezier {
+    let cx = 3.0 * x1
+    let bx = 3.0 * (x2 - x1) - cx
+    let cy = 3.0 * y1
+    let by = 3.0 * (y2 - y1) - cy
+    Bezier {
+        ax: 1.0 - cx - bx,
+        bx: bx,
+        cx: cx,
+        ay: 1.0 - cy - by,
+        by: by,
+        cy: cy,
+    }
+}
+
+priv fn bezier_x(b: Bezier, t: f64) -> f64 {
+    ((b.ax * t + b.bx) * t + b.cx) * t
+}
+
+priv fn bezier_y(b: Bezier, t: f64) -> f64 {
+    ((b.ay * t + b.by) * t + b.cy) * t
+}
+
+priv fn bezier_dx(b: Bezier, t: f64) -> f64 {
+    (3.0 * b.ax * t + 2.0 * b.bx) * t + b.cx
+}
+
+priv fn bezier_dy(b: Bezier, t: f64) -> f64 {
+    (3.0 * b.ay * t + 2.0 * b.by) * t + b.cy
+}
+
+/// The curve's parameter where its x is `x`: Newton, then bisection.
+priv fn bezier_t_for(b: Bezier, x: f64) -> f64 {
+    let t = x
+    let iter: u64 = 0
+    while iter < 8 {
+        let err = bezier_x(b, t) - x
+        if std.f64.abs(err) < 1e-7 {
+            return t
+        }
+        let d = bezier_dx(b, t)
+        if std.f64.abs(d) < 1e-6 {
+            break
+        }
+        t -= err / d
+        iter += 1
+    }
+    let lo: f64 = 0.0
+    let hi: f64 = 1.0
+    t = x
+    while lo < hi {
+        let v = bezier_x(b, t)
+        if std.f64.abs(v - x) < 1e-7 {
+            return t
+        }
+        if x > v {
+            lo = t
+        } else {
+            hi = t
+        }
+        t = (hi - lo) / 2.0 + lo
+        if hi - lo < 1e-9 {
+            break
+        }
+    }
+    t
+}
+
+priv fn bezier_solve(b: Bezier, x: f64) -> f64 {
+    bezier_y(b, bezier_t_for(b, std.f64.clamp(x, 0.0, 1.0)))
+}
+
+priv fn bezier_velocity(b: Bezier, x: f64) -> f64 {
+    let t = bezier_t_for(b, std.f64.clamp(x, 0.0, 1.0))
+    let dx = bezier_dx(b, t)
+    if std.f64.abs(dx) < 1e-9 { 0.0 } else { bezier_dy(b, t) / dx }
+}
+
+/// The larger component of an offset, with its sign.
+priv fn major(d: Offset) -> f64 {
+    if std.f32.abs(d.x.value) > std.f32.abs(d.y.value) {
+        d.x.value.to_f64()
+    } else {
+        d.y.value.to_f64()
+    }
+}
+
+/// How long a segment of `delta` takes, less what it is late by.
+priv fn segment(delta: Offset, late: f64) -> f64 {
+    let slope = (MIN_FRAMES - MAX_FRAMES) / (RAMP_END - RAMP_START)
+    let offset = MAX_FRAMES - RAMP_START * slope
+    let frames = std.f64.clamp(offset + std.f64.abs(major(delta)) * slope, MIN_FRAMES, MAX_FRAMES)
+    std.f64.max(frames * FRAME - late, 0.0)
+}
+
+/// A part of `d` points along `delta`'s major axis.
+priv fn notch_along(delta: Offset, length: f64, d: f64) -> Offset {
+    Offset {
+        x: bsh.geometry.Points.new((delta.x.value.to_f64() * d / length).to_f32()),
+        y: bsh.geometry.Points.new((delta.y.value.to_f64() * d / length).to_f32()),
+    }
+}
+
+/// The offset and the distance moved after moving `d` points along `delta`.
+priv fn notch_moved(
+    from: Offset,
+    delta: Offset,
+    length: f64,
+    d: f64,
+    stop: (Offset, Offset) -> Offset,
+) -> (Offset, f64) {
+    let to = stop(from, notch_along(delta, length, d))
+    (to, std.f64.abs(major(to.sub(from))))
+}
+
+/// A run that begins at `time`.
+priv fn run_new(sign: f64, time: f64) -> Run {
+    Run {
+        sign: sign,
+        notches: 0,
+        part: 0.0,
+        since: time,
+        time: time,
+        speed: 0.0,
+        length: 0.0,
+        left: 0.0,
+        decay: 1.0,
+        coast: 0.0,
+    }
+}
+
+priv fn run_turned(run: Run, notches: Notches) -> Run {
+    let out = run
+    out.time = notches.time
+    out.part += notches.count.to_f64()
+    if out.part < WHOLE {
+        return out
+    }
+    let interval = std.f64.max(notches.time - out.since, MIN_INTERVAL)
+    let speed = std.f64.min(out.part / interval * 1000.0, MAX_SPEED)
+    if out.notches == 0 {
+        out.speed = 0.0
+    } else if out.notches == 1 {
+        out.speed = speed
+    } else {
+        out.speed = out.speed * SPEED_KEPT + speed * (1.0 - SPEED_KEPT)
+    }
+    out.notches += 1
+    out.part = 0.0
+    out.since = notches.time
+    out
+}
+
+/// What is left of the notches and of the coast `t` ms on.
+priv fn run_left_at(run: Run, t: f64) -> (f64, f64) {
+    let x = t / COAST_DECAY
+    (
+        run.left * std.f64.exp(-t / run.decay),
+        run.coast * (1.0 + x) * std.f64.exp(-x),
+    )
+}
+
+/// How much of the way it has gone `t` ms on (0..=1).
+priv fn run_progress(run: Run, t: f64) -> f64 {
+    let all = run.left + run.coast
+    if all <= 0.0 {
+        return 1.0
+    }
+    let (left, coast) = run_left_at(run, std.f64.max(t, 0.0))
+    1.0 - (left + coast) / all
+}
+
+/// How long until it rests: the first frame with less than `REST` left.
+priv fn run_duration(run: Run) -> f64 {
+    let t: f64 = 0.0
+    loop {
+        let (left, coast) = run_left_at(run, t)
+        if left + coast < REST {
+            return t
+        }
+        t += FRAME
+    }
+}
+
+/// A glide from `initial` to `target` starting `now`: one frame in already,
+/// as Chromium starts it, so the first frame drawn has moved.
+pub fn Glide.new(initial: Offset, target: Offset, now: f64) -> Glide {
+    Glide {
+        initial: initial,
+        start: now - FRAME,
+        retarget: 0.0,
+        total: segment(target.sub(initial), 0.0),
+        y1: 0.0,
+        run: .None,
+    }
+}
+
+/// A mouse wheel turned by `notches`, `delta` points, with momentum at
+/// `now`, on a view that shows `here`: the glide and its target.
+pub fn Glide.notch(
+    last: Option<(Glide, Offset)>,
+    here: Offset,
+    delta: Offset,
+    notches: Notches,
+    now: f64,
+    stop: (Offset, Offset) -> Offset,
+) -> (Glide, Offset) {
+    let length = std.f64.abs(major(delta))
+    if length < EPSILON {
+        return match last {
+            .Some((g, target)) => (g, target)
+            .None => (Glide.new(here, here, now), here)
+        }
+    }
+    let sign = std.f64.signum(major(delta))
+    let last_same: Option<(Glide, Run, Offset)> = .None
+    match last {
+        .Some((g, target)) => {
+            match g.run {
+                .Some(run) => {
+                    if run.sign == sign {
+                        last_same = .Some((g, run, target))
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let from = here
+    let left: f64 = 0.0
+    match last_same {
+        .Some((g, run, target)) => {
+            if now < g.end() {
+                from = g.at(target, now)
+                let leftover = run_left_at(run, std.f64.max(now - g.start, 0.0))
+                left = leftover.0
+            } else {
+                from = target
+                left = 0.0
+            }
+        }
+        .None => {}
+    }
+    let effective = if notches.count <= 0.0 { Notches.new(1.0, notches.time) } else { notches }
+    let count = effective.count.to_f64()
+    let run = match last_same {
+        .Some((_, old_run, _)) => {
+            if effective.time - old_run.time >= 0.0 && effective.time - old_run.time <= RUN_GAP {
+                old_run
+            } else {
+                run_new(sign, effective.time)
+            }
+        }
+        .None => run_new(sign, effective.time)
+    }
+    run = run_turned(run, effective)
+    let feel = feel_at(run.speed)
+    run.length += count * feel.gain
+    let step = length * feel.gain
+    let (arrives, reach) = notch_moved(from, delta, length, left + step, stop)
+    let at_once = std.f64.min(step * feel.at_once, reach)
+    let coast: f64 = 0.0
+    if run.notches >= COAST_NOTCHES && run.speed > COAST_FROM {
+        let k = std.f64.min((run.speed - COAST_FROM) / (COAST_FULL - COAST_FROM), 1.0)
+        coast = std.f64.min(
+            std.f64.min(run.speed * feel.gain * COAST_TIME * k, COAST_MAX),
+            run.length * COAST_SHARE,
+        )
+    }
+    let (target, coast_reach) = notch_moved(
+        arrives,
+        delta,
+        length,
+        coast * length / count,
+        stop,
+    )
+    run.left = reach - at_once
+    run.decay = feel.decay
+    run.coast = coast_reach
+    let glide = Glide {
+        initial: from.add(notch_along(delta, length, at_once)),
+        start: now,
+        retarget: 0.0,
+        total: run_duration(run),
+        y1: 0.0,
+        run: .Some(run),
+    }
+    (glide, target)
+}
+
+/// When it arrives (ms, the frames' clock).
+pub fn Glide.end(g: Glide) -> f64 {
+    g.start + g.total
+}
+
+/// When the segment starts (ms, the frames' clock).
+pub fn Glide.start(g: Glide) -> f64 {
+    g.start
+}
+
+/// How long the segment lasts (ms).
+pub fn Glide.total(g: Glide) -> f64 {
+    g.total
+}
+
+/// Moved with the content by `d`.
+pub fn Glide.shifted(g: Glide, d: Offset) -> Glide {
+    let out = g
+    out.initial = out.initial.add(d)
+    out
+}
+
+priv fn glide_curve(g: Glide) -> Bezier {
+    bezier_new(X1, g.y1, X2, Y2)
+}
+
+/// Where it is at `now` on its way to `target`.
+pub fn Glide.value(g: Glide, target: Offset, now: f64) -> Offset {
+    g.at(target, now)
+}
+
+priv fn Glide.at(g: Glide, target: Offset, now: f64) -> Offset {
+    let duration = g.total - g.retarget
+    let t = now - g.start - g.retarget
+    if duration <= 0.0 || t >= duration {
+        return target
+    }
+    if t <= 0.0 {
+        return g.initial
+    }
+    match g.run {
+        .Some(run) => g.initial.lerp(target, run_progress(run, t).to_f32())
+        .None => {
+            let p = bezier_solve(glide_curve(g), t / duration)
+            g.initial.lerp(target, p.to_f32())
+        }
+    }
+}
+
+/// Its speed at curve time `t` (points per second).
+pub fn Glide.velocity(g: Glide, target: Offset, t: f64) -> f64 {
+    let duration = g.total - g.retarget
+    if duration <= 0.0 {
+        return 0.0
+    }
+    let slope = bezier_velocity(glide_curve(g), (t - g.retarget) / duration)
+    slope * (major(target.sub(g.initial)) / (duration / 1000.0))
+}
+
+/// A step during the glide moved its target from `old` to `new` at `now`.
+pub fn Glide.retargeted(g: Glide, old: Offset, new: Offset, now: f64) -> Glide {
+    g.moved_on(old, new, now)
+}
+
+priv fn Glide.moved_on(g: Glide, old: Offset, new: Offset, now: f64) -> Glide {
+    if g.run.is_some() {
+        return Glide.new(g.at(old, now), new, now)
+    }
+    let out = g
+    let t = now - out.start
+    let late = std.f64.max(out.retarget - t, 0.0)
+    t = std.f64.max(t, out.retarget)
+    if std.f64.abs(major(old.sub(new))) < EPSILON {
+        return out
+    }
+    let here = out.at(old, out.start + t)
+    let delta = new.sub(here)
+    if std.f64.abs(major(delta)) < EPSILON {
+        out.initial = here
+        out.retarget = t
+        out.total = t
+        return out
+    }
+    let old_duration = out.total - out.retarget
+    if old_duration <= 0.0 {
+        out.total = segment(delta, late)
+        return out
+    }
+    let velocity = out.velocity(old, t)
+    let bound = if std.f64.abs(velocity) < EPSILON {
+        std.f64.INFINITY
+    } else {
+        let b = major(delta) / velocity * 2.5 * 1000.0
+        if b < 0.0 { std.f64.INFINITY } else { b }
+    }
+    let duration = std.f64.min(segment(delta, late), bound)
+    if duration / 1000.0 < EPSILON {
+        out.total = t
+        return out
+    }
+    let slope = std.f64.clamp(
+        velocity * (duration / 1000.0) / major(delta),
+        -1000.0,
+        1000.0,
+    )
+    out.y1 = X1 * slope
+    out.initial = here
+    out.retarget = t
+    out.total = t + duration
+    out
+}
+
+/// What a scroll view is doing.
+@derive(Copy, Eq)
+pub enum Phase {
+    /// At rest.
+    Idle
+    /// A touch-style drag: `start` is the offset it began at, `moved` how
+    /// far the pointer went since.
+    Drag { start: Offset, moved: Offset }
+    /// The mouse drags the indicator as a scroll bar's thumb.
+    Thumb { start: bsh.geometry.Points }
+    /// Wheel or touchpad input.
+    Wheel {
+        last: f64
+        total: f32
+        gesture: bool
+        raw: Offset
+        glide: Glide
+    }
+    /// Momentum after a fling: `velocity` points per ms at `last` (ms).
+    Glide { velocity: Offset, last: f64 }
+    /// An eased move from `from_pos` to `to_pos`, started at `start` (ms).
+    Animate {
+        from_pos: Offset
+        to_pos: Offset
+        start: f64
+        duration: f64
+        momentum: bool
+        send_end: bool
+    }
+    /// An eased zoom from `from_scale` to `to_scale`, started at `start`.
+    Zoom {
+        from_scale: f32
+        to_scale: f32
+        from_c: Offset
+        to_c: Offset
+        at: Offset
+        start: f64
+        duration: f64
+    }
+}
+
+/// The running state of a scroll view: input phase, indicator and spinner.
+@derive(Copy, Eq, std.Default)
+pub struct Live {
+    /// The input phase.
+    pub phase: Phase = Phase.Idle
+    /// The view's frame callback runs.
+    pub ticking: bool = false
+    /// The offset changed since it was last reported.
+    pub report: bool = false
+    /// When the indicator was last shown (ms).
+    pub shown: f64 = 0.0
+    /// `wake_after` was asked and has not called back.
+    pub hold_timer: bool = false
+    /// The indicator's opacity.
+    pub alpha: f32 = 0.0
+    /// The refresh spinner shows.
+    pub refreshing: bool = false
+    /// Refreshing turned off while pulled past the top.
+    pub dismissing: bool = false
+    /// When the current refresh spin started (ms).
+    pub spin_start: Option<f64> = .None
+    /// The spinner's angle.
+    pub spin: bsh.geometry.Radians = bsh.geometry.Radians.ZERO
+    /// Surface darkness when the indicator was last shown.
+    pub dark: bool = false
+    /// The zoom a pinch began at.
+    pub pinch_from: f32 = 1.0
+    /// The zoom last reported to the engine (0: none yet).
+    pub reported_zoom: f32 = 0.0
+    /// The zoom changed since the view was last moved.
+    pub rezoomed: bool = false
+}
+
+/// Scroll position and extent of a scroll view.
+@derive(std.Default)
+pub struct ScrollState {
+    /// Current offset (points; viewport's top left in the zoomed content).
+    pub x: bsh.geometry.Points = bsh.geometry.Points.ZERO
+    /// Vertical offset.
+    pub y: bsh.geometry.Points = bsh.geometry.Points.ZERO
+    /// Size of scrollable content (unzoomed).
+    pub content: bsh.geometry.Size = bsh.geometry.Size { width: 0.0, height: 0.0 }
+    /// How far the content is zoomed (1 unless it zooms).
+    pub zoom: f32 = 1.0
+    /// The backend draws, hit tests and pinches zoomed content.
+    pub can_zoom: bool = false
+    /// Scrolls horizontally.
+    pub horizontal: bool = false
+    /// Shows the scroll indicator.
+    pub indicator: bool = false
+    /// How it scrolls (paging, snapping, insets...).
+    pub behavior: ScrollBehavior = ScrollBehavior {}
+    /// Scrolls the core asked for that were applied.
+    pub applied: u32 = 0
+    /// The sticky cells.
+    pub sticky: Vec<StickyCell> = []
+    /// A horizontal list laid out right to left.
+    pub mirrored: bool = false
+    /// Gestures, glides and the indicator.
+    pub live: Live = Live {}
+}
+
+/// The command kinds that act on a scroll view.
+@derive(Copy, Eq, Show)
+pub enum ScrollCommand {
+    /// Scroll to an offset.
+    ScrollTo { x: bsh.geometry.Points, y: bsh.geometry.Points, animated: bool }
+    /// Scroll to the end.
+    ScrollToEnd { animated: bool }
+    /// Scroll an item into view (resolved by the core before platforms).
+    ScrollToIndex {
+        index: u32
+        animated: bool
+        view_position: bsh.geometry.Percentage
+        view_offset: bsh.geometry.Points
+    }
+    /// Zoom to `scale`, with content point `center` at the viewport middle.
+    ZoomTo { scale: f32, center: Option<Offset>, animated: bool }
+}
+
+/// Where a scroll key moves along an axis.
+@derive(Copy, Eq, Show)
+pub enum KeyMove {
+    /// By this far (positive: towards the end).
+    Points(bsh.geometry.Points)
+    /// By this many viewports.
+    Pages(f32)
+    /// To the start.
+    Start
+    /// To the end.
+    End
+}
+
+/// The direction the key moves in: 1 towards the end, -1 towards the start.
+pub fn KeyMove.sign(m: KeyMove) -> f32 {
+    match m {
+        .Points(d) => std.f32.signum(d.value)
+        .Pages(n) => std.f32.signum(n)
+        .Start => -1.0
+        .End => 1.0
+    }
+}
+
+/// Observable scroll event kinds.
+@derive(Copy, Eq, Show)
+pub enum ScrollEventKind {
+    /// A drag started.
+    ScrollDragStart
+    /// A drag ended.
+    ScrollDragEnd
+    /// Momentum started.
+    MomentumStart
+    /// Momentum ended.
+    MomentumEnd
+    /// Scrolling came to rest.
+    ScrollEnd
+    /// Pull-to-refresh triggered.
+    Refresh
+}
+
+/// One report sent to the engine.
+@derive(Copy, Eq, Show)
+pub enum Report {
+    /// Zoom reported before the offset it changed.
+    Zoom { scale: f32 }
+    /// Offset report with the count of applied core scrolls.
+    Scroll { offset: Offset, applied: u32 }
+}
+
+/// Ordered log of observable reports and events.
+@derive(Copy, Eq, Show)
+pub enum LogEntry {
+    /// An event, after any pending offset report.
+    Event { kind: ScrollEventKind }
+    /// A zoom report.
+    Zoom { scale: f32 }
+    /// A scroll report.
+    Scroll { offset: Offset, applied: u32 }
+}
+
+/// A headless scroll host holding the state and recording every observable
+/// output a backend receives.
+@derive(std.Default)
+pub struct ScrollHost {
+    /// Scroll state.
+    pub state: ScrollState = ScrollState {}
+    /// Viewport size.
+    pub size: bsh.geometry.Size = bsh.geometry.Size { width: 0.0, height: 0.0 }
+    /// Clock used by operations (ms).
+    pub clock: f64 = 0.0
+    /// Whether the view is attached to a window.
+    pub attached: bool = true
+    /// Whether JS listens to scroll events (and Refresh).
+    pub listens: bool = true
+    /// Surface darkness recorded with the indicator.
+    pub dark: bool = false
+    /// Whether `wake_after` fails as a platform without timers.
+    pub wake_fails: bool = false
+    /// Offsets children were moved to.
+    pub moved: Vec<Offset> = []
+    /// Pull distances sent to the backend.
+    pub pulls: Vec<bsh.geometry.Points> = []
+    /// Reports sent to the engine, in order.
+    pub reports: Vec<Report> = []
+    /// Reports and events in order.
+    pub log: Vec<LogEntry> = []
+    /// Event kinds, in order.
+    pub events: Vec<ScrollEventKind> = []
+    /// Offset payload of each event (None for Refresh).
+    pub event_offsets: Vec<Option<Offset>> = []
+    /// Key scrolls reported to the engine.
+    pub key_moves: Vec<KeyMove> = []
+    /// Delays handed to `wake_after`.
+    pub wakes: Vec<u64> = []
+    /// Redraw requests.
+    pub redraws: u64 = 0
+    /// Frame callbacks started.
+    pub ticks_started: u64 = 0
+    /// Relayout requests.
+    pub relayouts: u64 = 0
+    /// `onScrollEnd` settled notifications.
+    pub settled: u64 = 0
+}
+
+/// A scroll host for `state` in a viewport of `size`.
+pub fn ScrollHost.new(state: ScrollState, size: bsh.geometry.Size) -> ScrollHost {
+    let h = ScrollHost {}
+    h.state = state.clone()
+    h.size = size
+    h
+}
+
+/// Advance the clock and run one frame.
+pub fn ScrollHost.tick(mut h: ScrollHost, now: f64) -> bool {
+    h.clock = now
+    h.frame(now)
+}
+
+// Host output methods.
+
+priv fn ScrollHost.moved_out(mut h: ScrollHost, offset: Offset) {
+    h.moved.push(offset)
+}
+
+priv fn ScrollHost.pulled_out(mut h: ScrollHost, distance: bsh.geometry.Points) {
+    h.pulls.push(distance)
+}
+
+priv fn ScrollHost.relayout_out(mut h: ScrollHost) {
+    h.relayouts += 1
+}
+
+priv fn ScrollHost.redraw_out(mut h: ScrollHost) {
+    h.redraws += 1
+}
+
+priv fn ScrollHost.start_ticking_out(mut h: ScrollHost) {
+    h.ticks_started += 1
+}
+
+priv fn ScrollHost.settle_out(mut h: ScrollHost) {
+    h.settled += 1
+}
+
+priv fn ScrollHost.record_zoom(mut h: ScrollHost, scale: f32) {
+    h.reports.push(Report.Zoom { scale: scale })
+    h.log.push(LogEntry.Zoom { scale: scale })
+}
+
+priv fn ScrollHost.record_scroll(mut h: ScrollHost, offset: Offset, applied: u32) {
+    h.reports.push(Report.Scroll { offset: offset, applied: applied })
+    h.log.push(LogEntry.Scroll { offset: offset, applied: applied })
+}
+
+priv fn ScrollHost.record_event(mut h: ScrollHost, kind: ScrollEventKind, offset: Option<Offset>) {
+    h.events.push(kind)
+    h.event_offsets.push(offset)
+    h.log.push(LogEntry.Event { kind: kind })
+}
+
+priv fn ScrollHost.wake_after_out(mut h: ScrollHost, ms: u64) -> bool {
+    if h.wake_fails {
+        return false
+    }
+    h.wakes.push(ms)
+    true
+}
+
+// Pure scroll logic.
+
+/// The rubber band of iOS: how far content dragged `over` points past an
+/// edge of a `dim`-point viewport moves.
+pub fn rubber(over: f32, dim: f32) -> f32 {
+    let d = std.f32.max(dim, 1.0)
+    (1.0 - 1.0 / (over * 0.55 / d + 1.0)) * d
+}
+
+/// Position on a drag that went to `raw`, with `min..=max` limits in a
+/// `dim`-point viewport: past them it rubber-bands when `bounces`.
+pub fn dragged(raw: bsh.geometry.Points, min: bsh.geometry.Points, max: bsh.geometry.Points, dim: bsh.geometry.Points, bounces: bool) -> bsh.geometry.Points {
+    bsh.geometry.Points.new(drag_position(raw.value, min.value, max.value, dim.value, bounces))
+}
+
+priv fn drag_position(raw: f32, min: f32, max: f32, dim: f32, bounces: bool) -> f32 {
+    if raw < min {
+        if bounces { min - rubber(min - raw, dim) } else { min }
+    } else if raw > max {
+        if bounces { max + rubber(raw - max, dim) } else { max }
+    } else {
+        raw
+    }
+}
+
+priv fn release_past(p: f32, min: f32, max: f32) -> bool {
+    p < min - 0.5 || p > max + 0.5
+}
+
+priv fn release_room(vel: f32, p: f32, min: f32, max: f32) -> bool {
+    (vel > 0.0 && p < max) || (vel < 0.0 && p > min)
+}
+
+/// The deceleration rate: velocity kept per ms.
+pub fn rate(b: ScrollBehavior) -> f32 {
+    if b.deceleration > 0.0 && b.deceleration < 1.0 {
+        b.deceleration
+    } else if b.snaps() || b.paging {
+        0.99
+    } else {
+        0.998
+    }
+}
+
+/// One step of a glide: `(distance, new velocity)` after `dt` ms at
+/// velocity `v` (points per ms), decaying exponentially by `rate` per ms.
+priv fn glide_step(v: f32, r: f32, dt: f32) -> (f32, f32) {
+    let k = std.f32.pow(r, dt)
+    (v * (k - 1.0) / std.f32.ln(r), v * k)
+}
+
+/// Where a glide at `velocity` (points per ms) from `offset` comes to rest.
+pub fn projected(offset: bsh.geometry.Points, velocity: f32, r: f32) -> bsh.geometry.Points {
+    bsh.geometry.Points.new(offset.value - velocity / std.f32.ln(r))
+}
+
+/// How far a sticky cell from `start` to `end` moves at `offset`.
+pub fn sticky_shift(offset: bsh.geometry.Points, start: bsh.geometry.Points, end: bsh.geometry.Points) -> bsh.geometry.Points {
+    let travel = end.value - start.value
+    bsh.geometry.Points.new(std.f32.clamp(offset.value - start.value, std.f32.min(travel, 0.0), std.f32.max(travel, 0.0)))
+}
+
+/// Cubic ease out of `t` (0 to 1).
+pub fn ease_out(t: f64) -> f32 {
+    let x = std.f64.clamp(t, 0.0, 1.0)
+    (1.0 - std.f64.pow(1.0 - x, 3.0)).to_f32()
+}
+
+/// How long (ms) an eased move of `distance` starting at `velocity` takes.
+pub fn snap_duration(distance: bsh.geometry.Points, velocity: f32) -> f64 {
+    let d = distance.value
+    let v = velocity
+    if std.f32.abs(d) < 0.5 {
+        return 0.0
+    }
+    if v * d > 0.0 {
+        std.f32.clamp(3.0 * std.f32.abs(d) / std.f32.abs(v), 180.0, 600.0).to_f64()
+    } else {
+        ANIMATION
+    }
+}
+
+/// How many ms the indicator still holds `since` ms after it was shown.
+pub fn indicator_hold_left(since: f64) -> Option<u64> {
+    if since < INDICATOR_HOLD {
+        .Some(std.f64.ceil(INDICATOR_HOLD - since).to_u64())
+    } else {
+        .None
+    }
+}
+
+/// The indicator's opacity `since` ms after it was shown.
+pub fn indicator_alpha(since: f64) -> f32 {
+    if since < INDICATOR_HOLD {
+        1.0
+    } else {
+        std.f64.max(1.0 - (since - INDICATOR_HOLD) / INDICATOR_FADE, 0.0).to_f32()
+    }
+}
+
+/// The indicator along the main axis: `(start, length)` in a viewport of
+/// `viewport` points showing `total` points at `offset`, or `None` when
+/// everything fits.
+pub fn indicator_span(viewport: bsh.geometry.Points, total: bsh.geometry.Points, offset: bsh.geometry.Points) -> Option<(bsh.geometry.Points, bsh.geometry.Points)> {
+    indicator_span_within(viewport, total, offset, bsh.geometry.Points.ZERO, bsh.geometry.Points.ZERO)
+}
+
+/// `indicator_span` along a track leaving `before` and `after` points clear.
+pub fn indicator_span_within(
+    viewport: bsh.geometry.Points,
+    total: bsh.geometry.Points,
+    offset: bsh.geometry.Points,
+    before: bsh.geometry.Points,
+    after: bsh.geometry.Points,
+) -> Option<(bsh.geometry.Points, bsh.geometry.Points)> {
+    match span(viewport.value, total.value, offset.value, before.value, after.value) {
+        .Some((start, len)) => .Some((bsh.geometry.Points.new(start), bsh.geometry.Points.new(len)))
+        .None => .None
+    }
+}
+
+priv fn span(viewport: f32, total: f32, offset: f32, before: f32, after: f32) -> Option<(f32, f32)> {
+    let min_length: f32 = 32.0
+    let before_v = std.f32.max(before, 0.0)
+    let after_v = std.f32.max(after, 0.0)
+    let room = viewport - before_v - after_v
+    if total <= viewport + 0.5 || room <= 4.0 * INDICATOR_MARGIN {
+        return .None
+    }
+    let track = room - 2.0 * INDICATOR_MARGIN
+    let max = total - viewport
+    let over = if offset < 0.0 {
+        -offset
+    } else {
+        std.f32.max(offset - max, 0.0)
+    }
+    let len = std.f32.min(std.f32.max(track * viewport / total - over, min_length), track)
+    let t = std.f32.clamp(offset / max, 0.0, 1.0)
+    .Some((before_v + INDICATOR_MARGIN + (track - len) * t, len))
+}
+
+/// How strongly the content fades at an edge with a fade `length` long,
+/// `beyond` points of content lying past that edge.
+pub fn fading_edge_strength(length: bsh.geometry.Points, beyond: bsh.geometry.Points) -> f32 {
+    if length.value <= 0.0 {
+        return 0.0
+    }
+    std.f32.clamp(beyond.value / length.value, 0.0, 1.0)
+}
+
+/// The fade at one end of a scroll view's axis.
+@derive(Copy, Eq, Show, std.Default)
+pub struct EdgeFade {
+    /// How far in from the edge the content reaches full opacity.
+    pub length: bsh.geometry.Points = bsh.geometry.Points.ZERO
+    /// How strong the fade is (0: none, 1: clear at the edge).
+    pub strength: f32 = 0.0
+}
+
+/// The content's opacity at the edge itself.
+pub fn EdgeFade.edge_opacity(f: EdgeFade) -> f32 {
+    1.0 - f.strength
+}
+
+/// Whether it draws anything.
+pub fn EdgeFade.is_visible(f: EdgeFade) -> bool {
+    f.length.value > 0.0 && f.strength > 0.0
+}
+
+/// The fades at the start and end of a scroll view's axis.
+pub fn fading_edges(
+    fade: FadingEdge,
+    viewport: bsh.geometry.Points,
+    total: bsh.geometry.Points,
+    offset: bsh.geometry.Points,
+) -> (EdgeFade, EdgeFade) {
+    let half = bsh.geometry.Points.new(std.f32.max(viewport.value / 2.0, 0.0))
+    let max = std.f32.max(total.value - viewport.value, 0.0)
+    let before = bsh.geometry.Points.new(std.f32.clamp(offset.value, 0.0, max))
+    let after = bsh.geometry.Points.new(std.f32.clamp(max - offset.value, 0.0, max))
+    let top_len = std.f32.min(std.f32.max(fade.start.value, 0.0), half.value)
+    let bottom_len = std.f32.min(std.f32.max(fade.end.value, 0.0), half.value)
+    let top = bsh.geometry.Points.new(top_len)
+    let bottom = bsh.geometry.Points.new(bottom_len)
+    (
+        EdgeFade { length: top, strength: fading_edge_strength(top, before) },
+        EdgeFade { length: bottom, strength: fading_edge_strength(bottom, after) },
+    )
+}
+
+/// Where along its `travel` the thumb of a view scrolled to `offset` of
+/// `range` is.
+pub fn thumb_place(offset: bsh.geometry.Points, range: bsh.geometry.Points, travel: bsh.geometry.Points) -> bsh.geometry.Points {
+    if range.value > 0.0 {
+        bsh.geometry.Points.new(std.f32.clamp(offset.value / range.value, 0.0, 1.0) * travel.value)
+    } else {
+        bsh.geometry.Points.ZERO
+    }
+}
+
+/// How far the offset moves when the thumb moves by `d`.
+pub fn thumb_scroll(d: bsh.geometry.Points, range: bsh.geometry.Points, travel: bsh.geometry.Points) -> bsh.geometry.Points {
+    if travel.value > 0.0 {
+        bsh.geometry.Points.new(d.value * range.value / travel.value)
+    } else {
+        bsh.geometry.Points.ZERO
+    }
+}
+
+/// The visible part's right and bottom edges in a view of `size`.
+pub fn visible_edges(size: bsh.geometry.Size, visible: bsh.geometry.Bounds) -> Option<(bsh.geometry.Points, bsh.geometry.Points)> {
+    let left = std.f32.max(visible.origin.x, 0.0)
+    let top = std.f32.max(visible.origin.y, 0.0)
+    let right = std.f32.min(visible.origin.x + visible.size.width, size.width)
+    let bottom = std.f32.min(visible.origin.y + visible.size.height, size.height)
+    if right > left && bottom > top {
+        .Some((bsh.geometry.Points.new(right), bsh.geometry.Points.new(bottom)))
+    } else {
+        .None
+    }
+}
+
+/// Additional shift that moves a pinned built-in scroll bar to the visible
+/// part's bottom (`horizontal`) or right edge.
+pub fn visible_bar_shift(size: bsh.geometry.Size, visible: bsh.geometry.Bounds, horizontal: bool) -> Offset {
+    match visible_edges(size, visible) {
+        .None => Offset {}
+        .Some((right, bottom)) => {
+            if horizontal {
+                Offset { x: bsh.geometry.Points.ZERO, y: bsh.geometry.Points.new(bottom.value - size.height) }
+            } else {
+                Offset { x: bsh.geometry.Points.new(right.value - size.width), y: bsh.geometry.Points.ZERO }
+            }
+        }
+    }
+}
+
+/// A gesture or animation in flight moves along by `d`, so it continues from
+/// the content it was on.
+priv fn shifted(phase: Phase, d: Offset) -> Phase {
+    match phase {
+        .Drag { start, moved } => Phase.Drag { start: start.add(d), moved: moved }
+        .Animate { from_pos, to_pos, start, duration, momentum, send_end } => Phase.Animate {
+            from_pos: from_pos.add(d)
+            to_pos: to_pos.add(d)
+            start: start
+            duration: duration
+            momentum: momentum
+            send_end: send_end
+        }
+        .Wheel { last, total, gesture, raw, glide } => Phase.Wheel {
+            last: last
+            total: total
+            gesture: gesture
+            raw: raw.add(d)
+            glide: glide.shifted(d)
+        }
+        other => other
+    }
+}
+
+/// Angle of the refresh spinner `elapsed` ms after it started.
+pub fn spin_angle(elapsed: f64) -> bsh.geometry.Radians {
+    let frac = std.f64.rem_euclid(std.f64.max(elapsed, 0.0), 1000.0) / 1000.0
+    bsh.geometry.Radians.new(frac.to_f32() * 2.0 * std.f32.PI)
+}
+
+/// The spokes of the refresh spinner: `(rotation, opacity)` from the first
+/// spoke. A spoke is drawn pointing up from the spinner's center.
+pub fn spokes(progress: bsh.geometry.Percentage, spin: bsh.geometry.Radians) -> Vec<(bsh.geometry.Radians, f32)> {
+    let count: u64 = 8
+    let shown = std.num.min(std.f32.ceil(progress.value * 8.0).to_u64(), count)
+    let step = 2.0 * std.f32.PI / 8.0
+    let lead = (spin.value / step).to_u64() % count
+    let out: Vec<(bsh.geometry.Radians, f32)> = []
+    let i: u64 = 0
+    while i < shown {
+        let fade = if progress.value < 1.0 {
+            0.8
+        } else {
+            1.0 - ((lead + count - i) % count).to_f32() / 8.0 * 0.85
+        }
+        out.push((bsh.geometry.Radians.new(i.to_f32() * step), fade))
+        i += 1
+    }
+    out
+}
+
+@derive(Copy, Eq, Ord)
+priv struct ReadingKey {
+    k0: i32
+    k1: i32
+    index: u64
+}
+
+/// Orders a view's children as they are on screen, stable along `axis` then
+/// across it.
+pub fn reading_order<T>(axis: Axis, mut children: Vec<T>, origin: (T) -> bsh.geometry.Point) {
+    let n = children.len()
+    if n < 2 {
+        return
+    }
+    let entries: Vec<ReadingKey> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let at = origin(children[i])
+        let (k0, k1) = if axis is .Horizontal {
+            (total_order_key(at.x), total_order_key(at.y))
+        } else {
+            (total_order_key(at.y), total_order_key(at.x))
+        }
+        entries.push(ReadingKey { k0: k0, k1: k1, index: i })
+        i += 1
+    }
+    entries.sort_unstable()
+    let at_pos: Vec<u64> = Vec.with_capacity(n)
+    let pos_of: Vec<u64> = Vec.with_capacity(n)
+    i = 0
+    while i < n {
+        at_pos.push(i)
+        pos_of.push(i)
+        i += 1
+    }
+    i = 0
+    while i < n {
+        let wanted = entries[i].index
+        let from = pos_of[wanted]
+        if from != i {
+            let displaced = at_pos[i]
+            children.swap(i, from)
+            at_pos[i] = wanted
+            at_pos[from] = displaced
+            pos_of[wanted] = i
+            pos_of[displaced] = from
+        }
+        i += 1
+    }
+}
+
+/// Total order key over `f32`, as Rust's `total_cmp` (NaN ordered by bits).
+priv fn total_order_key(v: f32) -> i32 {
+    let bits: i32 = v.to_bits().to_i32()
+    let sign: u32 = (bits >> 31i32).to_u32()
+    bits ^ (sign >> 1u32).to_i32()
+}
+
+/// Total order over `f32`, as Rust's `total_cmp` (NaN ordered by bits).
+priv fn total_cmp_f32(a: f32, b: f32) -> std.Ordering {
+    let left = total_order_key(a)
+    let right = total_order_key(b)
+    if left < right {
+        .Less
+    } else if left > right {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+// ScrollState accessors and geometry.
+
+/// The largest offsets in a view of `size`.
+pub fn ScrollState.max(s: ScrollState, size: bsh.geometry.Size) -> Offset {
+    let (x, y) = s.max_f(size)
+    Offset { x: bsh.geometry.Points.new(x), y: bsh.geometry.Points.new(y) }
+}
+
+priv fn ScrollState.max_f(s: ScrollState, size: bsh.geometry.Size) -> (f32, f32) {
+    let inset = s.behavior.content_inset
+    let z = s.zoom
+    (
+        std.f32.max(
+            s.content.width * z + inset.left.value + inset.right.value - size.width,
+            0.0,
+        ),
+        std.f32.max(
+            s.content.height * z + inset.top.value + inset.bottom.value - size.height,
+            0.0,
+        ),
+    )
+}
+
+/// The offset children are drawn at: the scroll offset less the content inset.
+pub fn ScrollState.origin(s: ScrollState) -> Offset {
+    let inset = s.behavior.content_inset
+    Offset {
+        x: bsh.geometry.Points.new(s.x.value - inset.left.value),
+        y: bsh.geometry.Points.new(s.y.value - inset.top.value),
+    }
+}
+
+/// Whether the content zooms: props ask for it and the backend draws it.
+pub fn ScrollState.zooms(s: ScrollState) -> bool {
+    s.can_zoom && s.behavior.zooms()
+}
+
+/// The room before zoomed content smaller than the viewport in a view of
+/// `size`, which a zoomable view with `centerContent` centers it in.
+pub fn ScrollState.centered(s: ScrollState, size: bsh.geometry.Size) -> Offset {
+    if !s.zooms() || !s.behavior.center_content {
+        return Offset {}
+    }
+    let inset = s.behavior.content_inset
+    let free_x = std.f32.max(
+        (size.width - inset.left.value - inset.right.value - s.content.width * s.zoom) / 2.0,
+        0.0,
+    )
+    let free_y = std.f32.max(
+        (size.height - inset.top.value - inset.bottom.value - s.content.height * s.zoom) / 2.0,
+        0.0,
+    )
+    Offset {
+        x: bsh.geometry.Points.new(free_x),
+        y: bsh.geometry.Points.new(free_y),
+    }
+}
+
+/// Where a point of the content (unzoomed) shows in the viewport of `size`.
+pub fn ScrollState.to_viewport(s: ScrollState, size: bsh.geometry.Size, content: Offset) -> Offset {
+    let o = s.origin()
+    let room = s.centered(size)
+    Offset {
+        x: bsh.geometry.Points.new(content.x.value * s.zoom - o.x.value + room.x.value),
+        y: bsh.geometry.Points.new(content.y.value * s.zoom - o.y.value + room.y.value),
+    }
+}
+
+/// The content point (unzoomed) at point `at` of the viewport of `size`.
+pub fn ScrollState.to_content(s: ScrollState, size: bsh.geometry.Size, at: Offset) -> Offset {
+    let o = s.origin()
+    let room = s.centered(size)
+    Offset {
+        x: bsh.geometry.Points.new((at.x.value + o.x.value - room.x.value) / s.zoom),
+        y: bsh.geometry.Points.new((at.y.value + o.y.value - room.y.value) / s.zoom),
+    }
+}
+
+/// The offset along the main axis.
+pub fn ScrollState.offset(s: ScrollState) -> bsh.geometry.Points {
+    if s.horizontal { s.x } else { s.y }
+}
+
+/// The offset along both axes.
+pub fn ScrollState.pos(s: ScrollState) -> Offset {
+    Offset { x: s.x, y: s.y }
+}
+
+/// The rest limits along both axes.
+pub fn ScrollState.range(s: ScrollState, size: bsh.geometry.Size) -> (Offset, Offset) {
+    let limits = s.limits(size)
+    let (min, max) = limits
+    if s.zooms() {
+        let (mx, my) = s.max_f(size)
+        let top = if s.horizontal { 0.0 } else { min }
+        (
+            Offset { x: bsh.geometry.Points.ZERO, y: bsh.geometry.Points.new(top) },
+            Offset { x: bsh.geometry.Points.new(mx), y: bsh.geometry.Points.new(my) },
+        )
+    } else {
+        let (mx, my) = s.max_f(size)
+        (
+            Offset {}.with(s.horizontal, bsh.geometry.Points.new(min)),
+            Offset { x: bsh.geometry.Points.new(mx), y: bsh.geometry.Points.new(my) }.with(s.horizontal, bsh.geometry.Points.new(max)),
+        )
+    }
+}
+
+/// The content point (unzoomed) at `at`.
+priv fn ScrollState.content_at(s: ScrollState, size: bsh.geometry.Size, at: Offset) -> Offset {
+    s.to_content(size, at)
+}
+
+/// The offset that shows content point `c` at viewport point `at` at the
+/// current zoom, within limits.
+priv fn ScrollState.showing(s: ScrollState, size: bsh.geometry.Size, c: Offset, at: Offset) -> Offset {
+    let inset = s.behavior.content_inset
+    let room = s.centered(size)
+    let range = s.range(size)
+    Offset {
+        x: bsh.geometry.Points.new(c.x.value * s.zoom + room.x.value - at.x.value + inset.left.value),
+        y: bsh.geometry.Points.new(c.y.value * s.zoom + room.y.value - at.y.value + inset.top.value),
+    }.clamp(range.0, range.1)
+}
+
+/// Where the offset is headed: the end of a running animated scroll, else
+/// the offset.
+pub fn ScrollState.headed(s: ScrollState) -> Offset {
+    match s.live.phase {
+        .Animate { to_pos, .. } => to_pos
+        _ => s.pos()
+    }
+}
+
+/// `headed` along the main axis.
+pub fn ScrollState.goal(s: ScrollState) -> bsh.geometry.Points {
+    s.headed().along(s.horizontal)
+}
+
+/// The viewport's length along the main axis in a view of `size`.
+priv fn ScrollState.viewport(s: ScrollState, size: bsh.geometry.Size) -> bsh.geometry.Points {
+    if s.horizontal { bsh.geometry.Points.new(size.width) } else { bsh.geometry.Points.new(size.height) }
+}
+
+/// The leading content inset along the main axis.
+priv fn ScrollState.lead(s: ScrollState) -> bsh.geometry.Points {
+    if s.horizontal { s.behavior.content_inset.left } else { s.behavior.content_inset.top }
+}
+
+/// The rest limits along the main axis (negative top while refreshing).
+pub fn ScrollState.limits(s: ScrollState, size: bsh.geometry.Size) -> (f32, f32) {
+    let (mx, my) = s.max_f(size)
+    let min = if !s.horizontal && s.live.refreshing {
+        -s.behavior.refresh_inset().value
+    } else {
+        0.0
+    }
+    (min, if s.horizontal { mx } else { my })
+}
+
+/// The offset reported to the engine and in events: UIKit's `contentOffset`.
+pub fn ScrollState.reported(s: ScrollState, size: bsh.geometry.Size) -> Offset {
+    let (mx, my) = s.max_f(size)
+    let inset = s.behavior.content_inset
+    Offset {
+        x: bsh.geometry.Points.new(std.f32.clamp(s.x.value, 0.0, mx) - inset.left.value),
+        y: bsh.geometry.Points.new(std.f32.clamp(s.y.value, 0.0, my) - inset.top.value),
+    }
+}
+
+/// Whether the user can scroll the view of `size` by `delta`.
+pub fn ScrollState.can_scroll(s: ScrollState, size: bsh.geometry.Size, delta: Offset) -> bool {
+    let (dx, dy) = (delta.x.value, delta.y.value)
+    if !s.behavior.enabled {
+        return false
+    }
+    if s.zooms() {
+        let (min, max) = s.range(size)
+        let p = s.pos()
+        let can_x = (dx > 0.0 && p.x.value < max.x.value - 0.5)
+            || (dx < 0.0 && p.x.value > min.x.value + 0.5)
+        let can_y = (dy > 0.0 && p.y.value < max.y.value - 0.5)
+            || (dy < 0.0 && p.y.value > min.y.value + 0.5)
+        return can_x || can_y
+    }
+    let (min, max) = s.limits(size)
+    if max <= min {
+        return false
+    }
+    let d = if s.horizontal {
+        let base = if dx != 0.0 { dx } else { dy }
+        if s.mirrored && dx != 0.0 { -base } else { base }
+    } else {
+        dy
+    }
+    let pos = s.offset().value
+    (d > 0.0 && pos < max - 0.5) || (d < 0.0 && pos > min + 0.5)
+}
+
+/// The indicator's rectangle in a view of `size` and how far it can travel.
+pub fn ScrollState.thumb(s: ScrollState, size: bsh.geometry.Size) -> Option<(bsh.geometry.Bounds, bsh.geometry.Points)> {
+    s.thumb_within(size, bsh.geometry.Bounds { origin: bsh.geometry.Point.zero(), size: size })
+}
+
+/// `thumb` in a view of `size` of which `visible` is in sight.
+pub fn ScrollState.thumb_within(
+    s: ScrollState,
+    size: bsh.geometry.Size,
+    visible: bsh.geometry.Bounds,
+) -> Option<(bsh.geometry.Bounds, bsh.geometry.Points)> {
+    match s.thumb_f(size, visible) {
+        .Some((rect, travel)) => .Some((rect, bsh.geometry.Points.new(travel)))
+        .None => .None
+    }
+}
+
+priv fn ScrollState.thumb_f(s: ScrollState, size: bsh.geometry.Size, visible: bsh.geometry.Bounds) -> Option<(bsh.geometry.Bounds, f32)> {
+    let edge: f32 = 2.0
+    if s.zooms() {
+        return .None
+    }
+    let thick = INDICATOR_THICK.value
+    let (w, h) = (size.width, size.height)
+    let (right_p, bottom_p) = match visible_edges(size, visible) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let (right, bottom) = (right_p.value, bottom_p.value)
+    let inset = s.behavior.content_inset
+    let bar = s.behavior.scrollbar_inset
+    let bar_l = std.f32.max(bar.left.value, 0.0)
+    let bar_r = std.f32.max(bar.right.value, 0.0)
+    let bar_t = std.f32.max(bar.top.value, 0.0)
+    let bar_b = std.f32.max(bar.bottom.value, 0.0)
+    let dim: f32 = 0.0
+    let total: f32 = 0.0
+    let offset: f32 = 0.0
+    let before: f32 = 0.0
+    let after: f32 = 0.0
+    if s.horizontal {
+        dim = w
+        total = s.content.width + inset.left.value + inset.right.value
+        offset = s.x.value
+        if s.mirrored {
+            before = bar_r
+            after = bar_l
+        } else {
+            before = bar_l
+            after = bar_r
+        }
+    } else {
+        dim = h
+        total = s.content.height + inset.top.value + inset.bottom.value
+        offset = s.y.value
+        before = bar_t
+        after = bar_b
+    }
+    let (start, len) = match span(dim, total, offset, before, after) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let rw: f32 = 0.0
+    let rh: f32 = 0.0
+    if s.horizontal {
+        if s.mirrored { x = w - start - len } else { x = start }
+        y = bottom - bar_b - thick - edge
+        rw = len
+        rh = thick
+    } else {
+        x = right - bar_r - thick - edge
+        y = start
+        rw = thick
+        rh = len
+    }
+    let rect = bsh.geometry.Bounds {
+        origin: bsh.geometry.point(x, y),
+        size: bsh.geometry.size(rw, rh),
+    }
+    .Some((rect, dim - before - after - 2.0 * INDICATOR_MARGIN - len))
+}
+
+/// Whether a mouse press `at` grabs the indicator.
+pub fn ScrollState.grabs_thumb(s: ScrollState, size: bsh.geometry.Size, at: bsh.geometry.Point) -> bool {
+    s.grabs_thumb_within(size, bsh.geometry.Bounds { origin: bsh.geometry.Point.zero(), size: size }, at)
+}
+
+/// `grabs_thumb` with the indicator placed as `thumb_within` places it.
+pub fn ScrollState.grabs_thumb_within(
+    s: ScrollState,
+    size: bsh.geometry.Size,
+    visible: bsh.geometry.Bounds,
+    at: bsh.geometry.Point,
+) -> bool {
+    if !s.indicator || !s.behavior.enabled {
+        return false
+    }
+    let rect = match s.thumb_f(size, visible) {
+        .Some((r, _)) => r
+        .None => return false
+    }
+    let (right_p, bottom_p) = match visible_edges(size, visible) {
+        .Some(v) => v
+        .None => return false
+    }
+    let bar = s.behavior.scrollbar_inset
+    let bar_r = std.f32.max(bar.right.value, 0.0)
+    let bar_b = std.f32.max(bar.bottom.value, 0.0)
+    let along: f32 = 0.0
+    let across: f32 = 0.0
+    let start: f32 = 0.0
+    let len: f32 = 0.0
+    let edge: f32 = 0.0
+    if s.horizontal {
+        along = at.x
+        across = at.y
+        start = rect.origin.x
+        len = rect.size.width
+        edge = bottom_p.value - bar_b
+    } else {
+        along = at.y
+        across = at.x
+        start = rect.origin.y
+        len = rect.size.height
+        edge = right_p.value - bar_r
+    }
+    across >= edge - THUMB_GRAB && across <= edge
+        && along >= start - THUMB_SLOP && along <= start + len + THUMB_SLOP
+}
+
+/// True when the indicator may draw something.
+pub fn ScrollState.indicates(s: ScrollState) -> bool {
+    (s.indicator && s.live.alpha > 0.0) || s.y.value < 0.0
+}
+
+/// The refresh spinner's center in a view `width` wide and its progress,
+/// when it shows.
+pub fn ScrollState.spinner(
+    s: ScrollState,
+    width: bsh.geometry.Points,
+    refresh: bool,
+) -> Option<(Offset, bsh.geometry.Percentage)> {
+    let y = s.y.value
+    let active = s.live.refreshing || s.live.dismissing
+    if s.horizontal || y >= 0.0 || s.behavior.refresh_indicator.is_some() || !(active || refresh) {
+        return .None
+    }
+    let progress = if active {
+        1.0
+    } else {
+        std.f32.min(-y / s.behavior.refresh_threshold().value, 1.0)
+    }
+    let cy = s.behavior.content_inset.top.value - y - s.behavior.refresh_inset().value / 2.0
+    .Some((
+        Offset { x: bsh.geometry.Points.new(width.value / 2.0), y: bsh.geometry.Points.new(cy) },
+        bsh.geometry.Percentage.new(progress),
+    ))
+}
+
+/// Opacity (`0..=1`) of the refresh spinner.
+pub fn ScrollState.spinner_opacity(s: ScrollState) -> f32 {
+    if s.live.dismissing {
+        let inset = s.behavior.refresh_inset().value
+        if inset > 0.0 {
+            std.f32.clamp(-s.y.value / inset, 0.0, 1.0)
+        } else {
+            0.0
+        }
+    } else {
+        1.0
+    }
+}
+
+/// Each sticky cell with how far it moves at the offset.
+pub fn ScrollState.sticky_shifts(s: ScrollState) -> Vec<(u32, Offset)> {
+    s.sticky_shifts_with({ _ => 0.0 })
+}
+
+/// `sticky_shifts` with each cell's animated offset valued by `value`.
+pub fn ScrollState.sticky_shifts_with(
+    s: ScrollState,
+    value: (u32) -> f32,
+) -> Vec<(u32, Offset)> {
+    let origin = s.origin()
+    let horizontal = s.horizontal
+    let out: Vec<(u32, Offset)> = []
+    for c in s.sticky {
+        let extra = match c.offset {
+            .Some(id) => value(id)
+            .None => 0.0
+        }
+        out.push((c.cell, c.shift(origin, horizontal, bsh.geometry.Points.new(extra))))
+    }
+    out
+}
+
+// Host event emission and movement.
+
+priv fn ScrollHost.emit(mut h: ScrollHost, kind: ScrollEventKind) {
+    if kind == ScrollEventKind.ScrollEnd {
+        h.settle_out()
+    }
+    if !h.listens {
+        return
+    }
+    h.report_pending()
+    let offset = h.state.reported(h.size)
+    h.record_event(kind, .Some(offset))
+}
+
+priv fn ScrollHost.interrupt(mut h: ScrollHost) {
+    let ended: Option<ScrollEventKind> = match h.state.live.phase {
+        .Glide { .. } => .Some(ScrollEventKind.MomentumEnd)
+        .Animate { momentum: true, .. } => .Some(ScrollEventKind.MomentumEnd)
+        .Drag { .. } => .Some(ScrollEventKind.ScrollDragEnd)
+        .Thumb { .. } => .Some(ScrollEventKind.ScrollDragEnd)
+        .Wheel { gesture: true, .. } => .Some(ScrollEventKind.ScrollDragEnd)
+        _ => .None
+    }
+    h.state.live.phase = Phase.Idle
+    match ended {
+        .Some(kind) => h.emit(kind)
+        .None => {}
+    }
+}
+
+priv fn ScrollHost.moved_to(mut h: ScrollHost, to: Offset) {
+    let rezoomed = h.state.live.rezoomed
+    h.state.live.rezoomed = false
+    if h.state.pos() == to && !rezoomed {
+        return
+    }
+    let pulled_flag = !h.state.horizontal && (h.state.y.value < 0.0 || to.y.value < 0.0)
+    let pulled_distance = bsh.geometry.Points.new(std.f32.max(-to.y.value, 0.0))
+    h.state.x = to.x
+    h.state.y = to.y
+    if !h.state.horizontal && to.y.value >= 0.0 {
+        h.state.live.dismissing = false
+        if !h.state.live.refreshing {
+            h.state.live.spin_start = .None
+            h.state.live.spin = bsh.geometry.Radians.ZERO
+        }
+    }
+    if h.state.indicator {
+        h.state.live.shown = h.clock
+        h.state.live.alpha = 1.0
+        h.state.live.dark = h.dark
+    }
+    h.state.live.report = true
+    let offset = h.state.reported(h.size)
+    h.moved_out(offset)
+    if pulled_flag {
+        h.pulled_out(pulled_distance)
+    }
+    if h.attached {
+        h.ensure_ticking()
+    } else {
+        h.report_pending()
+    }
+}
+
+priv fn ScrollHost.moved_along(mut h: ScrollHost, pos: bsh.geometry.Points) {
+    let to = h.state.pos().with(h.state.horizontal, pos)
+    h.moved_to(to)
+}
+
+priv fn ScrollHost.report_pending(mut h: ScrollHost) {
+    if !h.state.live.report {
+        return
+    }
+    h.state.live.report = false
+    let known = h.state.zooms() || h.state.live.reported_zoom != 0.0
+    let zoom_changed = known && h.state.zoom != h.state.live.reported_zoom
+    let zoom_out: Option<f32> = .None
+    if zoom_changed {
+        h.state.live.reported_zoom = h.state.zoom
+        zoom_out = .Some(h.state.zoom)
+    }
+    let offset = h.state.reported(h.size)
+    let applied = h.state.applied
+    match zoom_out {
+        .Some(scale) => h.record_zoom(scale)
+        .None => {}
+    }
+    h.record_scroll(offset, applied)
+}
+
+priv fn ScrollHost.ensure_ticking(mut h: ScrollHost) {
+    if !h.state.live.ticking {
+        h.state.live.ticking = true
+        h.start_ticking_out()
+    }
+}
+
+priv fn ScrollHost.animate_to(
+    mut h: ScrollHost,
+    to: Offset,
+    duration: f64,
+    momentum: bool,
+    send_end: bool,
+) {
+    let from = h.state.pos()
+    let range = h.state.range(h.size)
+    let to_c = to.clamp(range.0, range.1)
+    if from.distance(to_c) < 0.5 || duration <= 0.0 {
+        h.state.live.phase = Phase.Idle
+        h.moved_to(to_c)
+        if momentum {
+            h.emit(ScrollEventKind.MomentumEnd)
+        }
+        if send_end {
+            h.emit(ScrollEventKind.ScrollEnd)
+        }
+        return
+    }
+    h.state.live.phase = Phase.Animate {
+        from_pos: from
+        to_pos: to_c
+        start: h.clock
+        duration: duration
+        momentum: momentum
+        send_end: send_end
+    }
+    h.ensure_ticking()
+}
+
+priv fn ScrollHost.animate_along(
+    mut h: ScrollHost,
+    to: bsh.geometry.Points,
+    duration: f64,
+    momentum: bool,
+    send_end: bool,
+) {
+    let target = h.state.pos().with(h.state.horizontal, to)
+    h.animate_to(target, duration, momentum, send_end)
+}
+
+priv fn ScrollHost.release(mut h: ScrollHost, v: Offset, snap_velocity: f32) {
+    let range = h.state.range(h.size)
+    let pos = h.state.pos()
+    let horizontal = h.state.horizontal
+    let main = v.along(horizontal).value
+    let lead = h.state.lead().value
+    let dim = h.state.viewport(h.size).value
+    let snap_v = if snap_velocity == 0.0 { main } else { snap_velocity }
+    let max = range.1.along(horizontal).value
+    let r = rate(h.state.behavior)
+    let current_offset = h.state.offset().value
+    let projected_v = projected(bsh.geometry.Points.new(current_offset), main, r).value - lead
+    let snap = h.state.behavior.snap_target(
+        bsh.geometry.Points.new(current_offset - lead),
+        bsh.geometry.Points.new(projected_v),
+        snap_v,
+        bsh.geometry.Points.new(dim),
+        bsh.geometry.Points.new(max + dim - lead),
+    )
+    let target: Option<(Offset, f32)> = if h.state.zooms() {
+        .None
+    } else {
+        match snap {
+            .Some(t) => {
+                .Some((
+                    pos.with(horizontal, bsh.geometry.Points.new(t.value + lead)),
+                    t.value + lead - current_offset,
+                ))
+            }
+            .None => .None
+        }
+    }
+    let past_bounds = release_past(pos.x.value, range.0.x.value, range.1.x.value)
+        || release_past(pos.y.value, range.0.y.value, range.1.y.value)
+        || (range.0.y.value == 0.0 && pos.y.value < 0.0)
+    if past_bounds {
+        h.animate_to(pos.clamp(range.0, range.1), ANIMATION, false, true)
+    } else {
+        match target {
+            .Some((target_pos, distance)) => {
+                let duration = snap_duration(bsh.geometry.Points.new(distance), main)
+                if duration > 0.0 {
+                    h.emit(ScrollEventKind.MomentumStart)
+                }
+                h.animate_to(target_pos, duration, duration > 0.0, true)
+            }
+            .None => {
+                let speed = std.f32.max(std.f32.abs(v.x.value), std.f32.abs(v.y.value))
+                let has_room = release_room(v.x.value, pos.x.value, range.0.x.value, range.1.x.value)
+                    || release_room(v.y.value, pos.y.value, range.0.y.value, range.1.y.value)
+                if speed > MIN_GLIDE && has_room {
+                    h.state.live.phase = Phase.Glide { velocity: v, last: h.clock }
+                    h.emit(ScrollEventKind.MomentumStart)
+                    h.ensure_ticking()
+                } else {
+                    h.state.live.phase = Phase.Idle
+                    h.emit(ScrollEventKind.ScrollEnd)
+                }
+            }
+        }
+    }
+}
+
+// Core scroll operations.
+
+/// `ScrollConfig`: axis, indicator and mirroring.
+pub fn ScrollHost.config(
+    mut h: ScrollHost,
+    horizontal: bool,
+    indicator: bool,
+    replaced: bool,
+    mirrored: bool,
+) {
+    let axis_changed = h.state.horizontal != horizontal
+    h.state.horizontal = horizontal
+    if axis_changed {
+        h.state.live.phase = Phase.Idle
+    }
+    h.state.indicator = indicator && !replaced
+    if !indicator {
+        h.state.live.alpha = 0.0
+    }
+    let mirrored_now = mirrored && horizontal
+    let mirrored_changed = h.state.mirrored != mirrored_now
+    h.state.mirrored = mirrored_now
+    if mirrored_changed || axis_changed {
+        h.relayout_out()
+    }
+    if axis_changed {
+        h.resized()
+    }
+}
+
+/// `ScrollContent`: content size changed.
+pub fn ScrollHost.content(mut h: ScrollHost, content: bsh.geometry.Size) {
+    h.state.content = content
+    let zooms = h.state.zooms()
+    if zooms {
+        h.relayout_out()
+    }
+    h.resized()
+    h.redraw_out()
+}
+
+priv fn ScrollHost.past_end(h: ScrollHost) -> bool {
+    let pos = h.state.pos()
+    let range = h.state.range(h.size)
+    pos.x.value > std.f32.max(range.1.x.value, range.0.x.value) + 0.5
+        || pos.y.value > std.f32.max(range.1.y.value, range.0.y.value) + 0.5
+}
+
+/// The scroll view's frame changed size.
+pub fn ScrollHost.resized(mut h: ScrollHost) {
+    let (mx, my) = h.state.max_f(h.size)
+    let cross = if h.state.horizontal {
+        h.state.y.value < 0.0 || h.state.y.value > my
+    } else {
+        h.state.x.value < 0.0 || h.state.x.value > mx
+    }
+    let limits = h.state.limits(h.size)
+    if cross || h.state.offset().value < limits.0 || h.past_end() {
+        h.ensure_ticking()
+    }
+}
+
+/// `ScrollBy`: moves the visible content along; not clamped.
+pub fn ScrollHost.scroll_by(mut h: ScrollHost, delta: Offset) {
+    h.state.applied = h.state.applied.wrapping_add(1)
+    let d = if h.state.zooms() {
+        delta
+    } else {
+        Offset {}.with(
+            h.state.horizontal,
+            if h.state.horizontal { delta.x } else { delta.y },
+        )
+    }
+    h.state.live.phase = shifted(h.state.live.phase, d)
+    h.state.live.report = true
+    let pos = h.state.pos()
+    if !d.is_zero() {
+        h.moved_to(pos.add(d))
+    }
+    h.report_pending()
+}
+
+/// `ScrollBehavior`: props changed.
+pub fn ScrollHost.behavior(mut h: ScrollHost, behavior: ScrollBehavior) {
+    let inset = h.state.behavior.content_inset != behavior.content_inset
+        || (h.state.can_zoom
+            && (h.state.behavior.zooms() != behavior.zooms()
+                || h.state.behavior.center_content != behavior.center_content))
+    let refresh = h.state.behavior.refresh_indicator != behavior.refresh_indicator
+    h.state.behavior = behavior.clone()
+    let zoom_now = if h.state.zooms() {
+        limit_zoom(h.state.behavior, h.state.zoom, false)
+    } else {
+        1.0
+    }
+    let input_phase = match h.state.live.phase {
+        .Drag { .. } | .Thumb { .. } | .Wheel { .. } => true
+        _ => false
+    }
+    let stopped = !h.state.behavior.enabled && input_phase
+    let held: Option<bsh.geometry.Points> = if refresh
+        && !h.state.horizontal
+        && h.state.live.refreshing
+        && h.state.offset().value < 0.0
+        && !(h.state.live.phase is .Drag { .. })
+    {
+        .Some(h.state.behavior.refresh_inset())
+    } else {
+        .None
+    }
+    let zoom_changed: Option<f32> = if zoom_now != h.state.zoom { .Some(zoom_now) } else { .None }
+    match zoom_changed {
+        .Some(z) => h.zoom_to(z, .None, false)
+        .None => {}
+    }
+    if inset {
+        h.relayout_out()
+        h.resized()
+    }
+    if refresh {
+        h.redraw_out()
+    }
+    if stopped {
+        h.end_input()
+    } else {
+        match held {
+            .Some(room) => {
+                h.interrupt()
+                h.animate_along(bsh.geometry.Points.new(-room.value), ANIMATION, false, false)
+            }
+            .None => {}
+        }
+    }
+}
+
+/// `Refreshing`: shows or hides the refresh spinner.
+pub fn ScrollHost.refreshing(mut h: ScrollHost, refreshing: bool) {
+    if h.state.horizontal || h.state.live.refreshing == refreshing {
+        return
+    }
+    h.state.live.refreshing = refreshing
+    if refreshing {
+        h.state.live.dismissing = false
+    } else if h.state.offset().value < 0.0 {
+        h.state.live.dismissing = true
+    } else {
+        h.state.live.dismissing = false
+        h.state.live.spin_start = .None
+        h.state.live.spin = bsh.geometry.Radians.ZERO
+    }
+    let pos = h.state.offset().value
+    let dragging = h.state.live.phase is .Drag { .. }
+    let inset = h.state.behavior.refresh_inset().value
+    h.redraw_out()
+    if dragging {
+        return
+    }
+    if refreshing && pos <= 0.5 {
+        h.interrupt()
+        h.animate_along(bsh.geometry.Points.new(-inset), ANIMATION, false, false)
+    } else if !refreshing && pos < 0.0 {
+        h.interrupt()
+        h.animate_along(bsh.geometry.Points.ZERO, ANIMATION, false, false)
+    }
+}
+
+/// `scrollTo`, `scrollToEnd` and `zoomTo`.
+pub fn ScrollHost.command(mut h: ScrollHost, command: ScrollCommand) {
+    match command {
+        .ZoomTo { scale, center, animated } => {
+            h.zoom_to(scale, center, animated)
+            return
+        }
+        _ => {}
+    }
+    let range = h.state.range(h.size)
+    let inset = h.state.behavior.content_inset
+    let maybe_target: Option<Offset> = .None
+    let animated = false
+    match command {
+        .ScrollTo { x, y, animated: a } => {
+            animated = a
+            if h.state.zooms() {
+                maybe_target = .Some(Offset {
+                    x: bsh.geometry.Points.new(x.value + inset.left.value),
+                    y: bsh.geometry.Points.new(y.value + inset.top.value),
+                })
+            } else if h.state.horizontal {
+                maybe_target = .Some(h.state.pos().with(true, bsh.geometry.Points.new(x.value + inset.left.value)))
+            } else {
+                maybe_target = .Some(h.state.pos().with(false, bsh.geometry.Points.new(y.value + inset.top.value)))
+            }
+        }
+        .ScrollToEnd { animated: a } => {
+            animated = a
+            maybe_target = .Some(
+                h.state
+                    .pos()
+                    .with(h.state.horizontal, range.1.along(h.state.horizontal)),
+            )
+        }
+        .ScrollToIndex { .. } => {
+            return
+        }
+        .ZoomTo { .. } => {}
+    }
+    let target = match maybe_target {
+        .Some(t) => t.clamp(range.0, range.1)
+        .None => return
+    }
+    h.interrupt()
+    h.state.applied = h.state.applied.wrapping_add(1)
+    h.state.live.report = true
+    if animated {
+        h.animate_to(target, ANIMATION, false, true)
+    } else {
+        let from = h.state.pos()
+        h.moved_to(target)
+        if from != target {
+            h.emit(ScrollEventKind.ScrollEnd)
+        }
+    }
+    h.report_pending()
+}
+
+// Zooming.
+
+/// `scale` within the zoom limits; past them by a rubber band while
+/// pinching (`rubber`) when `bounces_zoom`.
+priv fn limit_zoom(b: ScrollBehavior, scale: f32, rubber_mode: bool) -> f32 {
+    let (min, max) = (b.min_zoom, std.f32.max(b.max_zoom, b.min_zoom))
+    if scale > max {
+        if rubber_mode && b.bounces_zoom {
+            max * std.f32.pow(scale / max, 0.3)
+        } else {
+            max
+        }
+    } else if scale < min {
+        if rubber_mode && b.bounces_zoom {
+            min * std.f32.pow(scale / min, 0.3)
+        } else {
+            min
+        }
+    } else {
+        scale
+    }
+}
+
+/// Zooms the view to `scale` with content point `c` at viewport point `at`.
+priv fn ScrollHost.zoom_at(mut h: ScrollHost, scale: f32, c: Offset, at: Offset) {
+    if h.state.zoom != scale {
+        h.state.zoom = scale
+        h.state.live.rezoomed = true
+    }
+    let to = h.state.showing(h.size, c, at)
+    h.moved_to(to)
+}
+
+/// `zoomTo`: `scale` within limits with content point `center` in the middle
+/// of the viewport, or the point there now.
+pub fn ScrollHost.zoom_to(
+    mut h: ScrollHost,
+    scale: f32,
+    center: Option<Offset>,
+    animated: bool,
+) {
+    if !h.state.zooms() && h.state.zoom == 1.0 {
+        return
+    }
+    let to_scale = if h.state.zooms() {
+        limit_zoom(h.state.behavior, scale, false)
+    } else {
+        1.0
+    }
+    let at = Offset {
+        x: bsh.geometry.Points.new(h.size.width / 2.0),
+        y: bsh.geometry.Points.new(h.size.height / 2.0),
+    }
+    let from_scale = h.state.zoom
+    let now_c = h.state.content_at(h.size, at)
+    h.interrupt()
+    let c = match center {
+        .Some(v) => v
+        .None => now_c
+    }
+    if animated && h.attached && std.f32.abs(to_scale - from_scale) > 1e-4 {
+        h.zoom_eased(from_scale, to_scale, now_c, c, at)
+    } else {
+        h.zoom_at(to_scale, c, at)
+        h.report_pending()
+    }
+}
+
+priv fn ScrollHost.zoom_eased(
+    mut h: ScrollHost,
+    from_scale: f32,
+    to_scale: f32,
+    from_c: Offset,
+    to_c: Offset,
+    at: Offset,
+) {
+    h.state.live.phase = Phase.Zoom {
+        from_scale: from_scale
+        to_scale: to_scale
+        from_c: from_c
+        to_c: to_c
+        at: at
+        start: h.clock
+        duration: ANIMATION
+    }
+    h.ensure_ticking()
+}
+
+/// Whether a pinch over the view zooms it.
+pub fn ScrollHost.pinches(h: ScrollHost) -> bool {
+    h.state.zooms() && h.state.behavior.pinch
+}
+
+/// A pinch began: what moves stops.
+pub fn ScrollHost.pinch_begin(mut h: ScrollHost) {
+    h.interrupt()
+    h.state.live.pinch_from = h.state.zoom
+}
+
+/// The pinch is at `scale` times the zoom it began at, around `at`.
+pub fn ScrollHost.pinch(mut h: ScrollHost, scale: f32, at: Offset) {
+    let raw = h.state.live.pinch_from * scale
+    let to = limit_zoom(h.state.behavior, raw, true)
+    let c = h.state.content_at(h.size, at)
+    h.zoom_at(to, c, at)
+}
+
+/// The pinch around `at` ended: past the limits it springs back to them.
+pub fn ScrollHost.pinch_end(mut h: ScrollHost, at: Offset) {
+    let from_scale = h.state.zoom
+    let to_scale = limit_zoom(h.state.behavior, from_scale, false)
+    let c = h.state.content_at(h.size, at)
+    if std.f32.abs(to_scale - from_scale) > 1e-4 {
+        h.zoom_eased(from_scale, to_scale, c, c, at)
+    }
+}
+
+// Drags.
+
+/// A pointer went down: a running glide or snap stops where it is.
+pub fn ScrollHost.catch(mut h: ScrollHost) -> bool {
+    let moving = match h.state.live.phase {
+        .Glide { .. } => true
+        .Animate { momentum: true, .. } => true
+        _ => false
+    }
+    if moving {
+        h.interrupt()
+        h.emit(ScrollEventKind.ScrollEnd)
+    }
+    moving
+}
+
+/// A finger or pen drag starts scrolling the view.
+pub fn ScrollHost.drag_begin(mut h: ScrollHost) {
+    if !h.state.behavior.enabled {
+        return
+    }
+    h.interrupt()
+    let cleared = false
+    if !h.state.live.refreshing && h.state.live.dismissing {
+        h.state.live.dismissing = false
+        cleared = true
+    }
+    if cleared {
+        h.state.live.spin_start = .None
+        h.state.live.spin = bsh.geometry.Radians.ZERO
+        h.redraw_out()
+    }
+    let start = h.state.pos()
+    h.state.live.phase = Phase.Drag { start: start, moved: Offset {} }
+    h.emit(ScrollEventKind.ScrollDragStart)
+}
+
+/// The drag moved by `delta` since the last move.
+pub fn ScrollHost.drag_move(mut h: ScrollHost, delta: Offset) {
+    h.drag(delta.x.value, delta.y.value, false)
+}
+
+/// The drag moved by `moved` since it began.
+pub fn ScrollHost.drag_to(mut h: ScrollHost, moved: Offset) {
+    h.drag(moved.x.value, moved.y.value, true)
+}
+
+priv fn ScrollHost.drag(mut h: ScrollHost, dx: f32, dy: f32, since_begin: bool) {
+    let (start, old_moved) = match h.state.live.phase {
+        .Drag { start, moved } => (start, moved)
+        _ => return
+    }
+    let range = h.state.range(h.size)
+    let d = if h.state.zooms() {
+        Offset { x: bsh.geometry.Points.new(-dx), y: bsh.geometry.Points.new(-dy) }
+    } else if !h.state.horizontal {
+        Offset { x: bsh.geometry.Points.ZERO, y: bsh.geometry.Points.new(-dy) }
+    } else if h.state.mirrored {
+        Offset { x: bsh.geometry.Points.new(dx), y: bsh.geometry.Points.ZERO }
+    } else {
+        Offset { x: bsh.geometry.Points.new(-dx), y: bsh.geometry.Points.ZERO }
+    }
+    let moved_now = if since_begin { d } else { old_moved.add(d) }
+    let raw = start.add(moved_now)
+    let bounces = h.state.behavior.bounces
+    let pos = Offset {
+        x: bsh.geometry.Points.new(drag_position(
+            raw.x.value,
+            range.0.x.value,
+            std.f32.max(range.1.x.value, range.0.x.value),
+            h.size.width,
+            bounces,
+        )),
+        y: bsh.geometry.Points.new(drag_position(
+            raw.y.value,
+            range.0.y.value,
+            std.f32.max(range.1.y.value, range.0.y.value),
+            h.size.height,
+            bounces,
+        )),
+    }
+    h.state.live.phase = Phase.Drag { start: start, moved: moved_now }
+    h.moved_to(pos)
+}
+
+/// The drag ended with velocity `(vx, vy)` points per second.
+pub fn ScrollHost.drag_end(mut h: ScrollHost, vx: f32, vy: f32) {
+    if !(h.state.live.phase is .Drag { .. }) {
+        return
+    }
+    let listens = h.listens
+    let v = if h.state.zooms() {
+        Offset { x: bsh.geometry.Points.new(-vx / 1000.0), y: bsh.geometry.Points.new(-vy / 1000.0) }
+    } else {
+        let main = if !h.state.horizontal {
+            -vy
+        } else if h.state.mirrored {
+            vx
+        } else {
+            -vx
+        }
+        Offset {}.with(h.state.horizontal, bsh.geometry.Points.new(main / 1000.0))
+    }
+    let refresh = !h.state.horizontal
+        && !h.state.live.refreshing
+        && listens
+        && h.state.behavior.refreshes(h.state.offset())
+    h.state.live.phase = Phase.Idle
+    h.emit(ScrollEventKind.ScrollDragEnd)
+    if refresh {
+        h.state.live.refreshing = true
+        h.state.live.dismissing = false
+        h.record_event(ScrollEventKind.Refresh, .None)
+    }
+    h.release(v, 0.0)
+}
+
+// The indicator as a scroll bar.
+
+/// The mouse moved over the view: its indicator shows.
+pub fn ScrollHost.hovered(mut h: ScrollHost) {
+    let no_bar = match h.state.thumb(h.size) {
+        .None => true
+        .Some(_) => false
+    }
+    if no_bar || !h.state.indicator || !h.state.behavior.enabled {
+        return
+    }
+    h.state.live.shown = h.clock
+    if h.state.live.alpha == 1.0 {
+        return
+    }
+    h.state.live.alpha = 1.0
+    h.state.live.dark = h.dark
+    h.redraw_out()
+    h.ensure_ticking()
+}
+
+/// The mouse grabbed the view's indicator.
+pub fn ScrollHost.thumb_begin(mut h: ScrollHost) {
+    h.interrupt()
+    let travel = match h.state.thumb(h.size) {
+        .Some((_, t)) => t
+        .None => bsh.geometry.Points.ZERO
+    }
+    let limits = h.state.limits(h.size)
+    let max = limits.1
+    let start = thumb_place(h.state.offset(), bsh.geometry.Points.new(max), travel)
+    h.state.live.phase = Phase.Thumb { start: start }
+    h.state.live.shown = h.clock
+    h.state.live.alpha = 1.0
+    h.state.live.dark = h.dark
+    h.redraw_out()
+    h.emit(ScrollEventKind.ScrollDragStart)
+}
+
+/// The grabbed indicator was dragged by `moved` since it was grabbed.
+pub fn ScrollHost.thumb_move(mut h: ScrollHost, moved: Offset) {
+    let start = match h.state.live.phase {
+        .Thumb { start } => start
+        _ => return
+    }
+    let travel = match h.state.thumb(h.size) {
+        .Some((_, t)) => t
+        .None => return
+    }
+    let limits = h.state.limits(h.size)
+    let max = limits.1
+    let min = limits.0
+    let dx = moved.x.value
+    let dy = moved.y.value
+    let d = if !h.state.horizontal {
+        dy
+    } else if h.state.mirrored {
+        -dx
+    } else {
+        dx
+    }
+    let to = thumb_scroll(bsh.geometry.Points.new(start.value + d), bsh.geometry.Points.new(max), travel).value
+    let pos = std.f32.clamp(to, min, std.f32.max(max, min))
+    h.moved_along(bsh.geometry.Points.new(pos))
+}
+
+/// The grabbed indicator was let go.
+pub fn ScrollHost.thumb_end(mut h: ScrollHost) {
+    if h.state.live.phase is .Thumb { .. } {
+        h.end_input()
+    }
+}
+
+priv fn ScrollHost.end_input(mut h: ScrollHost) {
+    h.interrupt()
+    h.state.live.shown = h.clock
+    h.ensure_ticking()
+    h.release(Offset {}, 0.0)
+}
+
+// Wheels and touchpads.
+
+/// A wheel or touchpad scroll starts on the view.
+pub fn ScrollHost.wheel_begin(mut h: ScrollHost) {
+    if !h.state.behavior.enabled {
+        return
+    }
+    h.interrupt()
+    h.state.live.phase = Phase.Wheel {
+        last: h.clock
+        total: 0.0
+        gesture: true
+        raw: Offset {}
+        glide: Glide {}
+    }
+    h.emit(ScrollEventKind.ScrollDragStart)
+}
+
+/// Scrolls the view by `delta` (positive toward the end).
+pub fn ScrollHost.wheel(mut h: ScrollHost, delta: Offset) {
+    h.wheel_by(delta, .None)
+}
+
+/// A mouse wheel notch of `delta` on a view that smooths (`wheel_smooth`).
+pub fn ScrollHost.wheel_smooth(mut h: ScrollHost, delta: Offset, notches: Notches) {
+    h.wheel_by(delta, .Some(notches))
+}
+
+/// Whether mouse wheel notches glide on the view.
+pub fn ScrollHost.smooth_wheel(h: ScrollHost) -> bool {
+    (h.state.behavior.smooth_wheel || h.state.behavior.wheel_momentum)
+        && !h.state.zooms()
+        && !h.state.behavior.snaps()
+        && !h.state.behavior.paging
+}
+
+/// A notch's `delta` in the view's own line height (`wheel_line_height`).
+pub fn ScrollHost.wheel_line(h: ScrollHost, delta: Offset, line: Offset) -> Offset {
+    let height = h.state.behavior.wheel_line_height.value
+    Offset {
+        x: wheel_line_axis(delta.x, line.x, height),
+        y: wheel_line_axis(delta.y, line.y, height),
+    }
+}
+
+priv fn wheel_line_axis(d: bsh.geometry.Points, ln: bsh.geometry.Points, height: f32) -> bsh.geometry.Points {
+    if height > 0.0 && ln.value > 0.0 {
+        bsh.geometry.Points.new(d.value * height / ln.value)
+    } else {
+        d
+    }
+}
+
+priv fn wheel_stop_axis(p: f32, delta: f32, mn: f32, mx: f32) -> f32 {
+    std.f32.clamp(
+        p + delta,
+        std.f32.min(mn, p),
+        std.f32.max(std.f32.max(mx, mn), p),
+    )
+}
+
+priv fn wheel_stop(from: Offset, d: Offset, min: Offset, max: Offset) -> Offset {
+    Offset {
+        x: bsh.geometry.Points.new(wheel_stop_axis(from.x.value, d.x.value, min.x.value, max.x.value)),
+        y: bsh.geometry.Points.new(wheel_stop_axis(from.y.value, d.y.value, min.y.value, max.y.value)),
+    }
+}
+
+priv fn ScrollHost.wheel_by(mut h: ScrollHost, delta: Offset, notches_opt: Option<Notches>) {
+    let dx = delta.x.value
+    let dy = delta.y.value
+    if !h.state.behavior.enabled {
+        return
+    }
+    let gesture = false
+    let total: f32 = 0.0
+    let last_some: Option<(Offset, Glide)> = .None
+    let existing_phase = h.state.live.phase
+    match existing_phase {
+        .Wheel { last: _, total: t, gesture: g, raw, glide } => {
+            gesture = g
+            total = t
+            if !g {
+                last_some = .Some((raw, glide))
+            }
+        }
+        _ => {
+            h.interrupt()
+        }
+    }
+    let notches: Option<Notches> = if gesture { .None } else { notches_opt }
+    let smooth = notches.is_some()
+    let now = h.clock
+    let range = h.state.range(h.size)
+    let d = if h.state.zooms() {
+        Offset { x: bsh.geometry.Points.new(dx), y: bsh.geometry.Points.new(dy) }
+    } else if !h.state.horizontal {
+        Offset { x: bsh.geometry.Points.ZERO, y: bsh.geometry.Points.new(dy) }
+    } else if dx != 0.0 {
+        Offset {
+            x: bsh.geometry.Points.new(if h.state.mirrored { -dx } else { dx }),
+            y: bsh.geometry.Points.ZERO,
+        }
+    } else {
+        Offset { x: bsh.geometry.Points.new(dy), y: bsh.geometry.Points.ZERO }
+    }
+    let total = total + d.along(h.state.horizontal).value
+    let pos = h.state.pos()
+    let to = Offset {}
+    let glide = Glide {}
+    let use_momentum = smooth && h.state.behavior.wheel_momentum
+    if use_momentum {
+        let notches_val = match notches {
+            .Some(n) => n
+            .None => Notches {}
+        }
+        let last_for_notch: Option<(Glide, Offset)> = match last_some {
+            .Some((raw, g)) => .Some((g, raw))
+            .None => .None
+        }
+        let result = Glide.notch(
+            last_for_notch,
+            pos,
+            d,
+            notches_val,
+            now,
+            { from, step => wheel_stop(from, step, range.0, range.1) },
+        )
+        glide = result.0
+        to = result.1
+    } else {
+        let from = match last_some {
+            .Some((raw, _)) => if smooth { raw } else { pos }
+            .None => pos
+        }
+        to = wheel_stop(from, d, range.0, range.1)
+        if !smooth {
+            glide = Glide {}
+        } else {
+            glide = match last_some {
+                .Some((raw, g)) => {
+                    if now < g.end() {
+                        g.retargeted(raw, to, now)
+                    } else {
+                        Glide.new(pos, to, now)
+                    }
+                }
+                .None => Glide.new(pos, to, now)
+            }
+        }
+    }
+    h.state.live.phase = Phase.Wheel {
+        last: now
+        total: total
+        gesture: gesture
+        raw: to
+        glide: glide
+    }
+    if !smooth {
+        h.moved_to(to)
+    }
+    h.ensure_ticking()
+}
+
+/// The wheel scroll ended at velocity `(vx, vy)` points per second.
+pub fn ScrollHost.wheel_end(mut h: ScrollHost, vx: f32, vy: f32) {
+    h.end_wheel(vx, vy, true)
+}
+
+/// The wheel scroll came to rest where it is.
+pub fn ScrollHost.wheel_settle(mut h: ScrollHost) {
+    h.end_wheel(0.0, 0.0, false)
+}
+
+priv fn ScrollHost.end_wheel(mut h: ScrollHost, vx: f32, vy: f32, onward: bool) {
+    let (gesture, total) = match h.state.live.phase {
+        .Wheel { gesture, total, .. } => (gesture, total)
+        _ => return
+    }
+    let v = if h.state.zooms() {
+        Offset { x: bsh.geometry.Points.new(vx / 1000.0), y: bsh.geometry.Points.new(vy / 1000.0) }
+    } else {
+        let main = if !h.state.horizontal {
+            vy
+        } else if vx != 0.0 {
+            if h.state.mirrored { -vx } else { vx }
+        } else {
+            vy
+        }
+        Offset {}.with(h.state.horizontal, bsh.geometry.Points.new(main / 1000.0))
+    }
+    h.state.live.phase = Phase.Idle
+    if gesture {
+        h.emit(ScrollEventKind.ScrollDragEnd)
+    }
+    let snap_v = if onward && v.is_zero() && std.f32.abs(total) >= 1.0 {
+        std.f32.signum(total) * WHEEL_SNAP
+    } else {
+        0.0
+    }
+    h.release(v, snap_v)
+}
+
+/// Scrolls the view by one notch of a mouse wheel, animated.
+pub fn ScrollHost.wheel_step(mut h: ScrollHost, delta: Offset) {
+    if !h.state.behavior.enabled {
+        return
+    }
+    if h.state.zooms() || h.state.behavior.snaps() || h.state.behavior.paging {
+        h.wheel(delta)
+        return
+    }
+    let limits = h.state.limits(h.size)
+    let min = limits.0
+    let max = std.f32.max(limits.1, min)
+    let (dx, dy) = (delta.x.value, delta.y.value)
+    let d = if !h.state.horizontal {
+        dy
+    } else if dx != 0.0 {
+        if h.state.mirrored { -dx } else { dx }
+    } else {
+        dy
+    }
+    let pos = h.state.offset().value
+    if pos < min - 0.5 || pos > max + 0.5 {
+        h.wheel(delta)
+        return
+    }
+    let to = std.f32.clamp(h.state.goal().value + d, min, max)
+    if h.state.live.phase is .Wheel { gesture: true, .. } {
+        return
+    }
+    let goal = h.state.goal().value
+    if std.f32.abs(to - goal) < 0.5 {
+        return
+    }
+    h.interrupt()
+    h.animate_along(bsh.geometry.Points.new(to), WHEEL_STEP_ANIMATION, false, true)
+}
+
+// The keyboard.
+
+/// What the key of Windows virtual key code `vk` scrolls.
+pub fn vk_key_move(vk: u16, shift: bool, ctrl: bool) -> Option<(bool, KeyMove)> {
+    let vk_space: u16 = 0x20
+    let vk_prior: u16 = 0x21
+    let vk_next: u16 = 0x22
+    let vk_end: u16 = 0x23
+    let vk_home: u16 = 0x24
+    let vk_left: u16 = 0x25
+    let vk_up: u16 = 0x26
+    let vk_right: u16 = 0x27
+    let vk_down: u16 = 0x28
+    if ctrl {
+        if vk == vk_home {
+            return .Some((false, KeyMove.Start))
+        }
+        if vk == vk_end {
+            return .Some((false, KeyMove.End))
+        }
+        return .None
+    }
+    if vk == vk_up {
+        return .Some((false, KeyMove.Points(bsh.geometry.Points.new(-KEY_LINE.value))))
+    }
+    if vk == vk_down {
+        return .Some((false, KeyMove.Points(KEY_LINE)))
+    }
+    if vk == vk_left {
+        return .Some((true, KeyMove.Points(bsh.geometry.Points.new(-KEY_LINE.value))))
+    }
+    if vk == vk_right {
+        return .Some((true, KeyMove.Points(KEY_LINE)))
+    }
+    if vk == vk_prior {
+        return .Some((false, KeyMove.Pages(-1.0)))
+    }
+    if vk == vk_next {
+        return .Some((false, KeyMove.Pages(1.0)))
+    }
+    if vk == vk_space {
+        if shift {
+            return .Some((false, KeyMove.Pages(-1.0)))
+        }
+        return .Some((false, KeyMove.Pages(1.0)))
+    }
+    if vk == vk_home {
+        return .Some((false, KeyMove.Start))
+    }
+    if vk == vk_end {
+        return .Some((false, KeyMove.End))
+    }
+    .None
+}
+
+/// The offset a key move from `base` aims at, within `min..=max`.
+pub fn key_target(m: KeyMove, base: f32, viewport: f32, min: f32, max: f32) -> f32 {
+    let max_v = std.f32.max(max, min)
+    let target = match m {
+        .Points(d) => base + d.value
+        .Pages(n) => base + n * std.f32.max(viewport * KEY_PAGE, KEY_LINE.value)
+        .Start => min
+        .End => max_v
+    }
+    std.f32.clamp(target, min, max_v)
+}
+
+/// Scrolls by a key on an NSH desktop surface.
+pub fn ScrollHost.desktop_key_scroll(mut h: ScrollHost, m: KeyMove, horizontal: bool) {
+    let start_end = m is .Start | .End
+    if start_end && !h.state.horizontal && !h.state.behavior.zooms() {
+        h.interrupt()
+        h.report_pending()
+        h.key_moves.push(m)
+    } else {
+        h.key_scroll(m, horizontal)
+    }
+}
+
+/// Scrolls the view by key move `m` along `horizontal` (or the vertical axis).
+pub fn ScrollHost.key_scroll(mut h: ScrollHost, m: KeyMove, horizontal: bool) {
+    let axis = if h.state.zooms() { horizontal } else { h.state.horizontal }
+    let flip = if h.state.zooms() { false } else { horizontal && h.state.mirrored }
+    let viewport = if axis { h.size.width } else { h.size.height }
+    let base = h.state.headed()
+    let range = h.state.range(h.size)
+    let moved = match m {
+        .Points(d) => if flip { KeyMove.Points(bsh.geometry.Points.new(-d.value)) } else { m }
+        other => other
+    }
+    let from = base.along(axis).value
+    let to = key_target(
+        moved,
+        from,
+        viewport,
+        range.0.along(axis).value,
+        range.1.along(axis).value,
+    )
+    h.interrupt()
+    let far = (moved is .Start | .End) && std.f32.abs(to - from) > KEY_JUMP_PAGES * viewport
+    let target = base.with(axis, bsh.geometry.Points.new(to))
+    if far {
+        h.moved_to(target)
+        h.emit(ScrollEventKind.ScrollEnd)
+        h.report_pending()
+    } else {
+        h.animate_to(target, KEY_ANIMATION, false, true)
+    }
+    h.key_moves.push(m)
+}
+
+// Reveal.
+
+/// How far a scroll view must move so `[start, end)` shows in `[0, viewport)`.
+pub fn reveal_delta(start: bsh.geometry.Points, end: bsh.geometry.Points, viewport: bsh.geometry.Points) -> bsh.geometry.Points {
+    bsh.geometry.Points.new(reveal_by(start.value, end.value, viewport.value))
+}
+
+/// `reveal_delta` for a focused view: a span taller than the viewport that
+/// shows already stays where it is.
+pub fn reveal_focus_delta(start: bsh.geometry.Points, end: bsh.geometry.Points, viewport: bsh.geometry.Points) -> bsh.geometry.Points {
+    bsh.geometry.Points.new(reveal_focus_by(start.value, end.value, viewport.value))
+}
+
+priv fn reveal_by(start: f32, end: f32, viewport: f32) -> f32 {
+    let margin = std.f32.min(REVEAL_MARGIN, viewport / 4.0)
+    let room = viewport - (end - start)
+    if room >= -ROUNDING {
+        margin = std.f32.min(margin, std.f32.max(room, 0.0) / 2.0)
+    }
+    if start < margin {
+        start - margin
+    } else if end > viewport - margin {
+        std.f32.min(end - (viewport - margin), start - margin)
+    } else {
+        0.0
+    }
+}
+
+priv fn reveal_focus_by(start: f32, end: f32, viewport: f32) -> f32 {
+    if end - start > viewport + ROUNDING && end > 0.0 && start < viewport {
+        0.0
+    } else {
+        reveal_by(start, end, viewport)
+    }
+}
+
+/// Scrolls the view (animated) so the span of `len` points at `start`
+/// along its main axis shows.
+pub fn ScrollHost.reveal(mut h: ScrollHost, start: bsh.geometry.Points, len: bsh.geometry.Points) -> bsh.geometry.Points {
+    if h.state.live.phase is .Drag { .. } || h.state.live.phase is .Thumb { .. } {
+        return bsh.geometry.Points.ZERO
+    }
+    let base = h.state.goal()
+    let pos = h.state.offset()
+    let limits = h.state.limits(h.size)
+    let dim = h.state.viewport(h.size)
+    let adjusted_start = start.value - (base.value - pos.value)
+    let delta = reveal_focus_by(adjusted_start, adjusted_start + len.value, dim.value)
+    let max = std.f32.max(limits.1, limits.0)
+    let to = std.f32.clamp(base.value + delta, limits.0, max)
+    if std.f32.abs(to - base.value) < 0.5 {
+        return bsh.geometry.Points.ZERO
+    }
+    h.interrupt()
+    h.animate_along(bsh.geometry.Points.new(to), ANIMATION, false, true)
+    bsh.geometry.Points.new(to - base.value)
+}
+
+priv fn autoscroll_ramp(past: f32, inner: f32) -> f32 {
+    let t = std.f32.min(past / (inner + AUTOSCROLL_OUTER_RAMP), 1.0)
+    AUTOSCROLL_MIN_SPEED + t * (AUTOSCROLL_MAX_SPEED - AUTOSCROLL_MIN_SPEED)
+}
+
+/// How far a drag at `position` along an axis of a viewport `length` long
+/// scrolls it per period.
+pub fn edge_speed(position: bsh.geometry.Points, length: bsh.geometry.Points, inner: bsh.geometry.Points) -> bsh.geometry.Points {
+    if length.value <= 0.0 {
+        return bsh.geometry.Points.ZERO
+    }
+    let inner_v = std.f32.min(inner.value, length.value / 4.0)
+    let end = length.value - inner_v
+    if position.value > end {
+        bsh.geometry.Points.new(autoscroll_ramp(position.value - end, inner_v))
+    } else if position.value < inner_v {
+        bsh.geometry.Points.new(-autoscroll_ramp(inner_v - position.value, inner_v))
+    } else {
+        bsh.geometry.Points.ZERO
+    }
+}
+
+// Frame clock.
+
+/// One frame of the view's motion at `now` (ms); false when nothing is left.
+pub fn ScrollHost.frame(mut h: ScrollHost, now: f64) -> bool {
+    let left = h.tick_frame(now)
+    if left == Left.Busy {
+        return true
+    }
+    h.state.live.ticking = false
+    if left == Left.Hold && !h.state.live.hold_timer {
+        h.state.live.hold_timer = true
+        match indicator_hold_left(h.clock - h.state.live.shown) {
+            .Some(ms) => {
+                if h.wake_after_out(ms) {
+                    return false
+                }
+                h.state.live.hold_timer = false
+                h.state.live.ticking = true
+                return true
+            }
+            .None => {
+                h.state.live.hold_timer = false
+                h.state.live.ticking = true
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// What a scroll view has left to do after a frame.
+@derive(Copy, Eq)
+priv enum Left {
+    Done
+    Busy
+    Hold
+}
+
+priv fn glide_axis(v: f32, p: f32, min: f32, max: f32, r: f32, dt: f32) -> (f32, f32, bool) {
+    let (d, nv) = glide_step(v, r, dt)
+    let next = p + d
+    let stopped = std.f32.abs(nv) < STOP || next <= min || next >= max
+    (next, if stopped { 0.0 } else { nv }, stopped)
+}
+
+priv fn ScrollHost.tick_frame(mut h: ScrollHost, now: f64) -> Left {
+    let phase = h.state.live.phase
+    let pos = h.state.pos()
+    let r = rate(h.state.behavior)
+    let range = h.state.range(h.size)
+    match phase {
+        .Glide { velocity, last } => {
+            let dt_raw = now - last
+            let dt = if dt_raw > 0.0 { dt_raw.to_f32() } else { 0.0 }
+            let ax = glide_axis(
+                velocity.x.value,
+                pos.x.value,
+                range.0.x.value,
+                range.1.x.value,
+                r,
+                dt,
+            )
+            let ay = glide_axis(
+                velocity.y.value,
+                pos.y.value,
+                range.0.y.value,
+                range.1.y.value,
+                r,
+                dt,
+            )
+            h.moved_to(
+                Offset { x: bsh.geometry.Points.new(ax.0), y: bsh.geometry.Points.new(ay.0) }.clamp(range.0, range.1),
+            )
+            if ax.2 && ay.2 {
+                h.state.live.phase = Phase.Idle
+                h.emit(ScrollEventKind.MomentumEnd)
+                h.emit(ScrollEventKind.ScrollEnd)
+            } else {
+                h.state.live.phase = Phase.Glide {
+                    velocity: Offset { x: bsh.geometry.Points.new(ax.1), y: bsh.geometry.Points.new(ay.1) }
+                    last: now
+                }
+            }
+        }
+        .Animate { from_pos, to_pos, start, duration, momentum, send_end } => {
+            let t = (now - start) / duration
+            let to_c = to_pos.clamp(range.0, range.1)
+            h.moved_to(from_pos.lerp(to_c, ease_out(t)))
+            if t >= 1.0 {
+                h.state.live.phase = Phase.Idle
+                if momentum {
+                    h.emit(ScrollEventKind.MomentumEnd)
+                }
+                if send_end {
+                    h.emit(ScrollEventKind.ScrollEnd)
+                }
+            }
+        }
+        .Zoom { from_scale, to_scale, from_c, to_c, at, start, duration } => {
+            let t = (now - start) / duration
+            let k = ease_out(t)
+            let scale = from_scale + (to_scale - from_scale) * k
+            h.zoom_at(scale, from_c.lerp(to_c, k), at)
+            if t >= 1.0 {
+                h.state.live.phase = Phase.Idle
+            }
+        }
+        .Wheel { last: wlast, total, gesture, raw, glide } => {
+            if !gesture && now < glide.end() {
+                h.moved_to(glide.value(raw, now))
+            } else if !gesture && now - wlast > WHEEL_IDLE {
+                let no_glide = Glide {}
+                if glide != no_glide {
+                    h.moved_to(raw)
+                }
+                h.state.live.phase = Phase.Idle
+                let snaps = h.state.behavior.snaps() || h.state.behavior.paging
+                let v = if snaps && std.f32.abs(total) >= 1.0 {
+                    std.f32.signum(total) * WHEEL_SNAP
+                } else {
+                    0.0
+                }
+                h.release(Offset {}, v)
+            }
+        }
+        .Idle => {
+            let out_x = pos.x.value < range.0.x.value - 0.5
+                || pos.x.value > std.f32.max(range.1.x.value, range.0.x.value) + 0.5
+            let out_y = pos.y.value < range.0.y.value - 0.5
+                || pos.y.value > std.f32.max(range.1.y.value, range.0.y.value) + 0.5
+                || (range.0.y.value == 0.0 && pos.y.value < 0.0)
+            if out_x || out_y {
+                h.moved_to(pos.clamp(range.0, range.1))
+            }
+        }
+        _ => {}
+    }
+    h.report_pending()
+    let phase_now = h.state.live.phase
+    let redraw = false
+    let hold: Option<u64> = .None
+    let busy = match phase_now {
+        .Idle | .Drag { .. } | .Thumb { .. } | .Wheel { gesture: true, .. } => false
+        _ => true
+    }
+    if phase_now is .Thumb { .. } {
+        h.state.live.shown = now
+    } else if h.state.live.alpha > 0.0 {
+        let since = now - h.state.live.shown
+        let alpha = indicator_alpha(since)
+        if alpha != h.state.live.alpha {
+            h.state.live.alpha = alpha
+            redraw = true
+        }
+        hold = indicator_hold_left(since)
+        if alpha > 0.0 && hold.is_none() {
+            busy = true
+        }
+    }
+    if phase_now is .Idle && h.state.live.dismissing {
+        h.state.live.dismissing = false
+        if !h.state.live.refreshing {
+            h.state.live.spin_start = .None
+            h.state.live.spin = bsh.geometry.Radians.ZERO
+        }
+        redraw = true
+    }
+    if !h.state.horizontal
+        && h.state.offset().value < 0.0
+        && (h.state.live.refreshing || h.state.live.dismissing)
+        && h.state.behavior.refresh_indicator.is_none()
+    {
+        let spin_start = h.state.live.spin_start
+        let start = match spin_start {
+            .Some(v) => v
+            .None => {
+                h.state.live.spin_start = .Some(now)
+                now
+            }
+        }
+        h.state.live.spin = spin_angle(now - start)
+        redraw = true
+        busy = true
+    }
+    let left = if busy {
+        Left.Busy
+    } else if hold.is_some() {
+        Left.Hold
+    } else {
+        Left.Done
+    }
+    if redraw {
+        h.redraw_out()
+    }
+    left
+}
+
+/// The wait `frame` asked of `wake_after` is over.
+pub fn ScrollHost.hold_ended(mut h: ScrollHost) {
+    let attached = h.attached
+    h.state.live.hold_timer = false
+    let action = HoldAction.Done
+    if !attached {
+        h.state.live.alpha = 0.0
+    } else if h.state.live.alpha <= 0.0
+        || h.state.live.ticking
+        || h.state.live.phase is .Thumb { .. }
+    {
+        action = HoldAction.Done
+    } else {
+        match indicator_hold_left(h.clock - h.state.live.shown) {
+            .Some(ms) => {
+                h.state.live.hold_timer = true
+                action = HoldAction.Rearm(ms)
+            }
+            .None => {
+                action = HoldAction.Fade
+            }
+        }
+    }
+    match action {
+        .Rearm(ms) => {
+            if !h.wake_after_out(ms) {
+                h.state.live.hold_timer = false
+                h.ensure_ticking()
+            }
+        }
+        .Fade => h.ensure_ticking()
+        .Done => {}
+    }
+}
+
+@derive(Copy, Eq)
+priv enum HoldAction {
+    Done
+    Rearm(u64)
+    Fade
+}
+
+/// When the view's motion next comes to something (ms).
+pub fn ScrollHost.deadline(h: ScrollHost, now: f64) -> Option<f64> {
+    let phase = h.state.live.phase
+    let r = rate(h.state.behavior)
+    let end = match phase {
+        .Glide { velocity, last } => {
+            let speed = std.f32.max(std.f32.abs(velocity.x.value), std.f32.abs(velocity.y.value))
+            if speed < STOP || !(r >= 0.0 && r < 1.0) {
+                last
+            } else {
+                let ratio = std.f32.ln(STOP / speed) / std.f32.ln(r)
+                last + std.f64.max(std.f64.max(ratio.to_f64(), 0.0), 0.0)
+            }
+        }
+        .Animate { start, duration, .. } => start + duration
+        .Zoom { start, duration, .. } => start + duration
+        .Wheel { last, gesture: false, glide, .. } => {
+            std.f64.max(last + WHEEL_IDLE, glide.end())
+        }
+        _ => return .None
+    }
+    .Some(std.f64.max(end, now) + 1.0)
+}
+
+/// The view left the window during its frames.
+pub fn ScrollHost.detached(mut h: ScrollHost) {
+    h.state.live.phase = Phase.Idle
+    h.report_pending()
+    h.state.live.ticking = false
+    h.state.live.dismissing = false
+    if !h.state.live.refreshing {
+        h.state.live.spin_start = .None
+        h.state.live.spin = bsh.geometry.Radians.ZERO
+    }
+}
+
+/// Cancels an active input gesture when its scroll view leaves the tree.
+pub fn ScrollHost.cancel_input(mut h: ScrollHost) {
+    h.state.live.phase = Phase.Idle
+    let old_zoom = h.state.zoom
+    let new_zoom = if h.state.zooms() {
+        limit_zoom(h.state.behavior, old_zoom, false)
+    } else {
+        old_zoom
+    }
+    if new_zoom != old_zoom {
+        let center = Offset {
+            x: bsh.geometry.Points.new(h.size.width / 2.0),
+            y: bsh.geometry.Points.new(h.size.height / 2.0),
+        }
+        let c = h.state.content_at(h.size, center)
+        h.zoom_at(new_zoom, c, center)
+    } else {
+        let pos = h.state.pos()
+        let range = h.state.range(h.size)
+        let rest = pos.clamp(range.0, range.1)
+        if rest != pos {
+            h.moved_to(rest)
+        }
+    }
+    h.state.live.dismissing = false
+    if !h.state.live.refreshing {
+        h.state.live.spin_start = .None
+        h.state.live.spin = bsh.geometry.Radians.ZERO
+    }
+    h.report_pending()
+}
+
+// Handoff between nested scroll views.
+
+/// Offsets closer than this are the same (points).
+priv const HANDOFF_EPSILON: f32 = 0.01
+
+/// Where a scroll view's offset can go along its axis.
+@derive(Copy, Eq, Show)
+pub struct Range {
+    min: f32
+    max: f32
+}
+
+/// From `min` to `max`, or only `min` when `max` is below it.
+pub fn Range.new(min: bsh.geometry.Points, max: bsh.geometry.Points) -> Range {
+    Range { min: min.value, max: std.f32.max(max.value, min.value) }
+}
+
+/// `at`, within the range.
+pub fn Range.clamp(r: Range, at: bsh.geometry.Points) -> bsh.geometry.Points {
+    bsh.geometry.Points.new(std.f32.clamp(at.value, r.min, r.max))
+}
+
+priv fn range_limit(r: Range, at: f32) -> f32 {
+    std.f32.clamp(at, r.min, r.max)
+}
+
+priv fn range_room(r: Range, at: f32, by: f32) -> bool {
+    (by > 0.0 && at < r.max - HANDOFF_EPSILON)
+        || (by < 0.0 && at > r.min + HANDOFF_EPSILON)
+}
+
+/// What a handoff move leaves: the offsets to apply.
+@derive(Copy, Eq, Show)
+pub struct Moved {
+    /// Inner view offset.
+    pub inner: bsh.geometry.Points
+    /// Outer view offset.
+    pub outer: bsh.geometry.Points
+    /// The outer view moved for the first time in this drag.
+    pub outer_began: bool
+}
+
+/// One drag of an inner scroll view with an outer one around it.
+@derive(Copy, Eq)
+pub struct Handoff {
+    anchor: f32
+    inner_at: f32
+    held: Option<(f32, f32)>
+    moved_outer: bool
+}
+
+/// A drag began with the inner view at `inner_at` and outer at `outer_at`.
+pub fn Handoff.new(inner_at: bsh.geometry.Points, outer_at: bsh.geometry.Points) -> Handoff {
+    Handoff {
+        anchor: outer_at.value
+        inner_at: inner_at.value
+        held: .None
+        moved_outer: false
+    }
+}
+
+/// Whether the outer view moved during this drag.
+pub fn Handoff.moved_outer(h: Handoff) -> bool {
+    h.moved_outer
+}
+
+/// Whether the outer view holds the drag.
+pub fn Handoff.holds_outer(h: Handoff) -> bool {
+    h.held.is_some()
+}
+
+/// The finger moved by `inner_by` / `outer_by`.
+pub fn Handoff.moved(
+    mut h: Handoff,
+    inner_now: bsh.geometry.Points,
+    inner_by: bsh.geometry.Points,
+    outer_by: bsh.geometry.Points,
+    inner: Range,
+    outer_at: bsh.geometry.Points,
+    outer: Range,
+) -> Option<Moved> {
+    let result = h.step(inner_by.value, outer_by.value, inner, outer_at.value, outer)
+    match result {
+        .Some((inner_v, outer_v)) => {
+            h.inner_at = inner_v
+            let began = !h.moved_outer && std.f32.abs(outer_v - h.anchor) > HANDOFF_EPSILON
+            h.moved_outer = h.moved_outer || began
+            .Some(Moved {
+                inner: bsh.geometry.Points.new(inner_v)
+                outer: bsh.geometry.Points.new(outer_v)
+                outer_began: began
+            })
+        }
+        .None => {
+            h.inner_at = inner_now.value
+            .None
+        }
+    }
+}
+
+priv fn Handoff.step(
+    mut h: Handoff,
+    inner_by: f32,
+    outer_by: f32,
+    inner: Range,
+    outer_at: f32,
+    outer: Range,
+) -> Option<(f32, f32)> {
+    let held_now = h.held
+    match held_now {
+        .Some((edge, held_outer_at)) => {
+            let shift = held_outer_at - h.anchor
+            let to = held_outer_at + outer_by
+            if (to - h.anchor) * shift > 0.0 {
+                let clamped = range_limit(outer, to)
+                h.held = .Some((edge, clamped))
+                return .Some((edge, clamped))
+            }
+            h.held = .None
+            let rest = if std.f32.abs(outer_by) > HANDOFF_EPSILON {
+                (to - h.anchor) * inner_by / outer_by
+            } else {
+                0.0
+            }
+            return .Some((range_limit(inner, edge + rest), h.anchor))
+        }
+        .None => {}
+    }
+    let from = h.inner_at
+    let to = from + inner_by
+    let edge: f32 = 0.0
+    let past: f32 = 0.0
+    let beyond = false
+    if inner_by > 0.0 && to > inner.max {
+        edge = inner.max
+        past = to - std.f32.max(inner.max, from)
+        beyond = true
+    } else if inner_by < 0.0 && to < inner.min {
+        edge = inner.min
+        past = to - std.f32.min(inner.min, from)
+        beyond = true
+    }
+    if !beyond {
+        return .None
+    }
+    let outer_part = if std.f32.abs(inner_by) > HANDOFF_EPSILON {
+        past * outer_by / inner_by
+    } else {
+        0.0
+    }
+    if !range_room(outer, outer_at, outer_part) {
+        return .None
+    }
+    let to_outer = range_limit(outer, outer_at + outer_part)
+    h.held = .Some((edge, to_outer))
+    .Some((edge, to_outer))
+}
+
+/// Where the outer view glides when the finger lifts.
+pub fn Handoff.release(
+    h: Handoff,
+    outer_at: bsh.geometry.Points,
+    velocity: f32,
+    outer: Range,
+    behavior: ScrollBehavior,
+    viewport: bsh.geometry.Points,
+    content: bsh.geometry.Points,
+) -> bsh.geometry.Points {
+    let projected_v = projected(outer_at, velocity, rate(behavior))
+    let target = match behavior.snap_target(outer_at, projected_v, velocity, viewport, content) {
+        .Some(t) => t
+        .None => projected_v
+    }
+    outer.clamp(target)
+}

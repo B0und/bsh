@@ -1,0 +1,124 @@
+/// Shared data at the renderer boundary. The root is slot 1. Slot 0
+/// represents an absent parent, sibling or event target.
+namespace bsh.render
+
+@derive(Copy, Eq)
+pub enum Kind { Root, View, Text, Literal, Scroll, Input, Image, Overlay, Canvas, List }
+
+@derive(Copy, Eq)
+pub enum Direction { Column, Row, ColumnReverse, RowReverse }
+@derive(Copy, Eq)
+pub enum Align { Start, End, Center, Stretch, Baseline }
+@derive(Copy, Eq)
+pub enum Justify { Start, End, Center, SpaceBetween, SpaceAround, SpaceEvenly }
+@derive(Copy, Eq)
+pub enum Wrap { NoWrap, Wrap, WrapReverse }
+@derive(Copy, Eq)
+pub enum Position { Relative, Absolute, Sticky }
+@derive(Copy, Eq)
+pub enum Display { Flex, None, Grid }
+@derive(Copy, Eq)
+pub enum PointerEvents { Auto, None, BoxOnly, BoxNone }
+@derive(Copy, Eq)
+pub enum TextAlign { Left, Center, Right, Justify }
+
+/// A point length, for style builders and layout tests.
+pub fn pt(value: f32) -> bsh.geometry.Length {
+    bsh.geometry.Length.from_points(bsh.geometry.px(value))
+}
+
+@derive(Copy, Eq)
+pub struct Edges {
+    left: bsh.geometry.Length = pt(0.0)
+    right: bsh.geometry.Length = pt(0.0)
+    top: bsh.geometry.Length = pt(0.0)
+    bottom: bsh.geometry.Length = pt(0.0)
+}
+
+pub fn Edges.all(length: bsh.geometry.Length) -> Edges {
+    Edges { left: length, right: length, top: length, bottom: length }
+}
+
+/// Only explicitly specified text attributes override enclosing Text spans.
+@derive(Copy, Eq)
+pub struct Font {
+    size: Option<f32> = .None
+    weight: Option<u32> = .None
+    color: Option<bsh.color.Hsla> = .None
+    line_height: Option<f32> = .None
+    line_height_multiple: Option<f32> = .None
+    letter_spacing: Option<f32> = .None
+    italic: Option<bool> = .None
+    align: Option<TextAlign> = .None
+}
+
+/// Values a native host paints without running layout.
+@derive(Copy, Eq)
+pub struct Paint {
+    background: Option<bsh.color.Hsla> = .None
+    radius: bsh.geometry.Points = bsh.geometry.px(0.0)
+    border_width: bsh.geometry.Points = bsh.geometry.px(0.0)
+    border_color: Option<bsh.color.Hsla> = .None
+    opacity: f32 = 1.0
+    clip: bool = false
+    z_index: i32 = 0
+}
+
+@derive(Eq)
+pub struct Style {
+    display: Display = .Flex
+    direction: Direction = .Column
+    position: Position = .Relative
+    wrap: Wrap = .NoWrap
+    align_items: Align = .Stretch
+    align_self: Option<Align> = .None
+    justify: Justify = .Start
+    grow: f32 = 0.0
+    shrink: f32 = 0.0
+    basis: bsh.geometry.Length = .Auto
+    width: bsh.geometry.Length = .Auto
+    height: bsh.geometry.Length = .Auto
+    min_width: bsh.geometry.Length = pt(0.0)
+    min_height: bsh.geometry.Length = pt(0.0)
+    max_width: bsh.geometry.Length = .Auto
+    max_height: bsh.geometry.Length = .Auto
+    aspect_ratio: Option<f32> = .None
+    padding: Edges = Edges {}
+    margin: Edges = Edges {}
+    inset: Edges = Edges.all(.Auto)
+    row_gap: bsh.geometry.Length = pt(0.0)
+    column_gap: bsh.geometry.Length = pt(0.0)
+    font: Font = Font {}
+    paint: Paint = Paint {}
+}
+
+@derive(Eq)
+pub struct Span {
+    text: str
+    font: Font
+}
+
+/// The shadow tree keeps inline spans. Only the outer label has a native view.
+pub struct Node {
+    kind: Kind
+    parent: u32 = 0
+    children: Vec<u32> = []
+    style: Style = Style {}
+    frame: bsh.geometry.Bounds = bsh.geometry.bounds(bsh.geometry.point(0.0, 0.0), bsh.geometry.size(0.0, 0.0))
+    content: str = ""
+    spans: Vec<Span> = []
+    pointer_events: PointerEvents = .Auto
+    on_press: bool = false
+    test_id: str = ""
+    label: str = ""
+    max_lines: u32 = 0
+    live: bool = true
+}
+
+pub struct Tree {
+    nodes: Vec<Node>
+}
+
+pub fn Tree.new() -> Tree {
+    Tree { nodes: [Node { kind: .Root, live: false }, Node { kind: .Root }] }
+}

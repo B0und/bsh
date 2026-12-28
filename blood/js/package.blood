@@ -1,0 +1,18 @@
+Package {
+    name: "bsh.js"
+    deps: [Dep { name: "bsh" }]
+    ffi: Ffi {
+        symbols: ["bsh_js_*"]
+        common: Link {
+            c_sources: [
+                "quickjs_bridge.c",
+                ".nsh/quickjs-jit-sys-0.15.3/quickjs/quickjs.c",
+                ".nsh/quickjs-jit-sys-0.15.3/quickjs/libregexp.c",
+                ".nsh/quickjs-jit-sys-0.15.3/quickjs/libunicode.c",
+                ".nsh/quickjs-jit-sys-0.15.3/quickjs/dtoa.c",
+            ]
+            include_dirs: [".nsh/quickjs-jit-sys-0.15.3/quickjs"]
+            c_flags: ["-O2"]
+        }
+    }
+}

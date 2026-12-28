@@ -1,0 +1,161 @@
+namespace bsh.js
+
+priv const ENGINE_TEST_NAMED: str = r#"
+import { append, component, element, insert, prop, setup } from "nsh:rt";
+import { mount, signal } from "nsh";
+import { Window } from "nsh/desktop";
+setup(null, null, null, null, "{\"id\":\"test.named\",\"name\":\"Named\",\"version\":null,\"build\":null,\"development\":true}");
+function App() {
+    const count = signal(0);
+    return (() => {
+        const root = element("view");
+        prop(root, "testID", "root");
+        prop(root, "style", [
+            { flexDirection: "row", alignItems: "center" },
+            false,
+            null,
+            [{ justifyContent: "center" }],
+        ]);
+        const label = element("text");
+        prop(label, "testID", "label");
+        prop(label, "accessibilityLabel", "Counter value");
+        prop(label, "style", { numberOfLines: 2, opacity: 0.5 });
+        insert(label, () => count());
+        const button = element("view");
+        prop(button, "testID", "button");
+        prop(button, "style", { pointerEvents: "box-none" });
+        prop(button, "onPress", () => count.update((c) => c + 1));
+        append(root, label);
+        append(root, button);
+        return root;
+    })();
+}
+mount(() => component(Window, { id: "main", get children() { return App; } }));
+"#
+
+priv const ENGINE_TEST_STALE: str = r#"
+import { append, bindProp, component, element, insert, prop, setup } from "nsh:rt";
+import { mount, signal } from "nsh";
+import { Window } from "nsh/desktop";
+setup(null, null, null, null, "{\"id\":\"test.stale\",\"name\":\"Stale\",\"version\":null,\"build\":null,\"development\":true}");
+function App() {
+    const mode = signal("a");
+    const log = signal("");
+    globalThis.switchMode = () => mode.set("b");
+    return (() => {
+        const root = element("view");
+        const textNode = element("text");
+        prop(textNode, "testID", "log");
+        insert(textNode, () => log());
+        const button = element("view");
+        prop(button, "testID", "button");
+        bindProp(button, "onPress", () => mode() === "a"
+            ? () => log.update((s) => s + "a")
+            : () => log.update((s) => s + "b"));
+        append(root, textNode);
+        append(root, button);
+        return root;
+    })();
+}
+mount(() => component(Window, { id: "main", get children() { return App; } }));
+"#
+
+priv fn engine_test_node_id(tree: bsh.render.Tree, test_id: str) -> u32 {
+    for index in 0..tree.nodes.len() {
+        if tree.nodes[index].test_id == test_id {
+            return index.to_u32()
+        }
+    }
+    0
+}
+
+priv fn engine_test_text(tree: bsh.render.Tree, id: u32) -> str {
+    tree.nodes[id.to_u64()].content.clone()
+}
+
+test "engine decodes named props, styles and live JS updates" {
+    provide { Native } {
+        let engine = Engine.open(bsh.geometry.size(390.0, 844.0))?
+        defer Engine.close(move engine)
+        let _ = engine.eval(ENGINE_TEST_NAMED)?
+        let label_id = engine_test_node_id(engine.tree, "label")
+        let button_id = engine_test_node_id(engine.tree, "button")
+        let root_id = engine_test_node_id(engine.tree, "root")
+        assert root_id > 0
+        assert label_id > 0
+        assert button_id > 0
+        assert engine.tree.nodes[root_id.to_u64()].style.direction == .Row
+        assert engine.tree.nodes[root_id.to_u64()].style.align_items == .Center
+        assert engine.tree.nodes[root_id.to_u64()].style.justify == .Center
+        assert engine.tree.nodes[label_id.to_u64()].label == "Counter value"
+        assert engine.tree.nodes[label_id.to_u64()].max_lines == 2
+        assert engine.tree.nodes[label_id.to_u64()].style.paint.opacity == 0.5
+        assert engine_test_text(engine.tree, label_id) == "0"
+        assert engine.tree.nodes[button_id.to_u64()].pointer_events == .BoxNone
+        assert engine.tree.nodes[button_id.to_u64()].on_press
+        let _ = engine.press(button_id)?
+        assert engine_test_text(engine.tree, label_id) == "1"
+        let _ = engine.press(button_id)?
+        assert engine_test_text(engine.tree, label_id) == "2"
+        let _ = engine.advance(16)?
+        let _ = engine.resize(bsh.geometry.size(320.0, 480.0))?
+        assert engine_test_text(engine.tree, label_id) == "2"
+    }
+}
+
+test "engine replaces event listeners instead of keeping stale callbacks" {
+    provide { Native } {
+        let engine = Engine.open(bsh.geometry.size(390.0, 844.0))?
+        defer Engine.close(move engine)
+        let _ = engine.eval(ENGINE_TEST_STALE)?
+        let log_id = engine_test_node_id(engine.tree, "log")
+        let button_id = engine_test_node_id(engine.tree, "button")
+        assert log_id > 0 && button_id > 0
+        assert engine_test_text(engine.tree, log_id) == ""
+        let _ = engine.press(button_id)?
+        assert engine_test_text(engine.tree, log_id) == "a"
+        let _ = engine.eval("globalThis.switchMode();")?
+        assert engine_test_text(engine.tree, log_id) == "a"
+        let _ = engine.press(button_id)?
+        assert engine_test_text(engine.tree, log_id) == "ab"
+    }
+}
+
+test "two surfaces keep separate VMs and trees" {
+    provide { Native } {
+        let first = Engine.open(bsh.geometry.size(390.0, 844.0))?
+        defer Engine.close(move first)
+        let second = Engine.open(bsh.geometry.size(390.0, 844.0))?
+        defer Engine.close(move second)
+        let _ = first.eval(r#"globalThis.surfaceMarker = 1;"#)?
+        let _ = second.eval(r#"if (globalThis.surfaceMarker !== undefined) throw new Error("shared runtime");"#)?
+        let _ = first.eval(ENGINE_TEST_NAMED)?
+        let _ = second.eval(ENGINE_TEST_NAMED)?
+        let first_label = engine_test_node_id(first.tree, "label")
+        let first_button = engine_test_node_id(first.tree, "button")
+        let second_label = engine_test_node_id(second.tree, "label")
+        assert first_label > 0 && first_button > 0 && second_label > 0
+        let _ = first.press(first_button)?
+        assert engine_test_text(first.tree, first_label) == "1"
+        assert engine_test_text(second.tree, second_label) == "0"
+    }
+}
+
+test "engine reports stable JavaScript and input failures" {
+    provide { Native } {
+        let engine = Engine.open(bsh.geometry.size(390.0, 844.0))?
+        defer Engine.close(move engine)
+        let thrown = try engine.eval("throw new Error('boom')")
+        let .Err(err) = thrown else { assert false; return }
+        assert err.message.contains("boom")
+        let broken = try engine.eval("const = ;")
+        let .Err(syntax) = broken else { assert false; return }
+        assert syntax.message.len() > 0
+        let _ = engine.eval(ENGINE_TEST_NAMED)?
+        let missing = try engine.press(9999)
+        let .Err(no_node) = missing else { assert false; return }
+        assert no_node.message.contains("Unknown node id")
+        let _ = engine.eval("globalThis.recovered = 1")?
+        let _ = engine.eval("if (globalThis.recovered !== 1) throw new Error('not recovered')")?
+    }
+}

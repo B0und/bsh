@@ -1,0 +1,281 @@
+/// Diffed ANSI output for terminal cell buffers.
+///
+/// Only changed cells are written, using cursor positioning (`CSI row ; col H`),
+/// SGR reset/reapply when a cell's style differs and one synchronized update
+/// (`CSI ?2026h` … `CSI ?2026l`) around a frame that changed something when
+/// enabled. Wide glyph continuation cells are never written on their own;
+/// changing either half rewrites the whole glyph.
+namespace bsh.tui
+
+/// How frames are encoded to the terminal.
+@derive(Copy, Eq, Show, std.Default)
+pub struct AnsiOptions {
+    /// Color depth used for SGR color sequences.
+    pub depth: ColorDepth = .TrueColor
+    /// Wrap changed frames in synchronized update markers.
+    pub synchronized: bool = false
+}
+
+/// Builds a string with one SGR code parameter, separating parameters with
+/// semicolons.
+priv fn ansi_code_number(mut codes: str, mut first: bool, value: u64) {
+    if !first {
+        codes.push(";")
+    }
+    first = false
+    codes.push_u64(value)
+}
+
+/// Appends a named color's SGR code (`30`–`37`, `90`–`97`, adding 10 for a
+/// background).
+priv fn ansi_named_code(color: Color) -> u64 {
+    match color {
+        .Black => 30
+        .Red => 31
+        .Green => 32
+        .Yellow => 33
+        .Blue => 34
+        .Magenta => 35
+        .Cyan => 36
+        .Gray => 37
+        .DarkGray => 90
+        .LightRed => 91
+        .LightGreen => 92
+        .LightYellow => 93
+        .LightBlue => 94
+        .LightMagenta => 95
+        .LightCyan => 96
+        .White => 97
+        _ => 39
+    }
+}
+
+/// Appends one color's SGR parameters (`38;…`/`48;…` or a standard code).
+priv fn ansi_push_color(mut codes: str, mut first: bool, color: Color, background: bool) {
+    match color {
+        .Reset => ()
+        .Rgb { r, g, b } => {
+            let base: u64 = if background { 48 } else { 38 }
+            ansi_code_number(mut codes, mut first, base)
+            ansi_code_number(mut codes, mut first, 2u64)
+            ansi_code_number(mut codes, mut first, r.to_u64())
+            ansi_code_number(mut codes, mut first, g.to_u64())
+            ansi_code_number(mut codes, mut first, b.to_u64())
+        }
+        .Indexed(index) => {
+            let base: u64 = if background { 48 } else { 38 }
+            ansi_code_number(mut codes, mut first, base)
+            ansi_code_number(mut codes, mut first, 5u64)
+            ansi_code_number(mut codes, mut first, index.to_u64())
+        }
+        _ => {
+            let code = ansi_named_code(color)
+            let actual: u64 = if code == 39u64 {
+                49u64
+            } else if background {
+                code + 10u64
+            } else {
+                code
+            }
+            ansi_code_number(mut codes, mut first, actual)
+        }
+    }
+}
+
+/// Emits a reset followed by the complete SGR state of `style` when it has
+/// any attributes or colors. A default style emits just the reset.
+priv fn ansi_push_sgr(mut out: str, style: CellStyle) {
+    out.push("\u{1b}[0m")
+    let codes = ""
+    let first = true
+    if style.bold {
+        ansi_code_number(mut codes, mut first, 1u64)
+    }
+    if style.dim {
+        ansi_code_number(mut codes, mut first, 2u64)
+    }
+    if style.italic {
+        ansi_code_number(mut codes, mut first, 3u64)
+    }
+    if style.underline {
+        ansi_code_number(mut codes, mut first, 4u64)
+    }
+    if style.reverse {
+        ansi_code_number(mut codes, mut first, 7u64)
+    }
+    if style.hidden {
+        ansi_code_number(mut codes, mut first, 8u64)
+    }
+    if style.strike {
+        ansi_code_number(mut codes, mut first, 9u64)
+    }
+    ansi_push_color(mut codes, mut first, style.fg, false)
+    ansi_push_color(mut codes, mut first, style.bg, true)
+    if codes.len() > 0u64 {
+        out.push("\u{1b}[")
+        out.push(codes)
+        out.push("m")
+    }
+}
+
+/// Whether two cells are identical in symbol, width and style.
+priv fn ansi_cell_eq(a: Cell, b: Cell) -> bool {
+    a.width == b.width && a.style == b.style && a.symbol == b.symbol
+}
+
+/// Draws `current` against `previous`, emitting only changed cells plus the
+/// cursor moves and SGR sequences needed to reach them. Different buffer
+/// dimensions are treated as a full redraw of `current`.
+pub fn diff_ansi(previous: Buffer, current: Buffer, depth: ColorDepth) -> str {
+    let out = ""
+    let same_size = previous.width == current.width && previous.height == current.height
+    let prev: Buffer = if same_size { previous.clone() } else { Buffer.new(current.width, current.height) }
+    let width = current.width
+    let height = current.height
+    let total = width * height
+    let dirty: Vec<bool> = Vec.filled(total, false)
+    let y = 0u64
+    while y < height {
+        let row = y * width
+        let x = 0u64
+        while x < width {
+            let i = row + x
+            if !ansi_cell_eq(prev.cells[i], current.cells[i]) {
+                dirty[i] = true
+            }
+            x += 1u64
+        }
+        // Rewrite a wide glyph whole when either of its two cells changed.
+        let x2 = 0u64
+        while x2 < width {
+            let i = row + x2
+            if dirty[i] {
+                if current.cells[i].width == 2u8 && x2 + 1u64 < width {
+                    dirty[i + 1u64] = true
+                }
+                if current.cells[i].width == 0u8 && x2 > 0u64 {
+                    dirty[i - 1u64] = true
+                }
+                if prev.cells[i].width == 2u8 && x2 + 1u64 < width {
+                    dirty[i + 1u64] = true
+                }
+                if prev.cells[i].width == 0u8 && x2 > 0u64 {
+                    dirty[i - 1u64] = true
+                }
+            }
+            x2 += 1u64
+        }
+        y += 1u64
+    }
+    let default_style = CellStyle {}
+    let active = CellStyle {}
+    let cursor_x: i64 = -1i64
+    let cursor_y: i64 = -1i64
+    let wrote = false
+    let y = 0u64
+    while y < height {
+        let row = y * width
+        let x = 0u64
+        while x < width {
+            let i = row + x
+            if !dirty[i] {
+                x += 1u64
+                continue
+            }
+            let start = x
+            while x < width && dirty[row + x] {
+                x += 1u64
+            }
+            let end = x
+            if cursor_y != y.to_i64() || cursor_x != start.to_i64() {
+                out.push("\u{1b}[")
+                out.push_u64(y + 1u64)
+                out.push(";")
+                out.push_u64(start + 1u64)
+                out.push("H")
+                cursor_x = start.to_i64()
+                cursor_y = y.to_i64()
+            }
+            let cx = start
+            while cx < end {
+                let i2 = row + cx
+                let cell_width = current.cells[i2].width
+                if cell_width == 0u8 {
+                    cx += 1u64
+                    continue
+                }
+                let span: u64 = if cell_width >= 2u8 && cx + 1u64 < width { 2u64 } else { 1u64 }
+                let style = current.cells[i2].style
+                if style != active {
+                    ansi_push_sgr(mut out, style)
+                    active = style
+                }
+                if current.cells[i2].symbol.is_empty() {
+                    out.push(" ")
+                } else {
+                    out.push(current.cells[i2].symbol)
+                }
+                wrote = true
+                cursor_x = (cx + span).to_i64()
+                cx += 1u64
+            }
+        }
+        y += 1u64
+    }
+    if wrote && active != default_style {
+        out.push("\u{1b}[0m")
+    }
+    out
+}
+
+/// Stateful diffing terminal: remembers the previous frame and writes only
+/// changed cells, wrapping non-empty frames in synchronized updates when
+/// enabled.
+pub struct AnsiTerminal {
+    /// Current grid width.
+    pub width: u64
+    /// Current grid height.
+    pub height: u64
+    /// Color depth.
+    pub depth: ColorDepth
+    /// Whether changed frames get synchronized update markers.
+    pub synchronized: bool
+    priv previous: Buffer
+}
+
+/// A terminal presenting `width` × `height` cells.
+pub fn AnsiTerminal.new(width: u64, height: u64, options: AnsiOptions) -> AnsiTerminal {
+    AnsiTerminal {
+        width: width,
+        height: height,
+        depth: options.depth,
+        synchronized: options.synchronized,
+        previous: Buffer.new(width, height),
+    }
+}
+
+/// Updates the stored frame and returns the bytes to write for `current`.
+/// An unchanged frame returns an empty string. A size change repaints all
+/// cells.
+pub fn AnsiTerminal.present(mut term: AnsiTerminal, current: Buffer) -> str {
+    let body = ""
+    if current.width == term.width && current.height == term.height {
+        body = diff_ansi(term.previous, current, term.depth)
+    } else {
+        body = diff_ansi(Buffer.new(current.width, current.height), current, term.depth)
+    }
+    term.width = current.width
+    term.height = current.height
+    term.previous = current.clone()
+    if body.len() == 0u64 {
+        return ""
+    }
+    if term.synchronized {
+        let framed = "\u{1b}[?2026h"
+        framed.push(body)
+        framed.push("\u{1b}[?2026l")
+        framed
+    } else {
+        body
+    }
+}

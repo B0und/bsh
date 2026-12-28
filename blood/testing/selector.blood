@@ -1,0 +1,1868 @@
+/// Selectors and duration bounds ported from `crates/nsh-testing/src/selector.rs`
+/// and `duration.rs` to pure Blood for the Native Shell rewrite.
+///
+/// Selectors match against `bsh.render.Tree`: live, non-root nodes in depth-first
+/// order. A chain part after ` >> ` looks strictly inside the views matched by
+/// the previous part. `nth=<n>` picks one match of the part before it.
+namespace bsh.testing
+
+/// A selector that did not parse, carrying the stable user-facing message.
+@derive(Eq, Show)
+pub struct SelectorError {
+    pub message: str
+}
+
+/// An invalid regular expression inside a selector.
+@derive(Eq, Show)
+pub struct RegexError {
+    pub message: str
+}
+
+// ---------------------------------------------------------------------------
+// Durations (`duration.rs`)
+// ---------------------------------------------------------------------------
+
+/// The longest a test step may last: ten years, in milliseconds.
+pub const LONGEST_WAIT_MILLIS: i64 = 315_360_000_000
+
+/// The longest a test step may last: ten years.
+pub fn longest_wait() -> std.time.Duration {
+    std.time.millis(LONGEST_WAIT_MILLIS)
+}
+
+priv const SECONDS_TOO_LARGE: f64 = 1_000_000_000.0
+
+/// Seconds as a nonnegative duration, rounded to the nearest nanosecond.
+priv fn from_seconds_f64(secs: f64) -> Option<std.time.Duration> {
+    if !secs.is_finite() || secs < 0.0 {
+        return .None
+    }
+    if secs > SECONDS_TOO_LARGE {
+        return .None
+    }
+    let whole = std.f64.floor(secs)
+    let frac = secs - whole
+    let part_ns = std.f64.round(frac * 1_000_000_000.0)
+    let total = whole.to_i64() * 1_000_000_000 + part_ns.to_i64()
+    if total < 0 {
+        return .None
+    }
+    .Some(std.time.nanos(total.to_u64()))
+}
+
+/// `ms` milliseconds as a duration, when it is finite, nonnegative,
+/// representable and no longer than [`longest_wait`].
+pub fn milliseconds(ms: f64) -> Option<std.time.Duration> {
+    if !ms.is_finite() {
+        return .None
+    }
+    let secs = ms / 1000.0
+    let .Some(time) = from_seconds_f64(secs) else {
+        return .None
+    }
+    if time <= longest_wait() {
+        .Some(time)
+    } else {
+        .None
+    }
+}
+
+/// `ms` milliseconds as a positive duration of [`milliseconds`].
+pub fn positive_milliseconds(ms: f64) -> Option<std.time.Duration> {
+    if ms > 0.0 {
+        milliseconds(ms)
+    } else {
+        .None
+    }
+}
+
+/// `ms` milliseconds as a duration of [`milliseconds`], a finite negative
+/// one standing for no time; `NaN` and infinities are no number of
+/// milliseconds either.
+pub fn milliseconds_or_zero(ms: f64) -> Option<std.time.Duration> {
+    if !ms.is_finite() {
+        return .None
+    }
+    milliseconds(std.f64.max(ms, 0.0))
+}
+
+/// `ms` milliseconds as a duration, when the millisecond count itself is
+/// representable and no longer than [`longest_wait`].
+pub fn milliseconds_u64(ms: u64) -> Option<std.time.Duration> {
+    if ms > LONGEST_WAIT_MILLIS.to_u64() {
+        return .None
+    }
+    .Some(std.time.millis(ms.to_i64()))
+}
+
+/// `ms` milliseconds as a duration, the f32 a view's long-press delay is.
+pub fn milliseconds_f32(ms: f32) -> Option<std.time.Duration> {
+    if !ms.is_finite() || ms < 0.0 {
+        return .None
+    }
+    let secs: f32 = ms / 1000.0
+    let .Some(time) = from_seconds_f64(secs.to_f64()) else {
+        return .None
+    }
+    if time <= longest_wait() {
+        .Some(time)
+    } else {
+        .None
+    }
+}
+
+/// A view's long-press delay, or why it is no length of time.
+pub fn long_press_delay(ms: f32) -> Result<std.time.Duration, str> {
+    match milliseconds_f32(ms) {
+        .Some(time) => .Ok(time)
+        .None => .Err("a long-press delay is milliseconds, not $ms")
+    }
+}
+
+/// The wall time `ms` milliseconds from the Unix epoch (before it when
+/// negative), when it is finite and representable.
+pub fn system_time(ms: f64) -> Option<std.time.Timestamp> {
+    if !ms.is_finite() {
+        return .None
+    }
+    let ns_f = ms * 1_000_000.0
+    if ns_f >= 9_223_372_036_854_775_808.0 || ns_f < -9_223_372_036_854_775_808.0 {
+        return .None
+    }
+    let ns: i64 = if ns_f < 0.0 {
+        let mag = -ns_f
+        if mag >= 9_223_372_036_854_775_808.0 {
+            std.i64.MIN
+        } else {
+            -std.f64.round(mag).to_i64()
+        }
+    } else {
+        std.f64.round(ns_f).to_i64()
+    }
+    .Some(std.time.Timestamp { ns: ns })
+}
+
+/// An error for a duration the platform's monotonic clock cannot represent.
+pub fn clock_range() -> str {
+    "the duration's end does not fit this platform's clock"
+}
+
+// ---------------------------------------------------------------------------
+// Regex subset used by selectors
+// ---------------------------------------------------------------------------
+
+priv const UNBOUNDED: u64 = std.u64.MAX
+priv const MAX_REPEAT: u64 = 10_000
+
+@derive(Copy)
+priv struct Flags {
+    ignore_case: bool = false
+    multiline: bool = false
+    dot_newline: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum ClassAtomKind {
+    Range
+    Digit
+    NotDigit
+    Word
+    NotWord
+    Space
+    NotSpace
+}
+
+@derive(Copy, Eq)
+priv struct ClassAtom {
+    kind: ClassAtomKind
+    lo: u32 = 0
+    hi: u32 = 0
+}
+
+@derive(Copy, Eq)
+priv struct CharClass {
+    negated: bool
+    ignore_case: bool
+    first: u64
+    count: u64
+}
+
+@derive(Copy, Eq)
+priv enum RegNode {
+    Empty
+    Literal { ch: u32, ignore_case: bool }
+    Any { newline: bool }
+    Class { id: u64 }
+    Start { multiline: bool }
+    End { multiline: bool }
+    TextStart
+    TextEnd
+    WordBoundary { negated: bool }
+    Seq { list: u64 }
+    Alt { list: u64 }
+    Repeat { body: u64, min: u64, max: u64 }
+}
+
+@derive(Copy, Eq)
+priv enum Escape {
+    Literal(u32)
+    Digit
+    NotDigit
+    Word
+    NotWord
+    Space
+    NotSpace
+    WordBoundary
+    NotWordBoundary
+    InputStart
+    InputEnd
+}
+
+priv struct Parser {
+    at: u64
+    flags: Flags
+    nodes: Vec<RegNode>
+    classes: Vec<CharClass>
+    atoms: Vec<ClassAtom>
+    lists: Vec<Vec<u64>>
+}
+
+/// A compiled regular expression. This is the selector-facing subset of
+/// Rust's `regex` syntax: literals, `.`, classes, groups, alternation,
+/// anchors, quantifiers and the `i`, `m` and `s` flags. Look-around,
+/// backreferences, Unicode property escapes and class set operations are
+/// rejected, as in Rust's `regex` crate.
+pub struct Regex {
+    priv root: u64
+    priv nodes: Vec<RegNode>
+    priv classes: Vec<CharClass>
+    priv atoms: Vec<ClassAtom>
+    priv lists: Vec<Vec<u64>>
+    priv text: str
+}
+
+/// Compile `pattern` in the selector regex subset.
+pub fn Regex.compile(pattern: str) -> Regex fails { RegexError } {
+    let p = Parser {
+        at: 0
+        flags: Flags {}
+        nodes: []
+        classes: []
+        atoms: []
+        lists: []
+    }
+    let root = parse_alt(pattern, mut p)?
+    if p.at < pattern.len() {
+        fail RegexError { message: "unopened group" }
+    }
+    let nodes = move p.nodes
+    let classes = move p.classes
+    let atoms = move p.atoms
+    let lists = move p.lists
+    Regex {
+        root: root
+        nodes: nodes
+        classes: classes
+        atoms: atoms
+        lists: lists
+        text: pattern.clone()
+    }
+}
+
+/// The pattern text this regex was compiled from.
+pub fn Regex.source(re: Regex) -> str {
+    re.text.clone()
+}
+
+priv fn add_node(mut p: Parser, node: RegNode) -> u64 {
+    let id = p.nodes.len()
+    p.nodes.push(node)
+    id
+}
+
+priv fn add_list(mut p: Parser, move items: Vec<u64>) -> u64 {
+    let id = p.lists.len()
+    p.lists.push(move items)
+    id
+}
+
+priv fn parse_alt(pattern: str, mut p: Parser) -> u64 fails { RegexError } {
+    let branches: Vec<u64> = []
+    loop {
+        let branch = parse_seq(pattern, mut p)?
+        branches.push(branch)
+        if p.at < pattern.len() && pattern.byte(p.at) == '|' {
+            p.at += 1u64
+        } else {
+            break
+        }
+    }
+    if branches.len() == 1 {
+        let one: u64 = branches[0]
+        return one
+    }
+    let id = add_list(mut p, move branches)
+    add_node(mut p, RegNode.Alt { list: id })
+}
+
+priv fn parse_seq(pattern: str, mut p: Parser) -> u64 fails { RegexError } {
+    let items: Vec<u64> = []
+    loop {
+        if p.at >= pattern.len() {
+            break
+        }
+        let b: u8 = pattern.byte(p.at)
+        if b == ')' || b == '|' {
+            break
+        }
+        let atom = parse_atom(pattern, mut p)?
+        let node = parse_quantifier(pattern, mut p, atom)?
+        items.push(node)
+    }
+    if items.len() == 0 {
+        return add_node(mut p, RegNode.Empty)
+    }
+    if items.len() == 1 {
+        let one: u64 = items[0]
+        return one
+    }
+    let id = add_list(mut p, move items)
+    add_node(mut p, RegNode.Seq { list: id })
+}
+
+priv fn parse_group_body(pattern: str, mut p: Parser, saved: Flags) -> u64 fails { RegexError } {
+    let inner = parse_alt(pattern, mut p)?
+    if p.at >= pattern.len() || pattern.byte(p.at) != ')' {
+        fail RegexError { message: "unclosed group" }
+    }
+    p.at += 1u64
+    p.flags = saved
+    inner
+}
+
+priv fn parse_atom(pattern: str, mut p: Parser) -> u64 fails { RegexError } {
+    let b: u8 = pattern.byte(p.at)
+    if b == '(' {
+        p.at += 1u64
+        let saved = p.flags
+        if p.at < pattern.len() && pattern.byte(p.at) == '?' {
+            p.at += 1u64
+            if p.at >= pattern.len() {
+                fail RegexError { message: "unclosed group" }
+            }
+            let next: u8 = pattern.byte(p.at)
+            if next == ':' {
+                p.at += 1u64
+                return parse_group_body(pattern, mut p, saved)?
+            }
+            if next == 'P' && p.at + 1u64 < pattern.len() && pattern.byte(p.at + 1u64) == '<' {
+                p.at += 2u64
+                while p.at < pattern.len() && pattern.byte(p.at) != '>' {
+                    p.at += 1u64
+                }
+                if p.at >= pattern.len() {
+                    fail RegexError { message: "unclosed group name" }
+                }
+                p.at += 1u64
+                return parse_group_body(pattern, mut p, saved)?
+            }
+            if next == '<' {
+                if p.at + 1u64 < pattern.len() {
+                    let n2: u8 = pattern.byte(p.at + 1u64)
+                    if n2 == '=' || n2 == '!' {
+                        fail RegexError { message: "look-around is not supported" }
+                    }
+                }
+                p.at += 1u64
+                while p.at < pattern.len() && pattern.byte(p.at) != '>' {
+                    p.at += 1u64
+                }
+                if p.at >= pattern.len() {
+                    fail RegexError { message: "unclosed group name" }
+                }
+                p.at += 1u64
+                return parse_group_body(pattern, mut p, saved)?
+            }
+            if next == '=' || next == '!' {
+                fail RegexError { message: "look-around is not supported" }
+            }
+            let new_flags = p.flags
+            let negating = false
+            while p.at < pattern.len() {
+                let f: u8 = pattern.byte(p.at)
+                if f == ':' || f == ')' {
+                    break
+                }
+                if f == '-' {
+                    negating = true
+                    p.at += 1u64
+                    continue
+                }
+                if f == 'i' {
+                    new_flags.ignore_case = !negating
+                } else if f == 'm' {
+                    new_flags.multiline = !negating
+                } else if f == 's' {
+                    new_flags.dot_newline = !negating
+                } else if f == 'u' {
+                    // Unicode is the default in this engine.
+                } else {
+                    fail RegexError { message: "unrecognized regular expression flag" }
+                }
+                p.at += 1u64
+            }
+            if p.at >= pattern.len() {
+                fail RegexError { message: "unclosed group" }
+            }
+            let term: u8 = pattern.byte(p.at)
+            p.at += 1u64
+            if term == ')' {
+                p.flags = new_flags
+                return add_node(mut p, RegNode.Empty)
+            }
+            p.flags = new_flags
+            return parse_group_body(pattern, mut p, saved)?
+        }
+        return parse_group_body(pattern, mut p, saved)?
+    }
+    if b == '[' {
+        let id = parse_class(pattern, mut p)?
+        return add_node(mut p, RegNode.Class { id: id })
+    }
+    if b == '.' {
+        p.at += 1u64
+        return add_node(mut p, RegNode.Any { newline: p.flags.dot_newline })
+    }
+    if b == '^' {
+        p.at += 1u64
+        return add_node(mut p, RegNode.Start { multiline: p.flags.multiline })
+    }
+    if b == '$' {
+        p.at += 1u64
+        return add_node(mut p, RegNode.End { multiline: p.flags.multiline })
+    }
+    if b == '\\' {
+        let esc = parse_escape(pattern, mut p)?
+        return escape_node(mut p, esc)
+    }
+    if b == '*' || b == '+' || b == '?' {
+        fail RegexError { message: "repetition operator missing expression" }
+    }
+    let decoded = std.text.decode_char(pattern, p.at)
+    p.at += decoded.len
+    let ch: u32 = decoded.c
+    add_node(mut p, RegNode.Literal { ch: ch, ignore_case: p.flags.ignore_case })
+}
+
+priv fn escape_node(mut p: Parser, esc: Escape) -> u64 {
+    match esc {
+        .Literal(ch) => add_node(mut p, RegNode.Literal { ch: ch, ignore_case: p.flags.ignore_case })
+        .Digit => add_builtin_class(mut p, .Digit)
+        .NotDigit => add_builtin_class(mut p, .NotDigit)
+        .Word => add_builtin_class(mut p, .Word)
+        .NotWord => add_builtin_class(mut p, .NotWord)
+        .Space => add_builtin_class(mut p, .Space)
+        .NotSpace => add_builtin_class(mut p, .NotSpace)
+        .WordBoundary => add_node(mut p, RegNode.WordBoundary { negated: false })
+        .NotWordBoundary => add_node(mut p, RegNode.WordBoundary { negated: true })
+        .InputStart => add_node(mut p, RegNode.TextStart)
+        .InputEnd => add_node(mut p, RegNode.TextEnd)
+    }
+}
+
+priv fn add_builtin_class(mut p: Parser, kind: ClassAtomKind) -> u64 {
+    let first = p.atoms.len()
+    p.atoms.push(ClassAtom { kind: kind, lo: 0, hi: 0 })
+    let class_id = p.classes.len()
+    p.classes.push(CharClass {
+        negated: false
+        ignore_case: p.flags.ignore_case
+        first: first
+        count: 1
+    })
+    add_node(mut p, RegNode.Class { id: class_id })
+}
+
+priv fn hex_nibble(b: u8) -> i64 {
+    if b >= '0' && b <= '9' {
+        return (b - '0').to_i64()
+    }
+    if b >= 'a' && b <= 'f' {
+        return (b - 'a').to_i64() + 10
+    }
+    if b >= 'A' && b <= 'F' {
+        return (b - 'A').to_i64() + 10
+    }
+    -1
+}
+
+priv fn parse_escape(pattern: str, mut p: Parser) -> Escape fails { RegexError } {
+    p.at += 1u64
+    if p.at >= pattern.len() {
+        fail RegexError { message: "trailing backslash" }
+    }
+    let b: u8 = pattern.byte(p.at)
+    p.at += 1u64
+    if b == 'n' {
+        let ch: u32 = '\n'
+        return Escape.Literal(ch)
+    }
+    if b == 'r' {
+        let ch: u32 = '\r'
+        return Escape.Literal(ch)
+    }
+    if b == 't' {
+        let ch: u32 = '\t'
+        return Escape.Literal(ch)
+    }
+    if b == 'f' {
+        let ch: u32 = 12u32
+        return Escape.Literal(ch)
+    }
+    if b == 'v' {
+        let ch: u32 = 11u32
+        return Escape.Literal(ch)
+    }
+    if b == '0' {
+        let ch: u32 = 0u32
+        return Escape.Literal(ch)
+    }
+    if b == 'd' {
+        return .Digit
+    }
+    if b == 'D' {
+        return .NotDigit
+    }
+    if b == 'w' {
+        return .Word
+    }
+    if b == 'W' {
+        return .NotWord
+    }
+    if b == 's' {
+        return .Space
+    }
+    if b == 'S' {
+        return .NotSpace
+    }
+    if b == 'b' {
+        return .WordBoundary
+    }
+    if b == 'B' {
+        return .NotWordBoundary
+    }
+    if b == 'A' {
+        return .InputStart
+    }
+    if b == 'z' {
+        return .InputEnd
+    }
+    if b == 'p' || b == 'P' {
+        fail RegexError { message: "Unicode property escapes are not supported" }
+    }
+    if b == 'x' || b == 'u' {
+        if p.at < pattern.len() && pattern.byte(p.at) == '{' {
+            p.at += 1u64
+            let value: u32 = 0
+            let digits: u64 = 0
+            while p.at < pattern.len() && pattern.byte(p.at) != '}' {
+                let d = hex_nibble(pattern.byte(p.at))
+                if d < 0 {
+                    fail RegexError { message: "invalid hexadecimal escape" }
+                }
+                if digits >= 6u64 {
+                    fail RegexError { message: "Unicode escape is too large" }
+                }
+                if value > 0x10ffffu32 {
+                    fail RegexError { message: "Unicode escape is too large" }
+                }
+                value = value * 16u32 + d.to_u32()
+                digits += 1u64
+                p.at += 1u64
+            }
+            if p.at >= pattern.len() || digits == 0 || value > 0x10ffffu32 {
+                fail RegexError { message: "invalid Unicode escape" }
+            }
+            p.at += 1u64
+            if value >= 0xd800u32 && value <= 0xdfff {
+                fail RegexError { message: "invalid Unicode scalar" }
+            }
+            return Escape.Literal(value)
+        }
+        let value: u32 = 0
+        let count: u64 = 0
+        while count < 2u64 {
+            if p.at >= pattern.len() {
+                fail RegexError { message: "invalid hexadecimal escape" }
+            }
+            let d = hex_nibble(pattern.byte(p.at))
+            if d < 0 {
+                fail RegexError { message: "invalid hexadecimal escape" }
+            }
+            value = value * 16u32 + d.to_u32()
+            p.at += 1u64
+            count += 1u64
+        }
+        return Escape.Literal(value)
+    }
+    if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b >= 128u8 {
+        fail RegexError { message: "unrecognized escape sequence" }
+    }
+    Escape.Literal(b.to_u32())
+}
+
+priv fn parse_class_item(pattern: str, mut p: Parser) -> ClassAtom fails { RegexError } {
+    let b: u8 = pattern.byte(p.at)
+    if b == '\\' {
+        let esc = parse_escape(pattern, mut p)?
+        match esc {
+            .Literal(ch) => ClassAtom { kind: .Range, lo: ch, hi: ch }
+            .Digit => ClassAtom { kind: .Digit, lo: 0, hi: 0 }
+            .NotDigit => ClassAtom { kind: .NotDigit, lo: 0, hi: 0 }
+            .Word => ClassAtom { kind: .Word, lo: 0, hi: 0 }
+            .NotWord => ClassAtom { kind: .NotWord, lo: 0, hi: 0 }
+            .Space => ClassAtom { kind: .Space, lo: 0, hi: 0 }
+            .NotSpace => ClassAtom { kind: .NotSpace, lo: 0, hi: 0 }
+            .WordBoundary => fail RegexError { message: "word boundary inside character class" }
+            .NotWordBoundary => fail RegexError { message: "word boundary inside character class" }
+            .InputStart => fail RegexError { message: "anchor inside character class" }
+            .InputEnd => fail RegexError { message: "anchor inside character class" }
+        }
+    } else {
+        let decoded = std.text.decode_char(pattern, p.at)
+        p.at += decoded.len
+        let ch: u32 = decoded.c
+        ClassAtom { kind: .Range, lo: ch, hi: ch }
+    }
+}
+
+priv fn parse_class(pattern: str, mut p: Parser) -> u64 fails { RegexError } {
+    p.at += 1u64
+    let negated = false
+    if p.at < pattern.len() && pattern.byte(p.at) == '^' {
+        negated = true
+        p.at += 1u64
+    }
+    let atoms: Vec<ClassAtom> = []
+    let first = true
+    let closed = false
+    while p.at < pattern.len() {
+        let b: u8 = pattern.byte(p.at)
+        if b == ']' && !first {
+            p.at += 1u64
+            closed = true
+            break
+        }
+        if b == '[' {
+            fail RegexError { message: "nested character classes are not supported" }
+        }
+        if (b == '&' || b == '~' || b == '-')
+            && p.at + 1u64 < pattern.len()
+            && pattern.byte(p.at + 1u64) == b
+        {
+            fail RegexError { message: "character class set operations are not supported" }
+        }
+        let item = parse_class_item(pattern, mut p)?
+        if item.kind == .Range
+            && p.at + 1u64 < pattern.len()
+            && pattern.byte(p.at) == '-'
+            && pattern.byte(p.at + 1u64) != ']'
+        {
+            p.at += 1u64
+            let end_item = parse_class_item(pattern, mut p)?
+            if end_item.kind != .Range {
+                fail RegexError { message: "invalid character class range" }
+            }
+            if item.lo > end_item.hi {
+                fail RegexError { message: "invalid character class range" }
+            }
+            atoms.push(ClassAtom { kind: .Range, lo: item.lo, hi: end_item.hi })
+        } else {
+            atoms.push(item)
+        }
+        first = false
+    }
+    if !closed {
+        fail RegexError { message: "unclosed character class" }
+    }
+    if atoms.len() == 0 {
+        fail RegexError { message: "empty character class" }
+    }
+    let atom_count = atoms.len()
+    let first_atom = p.atoms.len()
+    for atom in atoms {
+        p.atoms.push(atom)
+    }
+    let class_id = p.classes.len()
+    p.classes.push(CharClass {
+        negated: negated
+        ignore_case: p.flags.ignore_case
+        first: first_atom
+        count: atom_count
+    })
+    class_id
+}
+
+priv fn parse_decimal(pattern: str, mut p: Parser) -> Option<u64> {
+    let start = p.at
+    let value: u64 = 0
+    while p.at < pattern.len() {
+        let b: u8 = pattern.byte(p.at)
+        if b < '0' || b > '9' {
+            break
+        }
+        if value > MAX_REPEAT {
+            value = MAX_REPEAT + 1u64
+        } else {
+            value = value * 10u64 + (b - '0').to_u64()
+            if value > MAX_REPEAT {
+                value = MAX_REPEAT + 1u64
+            }
+        }
+        p.at += 1u64
+    }
+    if p.at == start {
+        .None
+    } else {
+        .Some(value)
+    }
+}
+
+priv fn parse_quantifier(pattern: str, mut p: Parser, atom: u64) -> u64 fails { RegexError } {
+    if p.at >= pattern.len() {
+        return atom
+    }
+    let b: u8 = pattern.byte(p.at)
+    if b != '*' && b != '+' && b != '?' && b != '{' {
+        return atom
+    }
+    let min: u64 = 0
+    let max_value: u64 = 0
+    if b == '*' {
+        p.at += 1u64
+        min = 0
+        max_value = UNBOUNDED
+    } else if b == '+' {
+        p.at += 1u64
+        min = 1
+        max_value = UNBOUNDED
+    } else if b == '?' {
+        p.at += 1u64
+        min = 0
+        max_value = 1
+    } else {
+        p.at += 1u64
+        let .Some(lo) = parse_decimal(pattern, mut p) else {
+            fail RegexError { message: "repetition quantifier expects a valid decimal" }
+        }
+        if lo > MAX_REPEAT {
+            fail RegexError { message: "repetition count is too large" }
+        }
+        if p.at < pattern.len() && pattern.byte(p.at) == '}' {
+            p.at += 1u64
+            min = lo
+            max_value = lo
+        } else if p.at < pattern.len() && pattern.byte(p.at) == ',' {
+            p.at += 1u64
+            if p.at < pattern.len() && pattern.byte(p.at) == '}' {
+                p.at += 1u64
+                min = lo
+                max_value = UNBOUNDED
+            } else {
+                let .Some(hi) = parse_decimal(pattern, mut p) else {
+                    fail RegexError { message: "repetition quantifier expects a valid decimal" }
+                }
+                if hi > MAX_REPEAT {
+                    fail RegexError { message: "repetition count is too large" }
+                }
+                if p.at >= pattern.len() || pattern.byte(p.at) != '}' {
+                    fail RegexError { message: "unclosed repetition" }
+                }
+                p.at += 1u64
+                if hi < lo {
+                    fail RegexError { message: "invalid repetition range" }
+                }
+                min = lo
+                max_value = hi
+            }
+        } else {
+            fail RegexError { message: "repetition quantifier expects a closing `}`" }
+        }
+    }
+    if p.at < pattern.len() && pattern.byte(p.at) == '?' {
+        p.at += 1u64
+    }
+    add_node(mut p, RegNode.Repeat { body: atom, min: min, max: max_value })
+}
+
+priv fn collect_scalars(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c: u32 in text.chars() {
+        out.push(c)
+    }
+    out
+}
+
+priv fn fold_char(c: u32) -> u32 {
+    if c < 128u32 {
+        if c >= 'A' && c <= 'Z' {
+            c + 32u32
+        } else {
+            c
+        }
+    } else {
+        let folded: u32 = std.text.fold_char(std.text.Char(c))
+        folded
+    }
+}
+
+priv fn is_digit_char(c: u32) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn is_word_char(c: u32) -> bool {
+    c == '_' || std.text.is_alphanumeric(std.text.Char(c))
+}
+
+priv fn class_atom_matches(atom: ClassAtom, c: u32, ignore_case: bool) -> bool {
+    match atom.kind {
+        .Range => {
+            if c >= atom.lo && c <= atom.hi {
+                return true
+            }
+            if ignore_case {
+                let fc = fold_char(c)
+                let flo = fold_char(atom.lo)
+                let fhi = fold_char(atom.hi)
+                if flo <= fhi && fc >= flo && fc <= fhi {
+                    return true
+                }
+            }
+            false
+        }
+        .Digit => is_digit_char(c)
+        .NotDigit => !is_digit_char(c)
+        .Word => is_word_char(c)
+        .NotWord => !is_word_char(c)
+        .Space => std.text.is_whitespace(std.text.Char(c))
+        .NotSpace => !std.text.is_whitespace(std.text.Char(c))
+    }
+}
+
+priv fn class_matches(re: Regex, id: u64, c: u32) -> bool {
+    let class: CharClass = re.classes[id]
+    let hit = false
+    let end = class.first + class.count
+    let i = class.first
+    while i < end {
+        let atom: ClassAtom = re.atoms[i]
+        if class_atom_matches(atom, c, class.ignore_case) {
+            hit = true
+            break
+        }
+        i += 1u64
+    }
+    if class.negated {
+        !hit
+    } else {
+        hit
+    }
+}
+
+priv fn push_unique(mut out: Vec<u64>, value: u64) {
+    if !out.contains(value) {
+        out.push(value)
+    }
+}
+
+/// Whether `pattern` occurs anywhere in `text` (the selector `TextMatch` semantics).
+pub fn Regex.is_match(re: Regex, text: str) -> bool {
+    let input = collect_scalars(text)
+    let scalar_count = input.len()
+    let start: u64 = 0
+    while start <= scalar_count {
+        let ends = eval_node(re, re.root, input.view_of(), start)
+        if ends.len() > 0 {
+            return true
+        }
+        start += 1u64
+    }
+    false
+}
+
+priv fn eval_node(re: Regex, id: u64, input: [u32], pos: u64) -> Vec<u64> {
+    let node: RegNode = re.nodes[id]
+    match node {
+        .Empty => {
+            let out: Vec<u64> = []
+            out.push(pos)
+            out
+        }
+        .Literal { ch: ch, ignore_case: ignore_case } => {
+            let out: Vec<u64> = []
+            if pos < input.len() {
+                let got: u32 = input[pos]
+                let same = if ignore_case { fold_char(got) == fold_char(ch) } else { got == ch }
+                if same {
+                    out.push(pos + 1u64)
+                }
+            }
+            out
+        }
+        .Any { newline: newline } => {
+            let out: Vec<u64> = []
+            if pos < input.len() {
+                let got: u32 = input[pos]
+                if newline || got != '\n' {
+                    out.push(pos + 1u64)
+                }
+            }
+            out
+        }
+        .Class { id: class_id } => {
+            let out: Vec<u64> = []
+            if pos < input.len() {
+                let got: u32 = input[pos]
+                if class_matches(re, class_id, got) {
+                    out.push(pos + 1u64)
+                }
+            }
+            out
+        }
+        .Start { multiline: multiline } => {
+            let out: Vec<u64> = []
+            let ok = pos == 0
+            if !ok && multiline && pos > 0 {
+                ok = input[pos - 1u64] == '\n'
+            }
+            if ok {
+                out.push(pos)
+            }
+            out
+        }
+        .End { multiline: multiline } => {
+            let out: Vec<u64> = []
+            let ok = pos == input.len()
+            if !ok && multiline && pos < input.len() {
+                ok = input[pos] == '\n'
+            }
+            if ok {
+                out.push(pos)
+            }
+            out
+        }
+        .TextStart => {
+            let out: Vec<u64> = []
+            if pos == 0 {
+                out.push(pos)
+            }
+            out
+        }
+        .TextEnd => {
+            let out: Vec<u64> = []
+            if pos == input.len() {
+                out.push(pos)
+            }
+            out
+        }
+        .WordBoundary { negated: negated } => {
+            let before = pos > 0 && is_word_char(input[pos - 1u64])
+            let after = pos < input.len() && is_word_char(input[pos])
+            let boundary = before != after
+            let out: Vec<u64> = []
+            if boundary != negated {
+                out.push(pos)
+            }
+            out
+        }
+        .Seq { list: list_id } => {
+            let frontier: Vec<u64> = []
+            frontier.push(pos)
+            for item in re.lists[list_id] {
+                let next: Vec<u64> = []
+                for at in frontier {
+                    let ends = eval_node(re, item, input, at)
+                    for end in ends {
+                        push_unique(mut next, end)
+                    }
+                }
+                frontier = next
+                if frontier.len() == 0 {
+                    break
+                }
+            }
+            frontier
+        }
+        .Alt { list: list_id } => {
+            let out: Vec<u64> = []
+            for branch in re.lists[list_id] {
+                let ends = eval_node(re, branch, input, pos)
+                for end in ends {
+                    push_unique(mut out, end)
+                }
+            }
+            out
+        }
+        .Repeat { body: body, min: min, max: max } => {
+            eval_repeat(re, body, min, max, input, pos)
+        }
+    }
+}
+
+priv fn eval_repeat(
+    re: Regex, body: u64, min: u64, max: u64, input: [u32], pos: u64,
+) -> Vec<u64> {
+    let results: Vec<u64> = []
+    if min == 0 {
+        results.push(pos)
+    }
+    let frontier: Vec<u64> = []
+    frontier.push(pos)
+    let limit: u64 = if max == UNBOUNDED { min + input.len() + 2u64 } else { max }
+    let count: u64 = 1
+    while count <= limit {
+        let next: Vec<u64> = []
+        for at in frontier {
+            let ends = eval_node(re, body, input, at)
+            for end in ends {
+                push_unique(mut next, end)
+            }
+        }
+        if next.len() == 0 {
+            break
+        }
+        if count >= min {
+            for end in next {
+                push_unique(mut results, end)
+            }
+        }
+        frontier = next
+        count += 1u64
+    }
+    results
+}
+
+// ---------------------------------------------------------------------------
+// Selectors (`selector.rs`)
+// ---------------------------------------------------------------------------
+
+/// The prefixes a selector's part may start with, in the order errors list
+/// them.
+priv const PREFIXES: str = "id, label, role, text, view"
+
+/// A parsed selector: its parts, in order, and how it was written.
+pub struct Selector {
+    pub parts: Vec<Part>
+    priv source: str
+}
+
+/// One part of a selector: what it matches, and which match it keeps.
+pub struct Part {
+    pub matcher: Matcher
+    pub nth: Option<u64>
+}
+
+/// The matcher in one selector part.
+pub enum Matcher {
+    TestId(str)
+    Label(TextMatch)
+    Text(TextMatch)
+    Role { role: str, name: Option<TextMatch> }
+    View(u64)
+    Any(str)
+}
+
+/// A text a matcher wants: exactly (spaces around either aside), or a
+/// regex's match.
+pub enum TextMatch {
+    Exact(str)
+    Regex(Regex)
+}
+
+pub fn TextMatch.matches(want: TextMatch, text: str) -> bool {
+    match want {
+        .Exact(exact) => text.trim() == exact
+        .Regex(re) => re.is_match(text)
+    }
+}
+
+priv fn find_ascii_byte(s: str, want: u8) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == want {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn rfind_ascii_byte(s: str, want: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1u64
+        if s.byte(i) == want {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn TextMatch.parse(s: str, whole: str) -> TextMatch fails { SelectorError } {
+    if !s.starts_with("/") {
+        return .Exact(s.trim())
+    }
+    let rest = s[1u64..]
+    let .Some(end) = rfind_ascii_byte(rest, '/') else {
+        return .Exact(s.trim())
+    }
+    let pattern = rest[0..end].clone()
+    let flags_text = rest[end + 1u64..].clone()
+    let inline = ""
+    for flag: u32 in flags_text.chars() {
+        match flag {
+            'i' => inline.push("i")
+            'm' => inline.push("m")
+            's' => inline.push("s")
+            'u' => ()
+            'g' => ()
+            'y' => ()
+            'd' => ()
+            other => fail SelectorError {
+                message: "`$whole`: not a regex flag: ${std.text.from_scalar(other)}"
+            }
+        }
+    }
+    let combined = if inline.is_empty() {
+        pattern.clone()
+    } else {
+        "(?$inline)$pattern"
+    }
+    let compiled = try {
+        Regex.compile(combined)?
+    } catch {
+        RegexError { message } => {
+            fail SelectorError { message: "`$whole`: $message" }
+        }
+    }
+    .Regex(compiled)
+}
+
+/// Whether `word`, before a part's first colon, has a prefix's shape: a
+/// lowercase ASCII letter, then lowercase letters, digits and `-`.
+priv fn is_prefix_word(word: str) -> bool {
+    if word.len() == 0 {
+        return false
+    }
+    let first: u8 = word.byte(0)
+    if first < 'a' || first > 'z' {
+        return false
+    }
+    let i: u64 = 1
+    while i < word.len() {
+        let b: u8 = word.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn Matcher.parse(s: str, whole: str) -> Matcher fails { SelectorError } {
+    let .Some(colon) = find_ascii_byte(s, ':') else {
+        return .Any(s.clone())
+    }
+    let word = s[0..colon].clone()
+    let value = s[colon + 1u64..].clone()
+    if word == "id" {
+        return .TestId(value)
+    }
+    if word == "label" {
+        return .Label(TextMatch.parse(value, whole)?)
+    }
+    if word == "text" {
+        return .Text(TextMatch.parse(value, whole)?)
+    }
+    if word == "role" {
+        let .Some(at) = find_ascii_byte(value, '[') else {
+            return .Role { role: value, name: .None }
+        }
+        if !value.ends_with("]") {
+            fail SelectorError { message: "`$whole`: `[` without its `]`" }
+        }
+        let close = value.len() - 1u64
+        let role = value[0..at].clone()
+        let name_text = value[at + 1u64..close].clone()
+        let name = TextMatch.parse(name_text, whole)?
+        return .Role { role: role, name: .Some(name) }
+    }
+    if word == "view" {
+        let n = match parse_index(value, std.u32.MAX.to_u64()) {
+            .Ok(v) => v
+            .Err(e) => fail SelectorError { message: "`$whole`: not a view id: $e" }
+        }
+        return .View(n)
+    }
+    if is_prefix_word(word) {
+        fail SelectorError {
+            message: "`$whole`: unknown selector prefix `$word:`; known: ${PREFIXES}. `text:$s` matches it as a text"
+        }
+    }
+    .Any(s.clone())
+}
+
+pub fn Selector.parse(s: str) -> Selector fails { SelectorError } {
+    if s.trim().is_empty() {
+        fail SelectorError { message: "`$s`: an empty selector" }
+    }
+    let parts: Vec<Part> = []
+    for raw in s.split(" >> ") {
+        let piece = raw.trim()
+        if piece.is_empty() {
+            fail SelectorError { message: "`$s`: an empty selector part" }
+        }
+        if piece.starts_with("nth=") {
+            let after = piece[4u64..].clone()
+            let n = match parse_usize(after) {
+                .Ok(v) => v
+                .Err(e) => fail SelectorError {
+                    message: "`$s`: `$piece`: not an index: $e"
+                }
+            }
+            if parts.len() == 0 {
+                fail SelectorError { message: "`$s`: `nth=` follows what it picks from" }
+            }
+            let last_idx = parts.len() - 1u64
+            parts[last_idx].nth = .Some(n)
+            continue
+        }
+        let parsed = Matcher.parse(piece, s)?
+        parts.push(Part { matcher: parsed, nth: .None })
+    }
+    Selector { parts: parts, source: s.clone() }
+}
+
+/// Every part but the last, which names a span inside those views.
+pub fn Selector.scope(selector: Selector) -> Option<Selector> {
+    if selector.parts.len() < 2 {
+        return .None
+    }
+    let kept: Vec<Part> = []
+    let end = selector.parts.len() - 1u64
+    for i in 0..end {
+        kept.push(selector.parts[i].clone())
+    }
+    .Some(Selector { parts: kept, source: selector.source.clone() })
+}
+
+/// How the selector was written.
+pub fn Selector.to_str(selector: Selector) -> str {
+    selector.source.clone()
+}
+
+priv fn parse_usize(text: str) -> Result<u64, str> {
+    parse_index(text, std.u64.MAX)
+}
+
+priv fn parse_index(text: str, limit: u64) -> Result<u64, str> {
+    if text.len() == 0 {
+        return .Err("cannot parse integer from empty string")
+    }
+    let i: u64 = 0
+    if text.byte(0) == '+' {
+        if text.len() == 1 {
+            return .Err("cannot parse integer from empty string")
+        }
+        i = 1
+    }
+    let value: u64 = 0
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b < '0' || b > '9' {
+            return .Err("invalid digit found in string")
+        }
+        let digit: u64 = (b - '0').to_u64()
+        if value > (limit - digit) / 10u64 {
+            return .Err("number too large to fit in target type")
+        }
+        value = value * 10u64 + digit
+        i += 1u64
+    }
+    .Ok(value)
+}
+
+// ---------------------------------------------------------------------------
+// Matching against `bsh.render.Tree`
+// ---------------------------------------------------------------------------
+
+/// Node ids on screen: live non-root nodes, depth-first in child order.
+/// A tree assembled without parent/child links falls back to index order.
+priv fn visible_nodes(tree: bsh.render.Tree) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if tree.nodes.len() > 1 {
+        let stack: Vec<u32> = []
+        let i = tree.nodes[1u64].children.len()
+        while i > 0 {
+            i -= 1u64
+            let child = tree.nodes[1u64].children[i]
+            stack.push(child)
+        }
+        while stack.try_pop() is .Some(id) {
+            let idx = id.to_u64()
+            if idx >= tree.nodes.len() {
+                continue
+            }
+            if !tree.nodes[idx].live || tree.nodes[idx].kind == .Root {
+                continue
+            }
+            out.push(id)
+            let j = tree.nodes[idx].children.len()
+            while j > 0 {
+                j -= 1u64
+                let child = tree.nodes[idx].children[j]
+                stack.push(child)
+            }
+        }
+    }
+    if out.len() == 0 {
+        let idx: u64 = 1
+        while idx < tree.nodes.len() {
+            if tree.nodes[idx].live && tree.nodes[idx].kind != .Root {
+                out.push(idx.to_u32())
+            }
+            idx += 1u64
+        }
+    }
+    out
+}
+
+priv fn is_inside(tree: bsh.render.Tree, id: u32, ancestor: u32) -> bool {
+    let at = id.to_u64()
+    let guard: u64 = 0
+    while at < tree.nodes.len() && guard < tree.nodes.len() {
+        let parent = tree.nodes[at].parent
+        if parent == 0 {
+            return false
+        }
+        if parent == ancestor {
+            return true
+        }
+        at = parent.to_u64()
+        guard += 1u64
+    }
+    false
+}
+
+priv fn node_test_id_matches(tree: bsh.render.Tree, id: u32, want: str) -> bool {
+    let idx = id.to_u64()
+    if idx >= tree.nodes.len() {
+        return false
+    }
+    tree.nodes[idx].test_id.len() > 0 && tree.nodes[idx].test_id == want
+}
+
+priv fn node_label_matches(
+    tree: bsh.render.Tree, id: u32, want: TextMatch,
+) -> bool {
+    let idx = id.to_u64()
+    if idx >= tree.nodes.len() {
+        return false
+    }
+    tree.nodes[idx].label.len() > 0 && want.matches(tree.nodes[idx].label)
+}
+
+priv fn node_label_exact(tree: bsh.render.Tree, id: u32, want: str) -> bool {
+    let idx = id.to_u64()
+    if idx >= tree.nodes.len() {
+        return false
+    }
+    tree.nodes[idx].label.len() > 0 && tree.nodes[idx].label == want
+}
+
+priv fn node_shows_text(tree: bsh.render.Tree, id: u32, want: TextMatch) -> bool {
+    let idx = id.to_u64()
+    if idx >= tree.nodes.len() {
+        return false
+    }
+    let kind = tree.nodes[idx].kind
+    let span_count = tree.nodes[idx].spans.len()
+    if (kind == .Text || kind == .Literal || kind == .Input) && span_count == 0 {
+        if want.matches(tree.nodes[idx].content) {
+            return true
+        }
+    } else if (kind == .Text || kind == .Literal || kind == .Input)
+        && tree.nodes[idx].content.len() > 0
+    {
+        if want.matches(tree.nodes[idx].content) {
+            return true
+        }
+    }
+    for span in tree.nodes[idx].spans {
+        if want.matches(span.text) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn node_role_matches(
+    tree: bsh.render.Tree, id: u32, role: str, name: Option<TextMatch>,
+) -> bool {
+    // `bsh.render.Node` has no accessibility role or accessibility-hidden
+    // flag yet; role matching is parsed but cannot match a tree node.
+    let _ = tree
+    let _ = id
+    let _ = role
+    let _ = name
+    false
+}
+
+pub fn Selector.resolve(selector: Selector, tree: bsh.render.Tree) -> Vec<u32> {
+    let layers = visible_nodes(tree)
+    let scope_ids: Vec<u32> = []
+    let has_scope = false
+    let found: Vec<u32> = []
+    for part in selector.parts {
+        let candidates: Vec<u32> = []
+        for id in layers {
+            if has_scope {
+                let inside = for scope_id in scope_ids {
+                    if is_inside(tree, id, scope_id) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !inside {
+                    continue
+                }
+            }
+            candidates.push(id)
+        }
+        found.clear()
+        let nth = part.nth
+        let matcher = part.matcher.clone()
+        match matcher {
+            .Any(want) => {
+                for id in candidates {
+                    if node_test_id_matches(tree, id, want) {
+                        found.push(id)
+                    }
+                }
+                if found.len() == 0 {
+                    for id in candidates {
+                        if node_label_exact(tree, id, want) {
+                            found.push(id)
+                        }
+                    }
+                }
+                if found.len() == 0 {
+                    let exact: TextMatch = .Exact(want.trim().clone())
+                    for id in candidates {
+                        if node_shows_text(tree, id, exact) {
+                            found.push(id)
+                        }
+                    }
+                }
+            }
+            .TestId(want) => {
+                for id in candidates {
+                    if node_test_id_matches(tree, id, want) {
+                        found.push(id)
+                    }
+                }
+            }
+            .Label(want) => {
+                for id in candidates {
+                    if node_label_matches(tree, id, want) {
+                        found.push(id)
+                    }
+                }
+            }
+            .Text(want) => {
+                for id in candidates {
+                    if node_shows_text(tree, id, want) {
+                        found.push(id)
+                    }
+                }
+            }
+            .Role { role, name } => {
+                for id in candidates {
+                    if node_role_matches(tree, id, role, name) {
+                        found.push(id)
+                    }
+                }
+            }
+            .View(want) => {
+                for id in candidates {
+                    if id.to_u64() == want {
+                        found.push(id)
+                    }
+                }
+            }
+        }
+        if nth is .Some(n) {
+            if n < found.len() {
+                let chosen: u32 = found[n]
+                let only: Vec<u32> = []
+                only.push(chosen)
+                found = only
+            } else {
+                found.clear()
+            }
+        }
+        scope_ids = found.clone()
+        has_scope = true
+    }
+    found
+}
+
+/// How many live views in `tree` match `selector`.
+pub fn Selector.count(selector: Selector, tree: bsh.render.Tree) -> u64 {
+    selector.resolve(tree).len()
+}
+
+/// Whether any live view in `tree` matches `selector`.
+pub fn Selector.matches(selector: Selector, tree: bsh.render.Tree) -> bool {
+    selector.resolve(tree).len() > 0
+}
+
+/// The view `selector` matches inside `target`: a strict descendant, so
+/// `None` when the match is `target` itself.
+pub fn Selector.match_inside(
+    selector: Selector, tree: bsh.render.Tree, target: u32,
+) -> Option<u32> {
+    for id in selector.resolve(tree) {
+        if is_inside(tree, id, target) {
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+priv fn collect_shown_text(tree: bsh.render.Tree, id: u32, mut out: str) {
+    let idx = id.to_u64()
+    if idx >= tree.nodes.len() || !tree.nodes[idx].live {
+        return
+    }
+    let kind = tree.nodes[idx].kind
+    if kind == .Text || kind == .Literal {
+        if tree.nodes[idx].spans.len() == 0 {
+            out.push(tree.nodes[idx].content)
+        } else {
+            for span in tree.nodes[idx].spans {
+                out.push(span.text)
+            }
+        }
+    }
+    let i: u64 = 0
+    while i < tree.nodes[idx].children.len() {
+        let child = tree.nodes[idx].children[i]
+        collect_shown_text(tree, child, mut out)
+        i += 1u64
+    }
+}
+
+/// The shown text of each matching view, in resolution order.
+pub fn Selector.match_texts(selector: Selector, tree: bsh.render.Tree) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in selector.resolve(tree) {
+        let text = ""
+        collect_shown_text(tree, id, mut text)
+        out.push(text)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn parse_error_text(source: str) -> str {
+    try {
+        let _ = Selector.parse(source)?
+        ""
+    } catch {
+        SelectorError { message } => message
+    }
+}
+
+priv fn parse_matcher_only(source: str) -> Matcher fails { SelectorError } {
+    let selector = Selector.parse(source)?
+    assert selector.parts.len() == 1
+    selector.parts[0].matcher.clone()
+}
+
+priv fn exact_matches(want: TextMatch, expected: str) -> bool {
+    match want {
+        .Exact(value) => value == expected
+        .Regex(_) => false
+    }
+}
+
+priv fn add_tree_node(
+    mut tree: bsh.render.Tree,
+    parent: u32,
+    kind: bsh.render.Kind,
+    test_id: str,
+    label: str,
+    content: str,
+) -> u32 {
+    let id = tree.nodes.len().to_u32()
+    tree.nodes.push(bsh.render.Node {
+        kind: kind
+        parent: parent
+        test_id: test_id.clone()
+        label: label.clone()
+        content: content.clone()
+    })
+    tree.nodes[parent.to_u64()].children.push(id)
+    id
+}
+
+priv fn sample_tree() -> bsh.render.Tree {
+    let tree = bsh.render.Tree.new()
+    let card = add_tree_node(mut tree, 1u32, .View, "card", "Card label", "")
+    let save = add_tree_node(mut tree, card, .View, "save", "Save", "")
+    let _title = add_tree_node(mut tree, save, .Text, "", "", "  Save  ")
+    let _total = add_tree_node(mut tree, card, .Text, "", "", "Total: 5")
+    let _input = add_tree_node(mut tree, 1u32, .Input, "draft", "", "Draft text")
+    let _ = add_tree_node(mut tree, 1u32, .Text, "", "", "Buy milk")
+    tree
+}
+
+test "selectors parse" {
+    assert (parse_matcher_only("id:save")?) is .TestId("save")
+    let label = parse_matcher_only("label:Close")?
+    let is_label_exact = match label {
+        .Label(tm) => exact_matches(tm, "Close")
+        _ => false
+    }
+    assert is_label_exact
+    let plus = parse_matcher_only("text:+1")?
+    let is_plus = match plus {
+        .Text(tm) => exact_matches(tm, "+1")
+        _ => false
+    }
+    assert is_plus
+    assert (parse_matcher_only("view:20")?) is .View(20u64)
+    assert (parse_matcher_only("Total: 5")?) is .Any("Total: 5")
+    assert (parse_matcher_only("12:30")?) is .Any("12:30")
+    assert (parse_matcher_only("a b: c")?) is .Any("a b: c")
+    let tapped = parse_matcher_only("text:tapped: solo")?
+    let is_tapped = match tapped {
+        .Text(tm) => exact_matches(tm, "tapped: solo")
+        _ => false
+    }
+    assert is_tapped
+    assert (parse_matcher_only("id:row:2")?) is .TestId("row:2")
+    let role = parse_matcher_only("role:button[Save]")?
+    let role_ok = match role {
+        .Role { role: r, name: n } => {
+            if r != "button" {
+                false
+            } else {
+                match n {
+                    .Some(tm) => exact_matches(tm, "Save")
+                    .None => false
+                }
+            }
+        }
+        _ => false
+    }
+    assert role_ok
+    let switch = parse_matcher_only("role:switch")?
+    assert switch is .Role { role: "switch", name: .None }
+    let regex = parse_matcher_only("text:/^buy/i")?
+    let regex_ok = match regex {
+        .Text(tm) => tm.matches("Buy milk") && !tm.matches("To buy")
+        _ => false
+    }
+    assert regex_ok
+    let chain = Selector.parse("id:card >> text:Save >> nth=1")?
+    assert chain.parts.len() == 2
+    assert chain.parts[1].nth == .Some(1u64)
+    assert chain.to_str() == "id:card >> text:Save >> nth=1"
+    assert parse_error_text("view:x") == "`view:x`: not a view id: invalid digit found in string"
+    assert parse_error_text("nth=0").contains("follows")
+    assert parse_error_text("text:/a/x").contains("not a regex flag")
+}
+
+test "unknown prefixes are errors" {
+    assert parse_error_text("tapped: solo") == "`tapped: solo`: unknown selector prefix `tapped:`; known: id, label, role, text, view. `text:tapped: solo` matches it as a text"
+    for source in ["a:b", "test-id:save", "x2:y", "https://example.com"] {
+        assert parse_error_text(source).contains("unknown selector prefix")
+    }
+    let chained = parse_error_text("id:card >> placeholder:Search")
+    assert chained.contains("unknown selector prefix `placeholder:`")
+}
+
+test "empty selectors and segments are errors" {
+    for source in ["", "   ", "\t", "\t\n"] {
+        assert parse_error_text(source) == "`$source`: an empty selector"
+    }
+    for source in [
+        " >> ",
+        "id:card >> ",
+        " >> text:Save",
+        "id:card >>  >> text:Save",
+        "id:card >>   >> nth=0",
+        "id:card >> nth=0 >> ",
+    ] {
+        assert parse_error_text(source) == "`$source`: an empty selector part"
+    }
+    let empty_text = parse_matcher_only("text:")?
+    let empty_text_ok = match empty_text {
+        .Text(tm) => exact_matches(tm, "")
+        _ => false
+    }
+    assert empty_text_ok
+    let empty_label = parse_matcher_only("label:")?
+    let empty_label_ok = match empty_label {
+        .Label(tm) => exact_matches(tm, "")
+        _ => false
+    }
+    assert empty_label_ok
+    assert (parse_matcher_only("id:")?) is .TestId("")
+    let spaced = Selector.parse("id:card >>  text:Save")?
+    assert spaced.parts.len() == 2
+    assert spaced.parts[0].matcher is .TestId("card")
+    let spaced_text = match spaced.parts[1].matcher {
+        .Text(tm) => exact_matches(tm, "Save")
+        _ => false
+    }
+    assert spaced_text
+    let chained = Selector.parse("id:card >> text:Save >> nth=1")?
+    assert chained.parts.len() == 2
+    assert chained.parts[1].nth == .Some(1u64)
+}
+
+test "selectors resolve against a render tree" {
+    let tree = sample_tree()
+    let by_id = Selector.parse("id:save")?
+    let found = by_id.resolve(tree)
+    assert found.len() == 1
+    assert found[0] == 3u32
+    assert by_id.count(tree) == 1
+    assert by_id.matches(tree)
+    let card_text = Selector.parse("id:card >> text:Save")?
+    let inside = card_text.resolve(tree)
+    assert inside.len() == 1
+    assert inside[0] == 4u32
+    let card_title = Selector.parse("id:card >> text:/save/i")?
+    assert card_title.count(tree) == 1
+    let nth = Selector.parse("text:Save >> nth=0")?
+    let nth_found = nth.resolve(tree)
+    assert nth_found.len() == 1
+    assert nth_found[0] == 4u32
+    let any_label = Selector.parse("Card label")?
+    assert any_label.count(tree) == 1
+    let draft = Selector.parse("text:Draft text")?
+    assert draft.count(tree) == 1
+    let total = Selector.parse("Total: 5")?
+    assert total.count(tree) == 1
+    let chained_scope = Selector.parse("id:card >> nth=0 >> text:Total: 5")?
+    assert chained_scope.count(tree) == 1
+    let scoped = Selector.parse("id:card >> text:Total: 5")?
+    let scope = scoped.scope()
+    match scope {
+        .Some(s) => {
+            assert s.parts.len() == 1
+            assert s.to_str() == "id:card >> text:Total: 5"
+            assert s.count(tree) == 1
+        }
+        .None => {
+            assert false
+        }
+    }
+    let role = Selector.parse("role:button[Save]")?
+    assert role.count(tree) == 0
+    let text = Selector.parse("id:card")?
+    let shown = text.match_texts(tree)
+    assert shown.len() == 1
+    assert shown[0] == "  Save  Total: 5"
+    let match_inside = scoped.match_inside(tree, 2u32)
+    assert match_inside is .Some(5u32)
+    let self_inside = Selector.parse("id:save")?
+    assert self_inside.match_inside(tree, 3u32) is .None
+}
+
+test "regex literals classes groups and flags" {
+    let grouped = Regex.compile("^a(b|c)+d$")?
+    assert grouped.is_match("abcd")
+    assert grouped.is_match("acccd")
+    assert !grouped.is_match("ad")
+    let alt = Regex.compile("dog|cat")?
+    assert alt.is_match("my cat")
+    let word = Regex.compile(r"\bword\b")?
+    assert word.is_match("a word!")
+    assert !word.is_match("sword")
+    let flags = Regex.compile("(?i)^hello$")?
+    assert flags.is_match("HeLLo")
+    let multi = Regex.compile(r"(?m)^b$")?
+    assert multi.is_match("a\nb\nc")
+    let dot = Regex.compile(r"(?s)a.b")?
+    assert dot.is_match("a\nb")
+    let cls = Regex.compile(r"[a-c]+\d\w?")?
+    assert cls.is_match("abc7_")
+    assert !cls.is_match("xyz")
+    let counted = Regex.compile("a{2,3}")?
+    assert counted.is_match("aa")
+    assert counted.is_match("aaa")
+    assert !counted.is_match("a")
+    let bad = try {
+        let _ = Regex.compile("[")?
+        true
+    } catch {
+        RegexError { .. } => false
+    }
+    assert !bad
+}
+
+// ---------------------------------------------------------------------------
+// Duration tests based on `duration.rs`
+// ---------------------------------------------------------------------------
+
+test "milliseconds accept zero and the longest wait only" {
+    let longest_ms = LONGEST_WAIT_MILLIS.to_f64()
+    assert milliseconds(-0.0) == .Some(std.time.millis(0))
+    assert milliseconds(longest_ms) == .Some(longest_wait())
+    assert milliseconds(longest_ms + 1.0) == .None
+    assert milliseconds(-1.0) == .None
+}
+
+test "finite negative waits are zero but infinities are not" {
+    assert milliseconds_or_zero(-0.0) == .Some(std.time.millis(0))
+    assert milliseconds_or_zero(-1.0) == .Some(std.time.millis(0))
+    assert milliseconds_or_zero(std.f64.NEG_INFINITY) == .None
+    assert milliseconds_or_zero(std.f64.INFINITY) == .None
+    assert milliseconds_or_zero(std.f64.NAN) == .None
+}
+
+test "system time reads before the epoch" {
+    let ms = -3653.0 * 24.0 * 60.0 * 60.0 * 1000.0
+    let expected = std.time.parse_rfc3339("1960-01-01T00:00:00Z")?
+    assert system_time(ms) == .Some(expected)
+}
+
+test "long press delays reject negative nan and infinite values" {
+    assert long_press_delay(0.0).is_ok()
+    assert long_press_delay(-1.0).is_err()
+    assert long_press_delay(std.f32.NAN).is_err()
+    assert long_press_delay(std.f32.INFINITY).is_err()
+}
+
+test "positive and whole millisecond conversions bound the wait" {
+    assert positive_milliseconds(0.0) == .None
+    assert positive_milliseconds(1.0) == .Some(std.time.millis(1))
+    assert milliseconds_u64(0) == .Some(std.time.millis(0))
+    assert milliseconds_u64(LONGEST_WAIT_MILLIS.to_u64()) == .Some(longest_wait())
+    assert milliseconds_u64(LONGEST_WAIT_MILLIS.to_u64() + 1u64) == .None
+    assert milliseconds_f32(0.0) == .Some(std.time.millis(0))
+    assert milliseconds_f32(-1.0) == .None
+    assert milliseconds_f32(std.f32.NAN) == .None
+    assert milliseconds_f32(std.f32.INFINITY) == .None
+    assert clock_range() == "the duration's end does not fit this platform's clock"
+}

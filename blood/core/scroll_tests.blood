@@ -1,0 +1,2019 @@
+/// Tests for `bsh.scroll`, porting the numerical and behavioral cases from
+/// `nsh_core::scroll`, `scroll::wheel_glide` and `scroll::handoff`.
+namespace bsh.scroll
+
+priv fn st_p(v: f32) -> bsh.geometry.Points {
+    bsh.geometry.Points.new(v)
+}
+
+priv fn st_off(x: f32, y: f32) -> Offset {
+    Offset.new(st_p(x), st_p(y))
+}
+
+priv fn st_y(v: f32) -> Offset {
+    Offset.new(bsh.geometry.Points.ZERO, st_p(v))
+}
+
+priv fn st_sz(w: f32, h: f32) -> bsh.geometry.Size {
+    bsh.geometry.Size.new(w, h)
+}
+
+priv fn st_geo(x: f32, y: f32) -> bsh.geometry.Point {
+    bsh.geometry.point(x, y)
+}
+
+priv fn st_close(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 0.01
+}
+
+priv fn st_near(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) < eps
+}
+
+priv fn st_at(pair: (f32, f32), x: f32, y: f32) -> bool {
+    pair.0 == x && pair.1 == y
+}
+
+priv fn st_some_at(value: Option<(f32, f32)>, x: f32, y: f32) -> bool {
+    match value {
+        .Some(pair) => pair.0 == x && pair.1 == y
+        .None => false
+    }
+}
+
+priv fn st_frame() -> f64 {
+    1000.0 / 60.0
+}
+
+priv fn st_notch(time: f64) -> Notches {
+    Notches.new(1.0, time)
+}
+
+priv fn st_state(cw: f32, ch: f32, horizontal: bool) -> ScrollState {
+    let s = ScrollState {}
+    s.content = st_sz(cw, ch)
+    s.horizontal = horizontal
+    s
+}
+
+priv fn st_host(state: ScrollState) -> ScrollHost {
+    ScrollHost.new(state, st_sz(300.0, 500.0))
+}
+
+priv fn st_zooming(cw: f32, ch: f32) -> ScrollHost {
+    let s = st_state(cw, ch, false)
+    s.can_zoom = true
+    s.behavior.min_zoom = 0.5
+    s.behavior.max_zoom = 4.0
+    st_host(s)
+}
+
+priv fn st_report_offset(report: Report) -> Offset {
+    match report {
+        .Scroll { offset, .. } => offset
+        .Zoom { .. } => st_off(0.0, 0.0)
+    }
+}
+
+priv fn st_report_applied(report: Report) -> u32 {
+    match report {
+        .Scroll { applied, .. } => applied
+        .Zoom { .. } => 0
+    }
+}
+
+priv fn st_last_report(h: ScrollHost) -> Report {
+    h.reports[h.reports.len() - 1]
+}
+
+priv fn st_last_moved(h: ScrollHost) -> Offset {
+    h.moved[h.moved.len() - 1]
+}
+
+priv fn st_last_event(h: ScrollHost) -> ScrollEventKind {
+    h.events[h.events.len() - 1]
+}
+
+priv fn st_log_event(entry: LogEntry, kind: ScrollEventKind) -> bool {
+    match entry {
+        .Event { kind: k } => k == kind
+        _ => false
+    }
+}
+
+priv fn st_log_scroll(entry: LogEntry) -> bool {
+    entry is .Scroll { .. }
+}
+
+test "rubber band resists overscroll and clamps when not bouncing" {
+    assert drag_position(50.0, 0.0, 100.0, 400.0, true) == 50.0
+    let over = drag_position(-100.0, 0.0, 100.0, 400.0, true)
+    assert over < 0.0 && over > -100.0
+    let more = drag_position(-400.0, 0.0, 100.0, 400.0, true)
+    assert more < over && more > -400.0 * 0.55
+    assert drag_position(-100.0, 0.0, 100.0, 400.0, false) == 0.0
+    assert drag_position(300.0, 0.0, 100.0, 400.0, false) == 100.0
+    assert drag_position(150.0, 0.0, 100.0, 400.0, true) > 100.0
+    assert dragged(st_p(50.0), st_p(0.0), st_p(100.0), st_p(400.0), true) == st_p(50.0)
+    assert rubber(1_000_000.0, 400.0) < 400.0
+    assert rubber(1_000_000.0, 400.0) > 0.0
+    assert rubber(0.0, 0.0) == 0.0
+}
+
+test "glide integrates to projection and is frame-rate independent" {
+    let r = 0.998
+    let pos = 0.0
+    let v = 2.0
+    let i: u64 = 0
+    while i < 2000 {
+        let (d, nv) = glide_step(v, r, 16.0)
+        pos += d
+        v = nv
+        i += 1
+    }
+    let end = projected(bsh.geometry.Points.ZERO, 2.0, r).value
+    assert st_near(pos, end, 1.0)
+    let (a, _) = glide_step(2.0, r, 32.0)
+    let (b1, v1) = glide_step(2.0, r, 16.0)
+    let (b2, _) = glide_step(v1, r, 16.0)
+    assert st_near(a, b1 + b2, 0.001)
+}
+
+test "rates and snapping targets follow scroll behavior" {
+    let b = ScrollBehavior {}
+    assert rate(b) == 0.998
+    b.paging = true
+    assert rate(b) == 0.99
+    b.deceleration = 0.95
+    assert rate(b) == 0.95
+
+    let paging = ScrollBehavior {}
+    paging.paging = true
+    let r = rate(paging)
+    let t0 = paging.snap_target(
+        st_p(250.0),
+        projected(st_p(250.0), 0.0, r),
+        0.0,
+        st_p(400.0),
+        st_p(1600.0),
+    )
+    assert t0 == .Some(st_p(400.0))
+    let t1 = paging.snap_target(
+        st_p(100.0),
+        projected(st_p(100.0), 1.0, r),
+        1.0,
+        st_p(400.0),
+        st_p(1600.0),
+    )
+    assert t1 == .Some(st_p(400.0))
+    let t2 = paging.snap_target(
+        st_p(300.0),
+        projected(st_p(300.0), -1.0, r),
+        -1.0,
+        st_p(400.0),
+        st_p(1600.0),
+    )
+    assert t2 == .Some(st_p(0.0))
+
+    let interval = ScrollBehavior {}
+    interval.snap_interval = st_p(100.0)
+    assert interval.snap_target(st_p(140.0), st_p(140.0), 0.0, st_p(400.0), st_p(1600.0))
+        == .Some(st_p(100.0))
+    let center = ScrollBehavior {}
+    center.snap_interval = st_p(100.0)
+    center.snap_alignment = .Center
+    assert center.snap_target(st_p(150.0), st_p(150.0), 0.0, st_p(400.0), st_p(1600.0))
+        == .Some(st_p(150.0))
+    let offsets = ScrollBehavior {}
+    offsets.snap_offsets.push(st_p(120.0))
+    offsets.snap_offsets.push(st_p(380.0))
+    assert offsets.snap_target(st_p(370.0), st_p(370.0), 0.0, st_p(400.0), st_p(1000.0))
+        == .Some(st_p(380.0))
+    let none = ScrollBehavior {}
+    assert none.snap_target(st_p(140.0), st_p(140.0), 0.0, st_p(400.0), st_p(1600.0)).is_none()
+}
+
+test "snap durations and ease out match the UIKit curve" {
+    assert snap_duration(st_p(0.2), 1.0) == 0.0
+    assert snap_duration(st_p(100.0), -1.0) == ANIMATION
+    assert snap_duration(st_p(300.0), 1.0) == 600.0
+    assert snap_duration(st_p(300.0), 3.0) == 300.0
+    assert ease_out(1.0) == 1.0
+    assert ease_out(2.0) == 1.0
+    assert ease_out(0.5) == 0.875
+}
+
+test "indicator geometry timing and insets match NSH" {
+    assert span(400.0, 400.0, 0.0, 0.0, 0.0).is_none()
+    let first = span(400.0, 1600.0, 0.0, 0.0, 0.0)
+    let (s0, l0) = match first {
+        .Some(v) => v
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert s0 == 2.0
+    assert st_close(l0, 99.0)
+    let second = span(400.0, 1600.0, 1200.0, 0.0, 0.0)
+    let (s1, l1) = match second {
+        .Some(v) => v
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert st_close(s1 + l1, 398.0)
+    let over = span(400.0, 1600.0, -50.0, 0.0, 0.0)
+    match over {
+        .Some((_, l2)) => assert l2 < l0
+        .None => assert false
+    }
+    assert indicator_span(st_p(400.0), st_p(1600.0), st_p(0.0)) == .Some((st_p(s0), st_p(l0)))
+    assert indicator_alpha(0.0) == 1.0
+    assert indicator_alpha(INDICATOR_HOLD + INDICATOR_FADE) == 0.0
+    let hold: Option<u64> = indicator_hold_left(100.0)
+    assert hold == .Some(600u64)
+    assert indicator_hold_left(INDICATOR_HOLD).is_none()
+}
+
+test "thumb geometry, insets and visible clipping match NSH" {
+    let (s0, l0) = match span(400.0, 1600.0, 0.0, 50.0, 100.0) {
+        .Some(v) => v
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert s0 == 50.0 + INDICATOR_MARGIN
+    let (s1, l1) = match span(400.0, 1600.0, 1200.0, 50.0, 100.0) {
+        .Some(v) => v
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert st_close(s1 + l1, 300.0 - INDICATOR_MARGIN)
+    assert l0 < 99.0 && st_close(l0, 246.0 / 4.0)
+    assert span(400.0, 1600.0, 0.0, 200.0, 195.0).is_none()
+    assert span(400.0, 1600.0, 0.0, -10.0, 0.0) == span(400.0, 1600.0, 0.0, 0.0, 0.0)
+    assert indicator_span_within(
+        st_p(400.0),
+        st_p(1600.0),
+        st_p(0.0),
+        st_p(50.0),
+        st_p(100.0),
+    ) == .Some((st_p(s0), st_p(l0)))
+
+    let (base_s0, base_l0) = match span(400.0, 1600.0, 0.0, 0.0, 0.0) {
+        .Some(v) => v
+        .None => {
+            assert false
+            return
+        }
+    }
+    let travel = 400.0 - 2.0 * INDICATOR_MARGIN - base_l0
+    let end = thumb_scroll(st_p(travel), st_p(1200.0), st_p(travel)).value
+    assert st_close(end, 1200.0)
+    let placed = match span(400.0, 1600.0, end, 0.0, 0.0) {
+        .Some((s, _)) => s
+        .None => 0.0
+    }
+    assert st_close(placed - base_s0, travel)
+    assert thumb_scroll(st_p(-10.0), st_p(1200.0), st_p(travel)).value < 0.0
+    assert thumb_scroll(st_p(10.0), st_p(1200.0), st_p(0.0)) == bsh.geometry.Points.ZERO
+
+    let s = st_state(300.0, 1600.0, false)
+    s.indicator = true
+    s.behavior.enabled = true
+    let size = st_sz(300.0, 400.0)
+    let (rect, _) = match s.thumb(size) {
+        .Some(v) => v
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert rect.origin.x == 300.0 - INDICATOR_THICK.value - 2.0
+    assert s.grabs_thumb(size, st_geo(295.0, 10.0))
+    assert !s.grabs_thumb(size, st_geo(200.0, 10.0))
+    assert !s.grabs_thumb(size, st_geo(295.0, 300.0))
+
+    s.behavior.scrollbar_inset = EdgeInsets {
+        left: bsh.geometry.Points.ZERO
+        right: st_p(8.0)
+        top: st_p(50.0)
+        bottom: st_p(100.0)
+    }
+    let (rect2, travel2) = match s.thumb(size) {
+        .Some(v) => v
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert rect2.origin.x == 300.0 - 8.0 - INDICATOR_THICK.value - 2.0
+    assert rect2.origin.y == s0
+    assert st_close(travel2.value, 400.0 - 150.0 - 2.0 * INDICATOR_MARGIN - l0)
+    assert s.grabs_thumb(size, st_geo(287.0, 60.0))
+    assert !s.grabs_thumb(size, st_geo(295.0, 60.0))
+    assert !s.grabs_thumb(size, st_geo(287.0, 20.0))
+
+    let row = st_state(900.0, 2000.0, true)
+    row.behavior.scrollbar_inset = EdgeInsets {
+        left: st_p(10.0)
+        right: st_p(30.0)
+        top: bsh.geometry.Points.ZERO
+        bottom: st_p(20.0)
+    }
+    let (row_rect, _) = match row.thumb(size) {
+        .Some(v) => v
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert row_rect.origin.y == 400.0 - 20.0 - INDICATOR_THICK.value - 2.0
+    assert row_rect.origin.x == 10.0 + INDICATOR_MARGIN
+    row.mirrored = true
+    let (mirrored_rect, _) = match row.thumb(size) {
+        .Some(v) => v
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert st_close(mirrored_rect.origin.x + mirrored_rect.size.width, 300.0 - 30.0 - INDICATOR_MARGIN)
+}
+
+test "thumb stays in the visible part and visible bar shifts" {
+    let s = st_state(900.0, 2000.0, true)
+    s.indicator = true
+    s.behavior.enabled = true
+    let size = st_sz(300.0, 2000.0)
+    let visible = bsh.geometry.bounds(st_geo(0.0, 600.0), st_sz(300.0, 400.0))
+    let (rect, _) = match s.thumb_within(size, visible) {
+        .Some(v) => v
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert rect.origin.y == 1000.0 - INDICATOR_THICK.value - 2.0
+    assert s.grabs_thumb_within(size, visible, st_geo(20.0, 997.0))
+    assert !s.grabs_thumb_within(size, visible, st_geo(20.0, 1997.0))
+    let (own_rect, _) = match s.thumb(size) {
+        .Some(v) => v
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert own_rect.origin.y == 2000.0 - INDICATOR_THICK.value - 2.0
+    let hidden = bsh.geometry.bounds(st_geo(0.0, 2100.0), st_sz(300.0, 400.0))
+    assert s.thumb_within(size, hidden).is_none()
+    assert visible_edges(size, hidden).is_none()
+    assert visible_edges(size, visible) == .Some((st_p(300.0), st_p(1000.0)))
+    assert visible_bar_shift(size, visible, true) == st_off(0.0, -1000.0)
+    let side = bsh.geometry.bounds(st_geo(50.0, 0.0), st_sz(150.0, 2000.0))
+    assert visible_bar_shift(size, side, false) == st_off(-100.0, 0.0)
+    let full = bsh.geometry.bounds(st_geo(0.0, 0.0), size)
+    assert visible_bar_shift(size, full, true) == st_off(0.0, 0.0)
+    assert visible_bar_shift(size, full, false) == st_off(0.0, 0.0)
+    assert visible_bar_shift(size, hidden, true) == st_off(0.0, 0.0)
+}
+
+test "reading order sorts stably along the axis then across it" {
+    let vertical: Vec<(u32, f32)> = [
+        (0, 160.0),
+        (1, 200.0),
+        (2, 80.0),
+        (3, 120.0),
+    ]
+    reading_order(Axis.Vertical, mut vertical, { c => st_geo(0.0, c.1) })
+    assert vertical[0].0 == 2 && vertical[1].0 == 3
+    assert vertical[2].0 == 0 && vertical[3].0 == 1
+
+    let rows: Vec<(u32, f32, f32)> = [
+        (0, 50.0, 0.0),
+        (1, 0.0, 40.0),
+        (2, 0.0, 0.0),
+        (3, 50.0, 40.0),
+    ]
+    reading_order(Axis.Vertical, mut rows, { c => st_geo(c.1, c.2) })
+    assert rows[0].0 == 2 && rows[1].0 == 0
+    assert rows[2].0 == 1 && rows[3].0 == 3
+
+    let columns: Vec<(u32, f32, f32)> = [
+        (0, 50.0, 0.0),
+        (1, 0.0, 40.0),
+        (2, 0.0, 0.0),
+        (3, 50.0, 40.0),
+    ]
+    reading_order(Axis.Horizontal, mut columns, { c => st_geo(c.1, c.2) })
+    assert columns[0].0 == 2 && columns[1].0 == 1
+    assert columns[2].0 == 0 && columns[3].0 == 3
+}
+
+test "sticky cells clamp shifts and follow animated offsets" {
+    assert sticky_shift(st_p(0.0), st_p(100.0), st_p(300.0)) == st_p(0.0)
+    assert sticky_shift(st_p(150.0), st_p(100.0), st_p(300.0)) == st_p(50.0)
+    assert sticky_shift(st_p(500.0), st_p(100.0), st_p(300.0)) == st_p(200.0)
+    assert sticky_shift(st_p(500.0), st_p(100.0), st_p(std.f32.INFINITY)) == st_p(400.0)
+    assert sticky_shift(st_p(0.0), st_p(300.0), st_p(100.0)) == st_p(-200.0)
+    assert sticky_shift(st_p(150.0), st_p(300.0), st_p(100.0)) == st_p(-150.0)
+    assert sticky_shift(st_p(300.0), st_p(300.0), st_p(100.0)) == st_p(0.0)
+    assert sticky_shift(st_p(500.0), st_p(300.0), st_p(100.0)) == st_p(0.0)
+
+    let s = st_state(320.0, 2000.0, false)
+    s.y = st_p(150.0)
+    let c1 = StickyCell {}
+    c1.cell = 1
+    c1.start = st_p(100.0)
+    c1.end = st_p(300.0)
+    s.sticky.push(c1)
+    let c2 = StickyCell {}
+    c2.cell = 2
+    c2.start = st_p(100.0)
+    c2.end = st_p(300.0)
+    c2.offset = .Some(7u32)
+    s.sticky.push(c2)
+    let shifts = s.sticky_shifts_with({ n => if n == 7u32 { 56.0 } else { 0.0 } })
+    assert shifts[0] == (1u32, st_off(0.0, 50.0))
+    assert shifts[1] == (2u32, st_off(0.0, 106.0))
+
+    let p = st_state(320.0, 2000.0, false)
+    p.x = st_p(12.0)
+    p.y = st_p(150.0)
+    p.behavior.content_inset = EdgeInsets {
+        left: st_p(5.0)
+        right: bsh.geometry.Points.ZERO
+        top: st_p(10.0)
+        bottom: bsh.geometry.Points.ZERO
+    }
+    let pinned = StickyCell {}
+    pinned.cell = 1
+    pinned.pinned = true
+    p.sticky.push(pinned)
+    let normal = StickyCell {}
+    normal.cell = 2
+    normal.start = st_p(100.0)
+    normal.end = st_p(300.0)
+    p.sticky.push(normal)
+    let pshifts = p.sticky_shifts_with({ _ => 0.0 })
+    assert pshifts[0] == (1u32, st_off(7.0, 140.0))
+    assert pshifts[1] == (2u32, st_off(0.0, 40.0))
+}
+
+test "insets clamp offsets and report UIKit content offsets" {
+    let s = st_state(300.0, 1000.0, false)
+    let size = st_sz(300.0, 400.0)
+    s.behavior.content_inset = EdgeInsets {
+        left: bsh.geometry.Points.ZERO
+        right: bsh.geometry.Points.ZERO
+        top: st_p(50.0)
+        bottom: st_p(20.0)
+    }
+    let (min, max) = s.limits(size)
+    assert min == 0.0 && max == 670.0
+    assert s.max(size) == st_off(0.0, 670.0)
+    assert s.reported(size) == st_off(0.0, -50.0)
+    s.y = st_p(900.0)
+    assert s.reported(size) == st_off(0.0, 620.0)
+    assert s.origin() == st_off(0.0, 850.0)
+    s.live.refreshing = true
+    let (refresh_min, _) = s.limits(size)
+    assert refresh_min == -56.0
+    s.behavior.refresh_indicator = .Some(st_p(80.0))
+    let (custom_min, _) = s.limits(size)
+    assert custom_min == -80.0
+}
+
+test "can_scroll follows edges, axes and mirroring" {
+    let size = st_sz(300.0, 400.0)
+    let s = st_state(300.0, 1000.0, false)
+    s.behavior.enabled = true
+    assert s.can_scroll(size, st_off(0.0, 10.0))
+    assert !s.can_scroll(size, st_off(0.0, -10.0))
+    s.y = st_p(600.0)
+    assert !s.can_scroll(size, st_off(0.0, 10.0))
+    s.behavior.enabled = false
+    assert !s.can_scroll(size, st_off(0.0, -10.0))
+
+    let row = st_state(1000.0, 100.0, true)
+    row.behavior.enabled = true
+    row.mirrored = true
+    let row_size = st_sz(300.0, 100.0)
+    assert row.can_scroll(row_size, st_off(-10.0, 0.0))
+    assert !row.can_scroll(row_size, st_off(10.0, 0.0))
+    assert row.can_scroll(row_size, st_off(0.0, 10.0))
+}
+
+test "scroll_by moves gestures along and leaves thumbs under the pointer" {
+    let drag = shifted(
+        Phase.Drag { start: st_y(10.0), moved: st_y(5.0) },
+        st_y(30.0),
+    )
+    assert drag == Phase.Drag { start: st_y(40.0), moved: st_y(5.0) }
+    let anim = Phase.Animate {
+        from_pos: st_y(0.0)
+        to_pos: st_y(100.0)
+        start: 1.0
+        duration: 300.0
+        momentum: false
+        send_end: true
+    }
+    match shifted(anim, st_y(-20.0)) {
+        .Animate { from_pos, to_pos, .. } => {
+            assert from_pos == st_y(-20.0) && to_pos == st_y(80.0)
+        }
+        _ => assert false
+    }
+    assert shifted(Phase.Idle, st_y(5.0)) == Phase.Idle
+    assert shifted(Phase.Thumb { start: st_p(10.0) }, st_y(30.0))
+        == Phase.Thumb { start: st_p(10.0) }
+    let idle_glide: Glide = std.Default.default()
+    let wheel = Phase.Wheel {
+        last: 4.0
+        total: 12.0
+        gesture: false
+        raw: st_y(80.0)
+        glide: idle_glide
+    }
+    match shifted(wheel, st_y(20.0)) {
+        .Wheel { raw, glide, .. } => {
+            assert raw == st_y(100.0)
+            assert Glide.start(glide) == 0.0
+        }
+        _ => assert false
+    }
+}
+
+test "fading edges grow in with content beyond them" {
+    let fade = FadingEdge { start: st_p(12.0), end: st_p(20.0) }
+    let (top, bottom) = fading_edges(fade, st_p(100.0), st_p(300.0), st_p(0.0))
+    assert top.strength == 0.0
+    assert !top.is_visible()
+    assert bottom.length == st_p(20.0) && bottom.strength == 1.0
+    let (top2, _) = fading_edges(fade, st_p(100.0), st_p(300.0), st_p(6.0))
+    assert top2.strength == 0.5
+    assert top2.edge_opacity() == 0.5
+    let (_, bottom2) = fading_edges(fade, st_p(100.0), st_p(300.0), st_p(200.0))
+    assert bottom2.strength == 0.0
+    let (_, bottom3) = fading_edges(fade, st_p(100.0), st_p(300.0), st_p(230.0))
+    assert bottom3.strength == 0.0
+
+    let (fit_top, fit_bottom) = fading_edges(
+        FadingEdge.both(st_p(12.0)),
+        st_p(100.0),
+        st_p(80.0),
+        st_p(0.0),
+    )
+    assert !fit_top.is_visible() && !fit_bottom.is_visible()
+
+    let (half_top, half_bottom) = fading_edges(
+        FadingEdge.both(st_p(80.0)),
+        st_p(100.0),
+        st_p(400.0),
+        st_p(150.0),
+    )
+    assert half_top.length == st_p(50.0) && half_bottom.length == st_p(50.0)
+}
+
+test "spinner spokes follow progress and spin" {
+    let few = spokes(bsh.geometry.Percentage.new(0.3), bsh.geometry.Radians.ZERO)
+    assert few.len() == 3
+    assert few[0].1 == 0.8 && few[1].1 == 0.8 && few[2].1 == 0.8
+    let all = spokes(bsh.geometry.Percentage.new(1.0), bsh.geometry.Radians.ZERO)
+    assert all.len() == 8
+    assert all[0].1 == 1.0
+    assert st_near(all[1].0.value, std.f32.PI / 4.0, 0.000_01)
+}
+
+test "refresh spinner follows props and dismissal fades continuously" {
+    let s = st_state(300.0, 1000.0, false)
+    assert !s.behavior.refreshes(st_p(-63.0))
+    assert s.behavior.refreshes(st_p(-64.0))
+    s.y = st_p(-32.0)
+    assert s.spinner(st_p(300.0), true) == .Some((st_off(150.0, 4.0), bsh.geometry.Percentage.new(0.5)))
+    s.behavior.refresh_indicator = .Some(st_p(100.0))
+    assert !s.behavior.refreshes(st_p(-64.0))
+    assert s.behavior.refreshes(st_p(-100.0))
+    assert s.behavior.refresh_inset() == st_p(100.0)
+    assert s.spinner(st_p(300.0), true).is_none()
+
+    let base = st_state(300.0, 1000.0, false)
+    let host = st_host(base)
+    host.refreshing(true)
+    assert host.tick(ANIMATION)
+    assert host.state.y == st_p(-56.0)
+    assert host.tick(ANIMATION + 125.0)
+    let before = host.state.live.spin
+    assert st_near(before.value, std.f32.PI / 4.0, 0.000_01)
+    host.refreshing(false)
+    let progress = match host.state.spinner(st_p(300.0), true) {
+        .Some((_, p)) => p
+        .None => bsh.geometry.Percentage.new(0.0)
+    }
+    assert progress == bsh.geometry.Percentage.new(1.0)
+    let progress_no_listener = match host.state.spinner(st_p(300.0), false) {
+        .Some((_, p)) => p
+        .None => bsh.geometry.Percentage.new(0.0)
+    }
+    assert progress_no_listener == bsh.geometry.Percentage.new(1.0)
+    assert host.state.spinner_opacity() == 1.0
+
+    assert host.tick(ANIMATION + 125.0 + 150.0)
+    let mid_y = host.state.y.value
+    assert mid_y < 0.0 && mid_y > -56.0
+    let mid_progress = match host.state.spinner(st_p(300.0), true) {
+        .Some((_, p)) => p
+        .None => bsh.geometry.Percentage.new(0.0)
+    }
+    assert mid_progress == bsh.geometry.Percentage.new(1.0)
+    let mid_opacity = host.state.spinner_opacity()
+    assert st_near(mid_opacity, -mid_y / 56.0, 0.000_01)
+    let mid_spin = host.state.live.spin
+    assert mid_spin.value > before.value
+    assert st_near(mid_spin.value, spin_angle(275.0).value, 0.000_01)
+
+    host.tick(ANIMATION + 125.0 + ANIMATION)
+    assert host.state.y == bsh.geometry.Points.ZERO
+    assert host.state.spinner(st_p(300.0), true).is_none()
+    assert host.state.spinner_opacity() == 1.0
+    assert !host.tick(ANIMATION + 125.0 + ANIMATION + 16.0)
+    host.state.y = st_p(-32.0)
+    let pulled = match host.state.spinner(st_p(300.0), true) {
+        .Some((_, p)) => p
+        .None => bsh.geometry.Percentage.new(0.0)
+    }
+    assert pulled == bsh.geometry.Percentage.new(0.5)
+    assert host.state.spinner_opacity() == 1.0
+
+    let inset_state = st_state(300.0, 1000.0, false)
+    inset_state.behavior.content_inset.top = st_p(48.0)
+    let inset_host = st_host(inset_state)
+    inset_host.refreshing(true)
+    assert inset_host.tick(ANIMATION)
+    let spinner: (f32, bsh.geometry.Percentage) = match inset_host.state.spinner(st_p(300.0), true) {
+        .Some((center, p)) => (center.y.value, p)
+        .None => (0.0, bsh.geometry.Percentage.new(0.0))
+    }
+    assert spinner.0 == 76.0 && spinner.1 == bsh.geometry.Percentage.new(1.0)
+    inset_host.refreshing(false)
+    assert inset_host.tick(ANIMATION + 250.0)
+    let near_center: (f32, bsh.geometry.Percentage) = match inset_host.state.spinner(st_p(300.0), true) {
+        .Some((center, p)) => (center.y.value, p)
+        .None => (0.0, bsh.geometry.Percentage.new(0.0))
+    }
+    let near_opacity = inset_host.state.spinner_opacity()
+    assert near_center.0 > 20.0
+    assert near_center.1 == bsh.geometry.Percentage.new(1.0)
+    assert near_opacity > 0.0 && near_opacity < 0.1
+    inset_host.tick(ANIMATION + ANIMATION)
+    assert inset_host.state.spinner(st_p(300.0), true).is_none()
+
+    let wheel_host = st_host(st_state(300.0, 1000.0, false))
+    wheel_host.refreshing(true)
+    assert wheel_host.tick(ANIMATION)
+    wheel_host.refreshing(false)
+    wheel_host.wheel(st_off(0.0, 10.0))
+    assert wheel_host.state.y == st_p(-46.0)
+    let settled_wheel = ANIMATION + WHEEL_IDLE + 1.0
+    assert wheel_host.tick(settled_wheel)
+    match wheel_host.state.live.phase {
+        .Animate { to_pos, .. } => assert to_pos == st_off(0.0, 0.0)
+        _ => assert false
+    }
+    assert wheel_host.tick(settled_wheel + 150.0)
+    let bounce_y = wheel_host.state.y.value
+    assert bounce_y < 0.0 && bounce_y > -46.0
+    wheel_host.tick(settled_wheel + ANIMATION)
+    assert wheel_host.state.y == bsh.geometry.Points.ZERO
+    assert wheel_host.state.spinner(st_p(300.0), true).is_none()
+    assert !wheel_host.tick(10_000.0)
+
+    let tiny_host = st_host(st_state(300.0, 1000.0, false))
+    tiny_host.refreshing(true)
+    assert tiny_host.tick(ANIMATION)
+    tiny_host.refreshing(false)
+    tiny_host.wheel(st_off(0.0, 55.7))
+    assert st_near(tiny_host.state.y.value, -0.3, 0.000_1)
+    assert !tiny_host.tick(ANIMATION + WHEEL_IDLE + 1.0)
+    assert tiny_host.state.y == bsh.geometry.Points.ZERO
+    assert tiny_host.state.spinner(st_p(300.0), true).is_none()
+
+    let drag_host = st_host(st_state(300.0, 1000.0, false))
+    drag_host.refreshing(true)
+    assert drag_host.tick(ANIMATION)
+    drag_host.refreshing(false)
+    drag_host.drag_begin()
+    assert drag_host.state.spinner_opacity() == 1.0
+    let drag_progress = match drag_host.state.spinner(st_p(300.0), true) {
+        .Some((_, p)) => p
+        .None => bsh.geometry.Percentage.new(0.0)
+    }
+    assert drag_progress == bsh.geometry.Percentage.new(56.0 / 64.0)
+    drag_host.drag_end(0.0, 0.0)
+    drag_host.tick(ANIMATION + ANIMATION)
+    assert drag_host.state.y == bsh.geometry.Points.ZERO
+
+    let detach_host = st_host(st_state(300.0, 1000.0, false))
+    detach_host.refreshing(true)
+    assert detach_host.tick(ANIMATION)
+    detach_host.refreshing(false)
+    detach_host.detached()
+    assert !detach_host.state.live.dismissing
+
+    let big = st_state(300.0, 1000.0, false)
+    big.y = st_p(-56.0)
+    big.live.refreshing = true
+    let big_host = st_host(big)
+    let base_time = 10_000_000_000.0
+    let step: u64 = 0
+    while step < 8 {
+        assert big_host.tick(base_time + step.to_f64() * 125.0)
+        let spin = big_host.state.live.spin
+        let spokes_now = spokes(bsh.geometry.Percentage.new(1.0), spin)
+        let brightest = 0u64
+        let k: u64 = 1
+        while k < spokes_now.len() {
+            if spokes_now[k].1 > spokes_now[brightest].1 {
+                brightest = k
+            }
+            k += 1
+        }
+        assert brightest == step
+        step += 1
+    }
+}
+
+test "content shrink reconciles the old axis after the anchor scroll" {
+    let s = st_state(900.0, 900.0, true)
+    s.x = st_p(120.0)
+    s.y = st_p(70.0)
+    let host = st_host(s)
+    host.config(false, false, false, false)
+    host.frame(0.0)
+    assert host.state.origin() == st_off(120.0, 70.0)
+    host.content(st_sz(300.0, 900.0))
+    host.scroll_by(st_off(0.0, 25.0))
+    assert host.state.origin() == st_off(120.0, 95.0)
+    host.frame(1.0)
+    assert host.state.origin() == st_off(0.0, 95.0)
+    assert st_last_moved(host) == st_off(0.0, 95.0)
+    let report = st_last_report(host)
+    assert st_report_offset(report) == st_off(0.0, 95.0)
+    assert st_report_applied(report) == 1
+
+    let s2 = st_state(900.0, 900.0, true)
+    s2.x = st_p(-30.0)
+    s2.y = st_p(70.0)
+    let host2 = st_host(s2)
+    host2.config(false, false, false, false)
+    assert host2.ticks_started == 1
+    host2.frame(0.0)
+    assert host2.state.origin() == st_off(0.0, 70.0)
+    assert st_last_moved(host2) == st_off(0.0, 70.0)
+    let report2 = st_last_report(host2)
+    assert st_report_offset(report2) == st_off(0.0, 70.0)
+    assert st_report_applied(report2) == 0
+}
+
+test "changing axis ends the old animation without moving the new axis" {
+    let s = st_state(900.0, 900.0, true)
+    s.x = st_p(120.0)
+    s.y = st_p(70.0)
+    let host = st_host(s)
+    host.command(ScrollCommand.ScrollTo { x: st_p(240.0), y: st_p(0.0), animated: true })
+    host.config(true, false, false, false)
+    host.frame(150.0)
+    assert host.state.origin() == st_off(225.0, 70.0)
+    assert host.pulls.is_empty()
+    host.config(false, false, false, false)
+    host.frame(200.0)
+    assert host.state.origin() == st_off(225.0, 70.0)
+    host.command(ScrollCommand.ScrollTo { x: st_p(0.0), y: st_p(170.0), animated: true })
+    host.frame(300.0)
+    assert host.state.origin() == st_off(225.0, 170.0)
+}
+
+test "viewport growth and inset changes reconcile the current extent" {
+    let s = st_state(900.0, 900.0, true)
+    s.x = st_p(500.0)
+    s.y = st_p(70.0)
+    let host = st_host(s)
+    host.config(false, false, false, false)
+    host.frame(0.0)
+    host.size = st_sz(800.0, 400.0)
+    host.resized()
+    assert host.state.origin() == st_off(500.0, 70.0)
+    host.frame(1.0)
+    assert host.state.origin() == st_off(100.0, 70.0)
+    assert st_last_moved(host) == st_off(100.0, 70.0)
+
+    let with_inset = ScrollBehavior {}
+    with_inset.content_inset.right = st_p(80.0)
+    host.behavior(with_inset)
+    host.config(true, false, false, false)
+    host.command(ScrollCommand.ScrollTo { x: st_p(170.0), y: st_p(0.0), animated: false })
+    host.config(false, false, false, false)
+    host.frame(2.0)
+    assert host.state.origin() == st_off(170.0, 70.0)
+    let default_behavior = ScrollBehavior {}
+    host.behavior(default_behavior)
+    assert host.state.origin() == st_off(170.0, 70.0)
+    host.frame(3.0)
+    assert host.state.origin() == st_off(100.0, 70.0)
+    assert st_last_moved(host) == st_off(100.0, 70.0)
+    let report = st_last_report(host)
+    assert st_report_offset(report) == st_off(100.0, 70.0)
+    assert st_report_applied(report) == 1
+}
+
+test "range changes bound the last animation frame and retarget rubber bands" {
+    let s = st_state(900.0, 900.0, true)
+    s.x = st_p(0.0)
+    s.y = st_p(70.0)
+    let host = st_host(s)
+    host.config(false, false, false, false)
+    host.command(ScrollCommand.ScrollTo { x: st_p(0.0), y: st_p(500.0), animated: true })
+    host.size = st_sz(300.0, 800.0)
+    host.resized()
+    assert !host.frame(300.0)
+    assert host.state.origin() == st_off(0.0, 100.0)
+    assert st_last_moved(host) == st_off(0.0, 100.0)
+    let report = st_last_report(host)
+    assert st_report_offset(report) == st_off(0.0, 100.0)
+    assert st_report_applied(report) == 1
+    assert host.pulls.is_empty()
+
+    let s2 = st_state(900.0, 900.0, true)
+    s2.x = st_p(0.0)
+    s2.y = st_p(-40.0)
+    let host2 = st_host(s2)
+    host2.config(false, false, false, false)
+    host2.command(ScrollCommand.ScrollTo { x: st_p(0.0), y: st_p(0.0), animated: true })
+    host2.frame(150.0)
+    assert host2.state.origin() == st_off(0.0, -5.0)
+    assert host2.pulls.len() == 1 && host2.pulls[0] == st_p(5.0)
+    host2.frame(300.0)
+    assert host2.state.origin() == st_off(0.0, 0.0)
+    assert host2.pulls.len() == 2
+    assert host2.pulls[1] == bsh.geometry.Points.ZERO
+}
+
+test "a viewport that grew past the end pulls the offset back" {
+    let s = st_state(300.0, 2000.0, false)
+    s.y = st_p(1500.0)
+    let host = st_host(s)
+    host.resized()
+    assert host.ticks_started == 0
+    host.size = st_sz(300.0, 800.0)
+    host.resized()
+    assert host.ticks_started == 1
+    host.tick(16.0)
+    assert host.state.pos() == st_off(0.0, 1200.0)
+    assert st_report_offset(st_last_report(host)) == st_off(0.0, 1200.0)
+}
+
+test "instant scrolls end and settle only when the offset changed" {
+    let host = st_host(st_state(300.0, 2000.0, false))
+    host.command(ScrollCommand.ScrollTo { x: st_p(0.0), y: st_p(100.0), animated: false })
+    assert host.state.pos() == st_off(0.0, 100.0)
+    assert host.events == [ScrollEventKind.ScrollEnd]
+    assert host.settled == 1
+    host.command(ScrollCommand.ScrollTo { x: st_p(0.0), y: st_p(100.0), animated: false })
+    assert host.events == [ScrollEventKind.ScrollEnd]
+    assert host.settled == 1
+}
+
+test "a scroll reports where it ends before it ends" {
+    let host = st_host(st_state(300.0, 2000.0, false))
+    host.command(ScrollCommand.ScrollTo { x: st_p(0.0), y: st_p(400.0), animated: true })
+    let now = 0.0
+    while host.tick(now + 60.0) {
+        now += 60.0
+    }
+    let last = host.log[host.log.len() - 1]
+    let before_last = host.log[host.log.len() - 2]
+    assert before_last is .Scroll { .. }
+    match last {
+        .Event { kind } => assert kind == ScrollEventKind.ScrollEnd
+        _ => assert false
+    }
+    let dragged_y = host.state.y
+
+    host.log.clear()
+    host.events.clear()
+    host.reports.clear()
+    host.drag_begin()
+    host.drag_move(st_off(0.0, -50.0))
+    let moved_y = host.state.y
+    assert moved_y == bsh.geometry.Points.new(dragged_y.value + 50.0)
+    host.drag_end(0.0, 0.0)
+    host.tick(host.clock + 60.0)
+    assert host.events == [
+        ScrollEventKind.ScrollDragStart,
+        ScrollEventKind.ScrollDragEnd,
+        ScrollEventKind.ScrollEnd,
+    ]
+    assert host.log.len() == 4
+    assert st_log_event(host.log[0], ScrollEventKind.ScrollDragStart)
+    assert st_log_scroll(host.log[1])
+    assert st_log_event(host.log[2], ScrollEventKind.ScrollDragEnd)
+    assert st_log_event(host.log[3], ScrollEventKind.ScrollEnd)
+}
+
+test "a jump out of a glide reports only where it goes" {
+    let host = st_host(st_state(300.0, 5000.0, false))
+    host.drag_begin()
+    host.drag_move(st_off(0.0, -50.0))
+    host.drag_end(0.0, -2000.0)
+    host.tick(50.0)
+    host.log.clear()
+    host.events.clear()
+    host.reports.clear()
+    host.command(ScrollCommand.ScrollTo { x: st_p(0.0), y: st_p(4000.0), animated: false })
+    assert host.events == [ScrollEventKind.MomentumEnd, ScrollEventKind.ScrollEnd]
+    assert host.log.len() == 3
+    assert st_log_event(host.log[0], ScrollEventKind.MomentumEnd)
+    assert st_log_scroll(host.log[1])
+    assert st_log_event(host.log[2], ScrollEventKind.ScrollEnd)
+    assert st_report_offset(st_last_report(host)) == st_off(0.0, 4000.0)
+    assert st_report_applied(st_last_report(host)) == 1
+}
+
+test "indicator hold pauses frames until fade and failed timers keep ticking" {
+    let s = st_state(300.0, 2000.0, false)
+    s.indicator = true
+    let host = st_host(s)
+    host.scroll_by(st_off(0.0, 100.0))
+    assert host.ticks_started == 1
+    assert host.state.live.alpha == 1.0
+    assert !host.tick(100.0)
+    assert host.wakes.len() == 1 && host.wakes[0] == 600u64
+    host.clock = 300.0
+    host.scroll_by(st_off(0.0, 50.0))
+    assert host.ticks_started == 2
+    assert !host.tick(300.0)
+    assert host.wakes.len() == 1
+    host.clock = INDICATOR_HOLD
+    host.hold_ended()
+    assert host.ticks_started == 2
+    assert host.wakes.len() == 2 && host.wakes[1] == 300u64
+    host.clock = 300.0 + INDICATOR_HOLD
+    host.hold_ended()
+    assert host.ticks_started == 3
+    assert host.tick(300.0 + INDICATOR_HOLD + INDICATOR_FADE / 2.0)
+    assert host.state.live.alpha > 0.0 && host.state.live.alpha < 1.0
+    assert !host.tick(300.0 + INDICATOR_HOLD + INDICATOR_FADE)
+    assert host.state.live.alpha == 0.0
+
+    let fs = st_state(300.0, 2000.0, false)
+    fs.indicator = true
+    let fhost = st_host(fs)
+    fhost.wake_fails = true
+    fhost.scroll_by(st_off(0.0, 100.0))
+    assert fhost.tick(100.0)
+    assert fhost.wakes.is_empty()
+    assert fhost.tick(INDICATOR_HOLD + INDICATOR_FADE / 2.0)
+    assert !fhost.tick(INDICATOR_HOLD + INDICATOR_FADE)
+    assert fhost.state.live.alpha == 0.0
+    fhost.wake_fails = false
+    fhost.clock = 2000.0
+    fhost.scroll_by(st_off(0.0, 100.0))
+    assert !fhost.tick(2000.0)
+    assert fhost.wakes.len() == 1 && fhost.wakes[0] == 700u64
+
+    let ls = st_state(300.0, 2000.0, false)
+    ls.indicator = true
+    let lhost = st_host(ls)
+    lhost.clock = 200.0
+    lhost.scroll_by(st_off(0.0, 100.0))
+    assert !lhost.frame(100.0)
+    assert lhost.wakes.len() == 1 && lhost.wakes[0] == 700u64
+
+    let ds = st_state(300.0, 2000.0, false)
+    ds.indicator = true
+    let dhost = st_host(ds)
+    dhost.scroll_by(st_off(0.0, 100.0))
+    assert !dhost.tick(0.0)
+    let starts = dhost.ticks_started
+    dhost.attached = false
+    dhost.hold_ended()
+    assert dhost.state.live.alpha == 0.0
+    assert dhost.ticks_started == starts
+
+    let hs = st_state(300.0, 2000.0, false)
+    hs.indicator = true
+    let hhost = st_host(hs)
+    hhost.scroll_by(st_off(0.0, 100.0))
+    assert !hhost.tick(0.0)
+    let starts2 = hhost.ticks_started
+    hhost.config(false, false, false, false)
+    assert hhost.state.live.alpha == 0.0
+    hhost.hold_ended()
+    assert hhost.ticks_started == starts2
+}
+
+test "reveal leaves a grabbed indicator alone and resumes after release" {
+    let host = st_host(st_state(300.0, 10_000.0, false))
+    host.thumb_begin()
+    assert host.reveal(st_p(490.0), st_p(32.0)) == bsh.geometry.Points.ZERO
+    assert host.state.live.phase is .Thumb { .. }
+    host.thumb_move(st_off(0.0, 100.0))
+    assert host.state.y.value > 100.0
+    host.thumb_end()
+    let y = host.state.y
+    assert host.reveal(st_p(490.0), st_p(32.0)).value > 0.0
+    assert host.state.goal().value > y.value
+}
+
+test "thumb stays under the pointer when content grows mid drag" {
+    let s = st_state(300.0, 10_000.0, false)
+    s.y = st_p(5000.0)
+    let host = st_host(s)
+    let (_, travel) = match host.state.thumb(host.size) {
+        .Some(v) => v
+        .None => (bsh.geometry.bounds(st_geo(0.0, 0.0), st_sz(0.0, 0.0)), bsh.geometry.Points.ZERO)
+    }
+    let limits = host.state.limits(host.size)
+    let grabbed = thumb_place(host.state.y, st_p(limits.1), travel).value
+    host.thumb_begin()
+    host.state.content = st_sz(300.0, 20_000.0)
+    host.thumb_move(st_off(0.0, 10.0))
+    let (_, travel2) = match host.state.thumb(host.size) {
+        .Some(v) => v
+        .None => (bsh.geometry.bounds(st_geo(0.0, 0.0), st_sz(0.0, 0.0)), bsh.geometry.Points.ZERO)
+    }
+    let limits2 = host.state.limits(host.size)
+    let now = thumb_place(host.state.y, st_p(limits2.1), travel2).value
+    assert st_near(now, grabbed + 10.0, 0.5)
+    host.thumb_end()
+}
+
+test "scroll keys report moves, jump far and animate near" {
+    assert vk_key_move(0x28, false, false) == .Some((false, KeyMove.Points(KEY_LINE)))
+    assert vk_key_move(0x25, false, false)
+        == .Some((true, KeyMove.Points(bsh.geometry.Points.new(-KEY_LINE.value))))
+    assert vk_key_move(0x20, true, false) == .Some((false, KeyMove.Pages(-1.0)))
+    assert vk_key_move(0x24, false, true) == .Some((false, KeyMove.Start))
+    assert vk_key_move(0x28, false, true).is_none()
+    assert vk_key_move(65u16, false, false).is_none()
+    assert KeyMove.Start.sign() == -1.0
+    assert KeyMove.Pages(1.0).sign() == 1.0
+    assert key_target(KeyMove.Points(st_p(40.0)), 10.0, 400.0, 0.0, 1000.0) == 50.0
+    assert key_target(KeyMove.Pages(1.0), 0.0, 400.0, 0.0, 1000.0) == 350.0
+    assert key_target(KeyMove.Pages(-1.0), 100.0, 400.0, 0.0, 1000.0) == 0.0
+    assert key_target(KeyMove.End, 0.0, 400.0, 0.0, 1000.0) == 1000.0
+    assert key_target(KeyMove.Start, 500.0, 400.0, -56.0, 1000.0) == -56.0
+
+    let host = st_host(st_state(300.0, 100_000.0, false))
+    host.key_scroll(KeyMove.End, false)
+    host.key_scroll(KeyMove.Pages(-1.0), false)
+    assert host.key_moves.len() == 2
+    assert host.key_moves[0] == KeyMove.End
+    assert host.key_moves[1] == KeyMove.Pages(-1.0)
+    assert host.state.live.phase is .Animate { .. }
+
+    let row_state = st_state(100_000.0, 500.0, true)
+    row_state.mirrored = true
+    row_state.x = st_p(1000.0)
+    let row = st_host(row_state)
+    row.key_scroll(KeyMove.Points(KEY_LINE), true)
+    assert row.state.goal().value == 1000.0 - KEY_LINE.value
+    assert row.key_moves[0] == KeyMove.Points(KEY_LINE)
+}
+
+test "desktop document keys wait for the batch while pages animate" {
+    let host = st_host(st_state(300.0, 100_000.0, false))
+    host.desktop_key_scroll(KeyMove.End, false)
+    assert host.key_moves == [KeyMove.End]
+    assert host.state.y == bsh.geometry.Points.ZERO
+    assert host.state.live.phase == Phase.Idle
+    host.desktop_key_scroll(KeyMove.Pages(1.0), false)
+    assert host.state.live.phase is .Animate { .. }
+}
+
+test "home and end jump from far away and animate from near" {
+    let host = st_host(st_state(300.0, 100_000.0, false))
+    host.key_scroll(KeyMove.End, false)
+    assert host.state.live.phase == Phase.Idle
+    assert host.state.y.value > 90_000.0
+    host.key_scroll(KeyMove.Start, false)
+    assert host.state.y.value == 0.0
+    assert host.key_moves == [KeyMove.End, KeyMove.Start]
+    let near = st_host(st_state(300.0, 1500.0, false))
+    near.key_scroll(KeyMove.End, false)
+    assert near.state.live.phase is .Animate { .. }
+}
+
+test "wheel steps animate, add up and fall back for snapping views" {
+    let host = st_host(st_state(300.0, 10_000.0, false))
+    host.wheel_step(st_off(0.0, 48.0))
+    assert host.state.y.value == 0.0
+    assert host.state.goal().value == 48.0
+    host.wheel_step(st_off(0.0, 48.0))
+    assert host.state.goal().value == 96.0
+    host.frame(WHEEL_STEP_ANIMATION)
+    assert host.state.y.value == 96.0
+    assert host.state.live.phase == Phase.Idle
+    host.wheel_step(st_off(0.0, -1000.0))
+    assert host.state.goal().value == 0.0
+    host.frame(WHEEL_STEP_ANIMATION)
+    host.wheel_step(st_off(0.0, -48.0))
+    assert host.state.live.phase == Phase.Idle
+
+    let paging = st_state(300.0, 10_000.0, false)
+    paging.behavior.paging = true
+    let phost = st_host(paging)
+    phost.wheel_step(st_off(0.0, 48.0))
+    assert phost.state.y.value == 48.0
+    assert phost.state.live.phase is .Wheel { gesture: false, .. }
+}
+
+test "smooth wheel notches glide on Chromium's curve" {
+    let s = st_state(300.0, 10_000.0, false)
+    s.behavior.smooth_wheel = true
+    let host = st_host(s)
+    assert host.smooth_wheel()
+    host.wheel_smooth(st_off(0.0, 40.0), st_notch(host.clock))
+    assert host.state.y.value == 0.0
+    host.frame(60.0)
+    let y = host.state.y.value
+    assert y > 0.0 && y < 40.0
+    host.wheel_smooth(st_off(0.0, 40.0), st_notch(host.clock))
+    match host.state.live.phase {
+        .Wheel { gesture: false, raw, .. } => assert raw.y.value == 80.0
+        _ => assert false
+    }
+    let now = 60.0
+    while host.deadline(now) is .Some(next) {
+        now = next
+        host.frame(now)
+    }
+    assert host.state.y.value == 80.0
+    assert host.state.live.phase == Phase.Idle
+
+    let plain = st_host(st_state(300.0, 10_000.0, false))
+    assert !plain.smooth_wheel()
+    let paging = st_state(300.0, 10_000.0, false)
+    paging.behavior.smooth_wheel = true
+    paging.behavior.paging = true
+    assert !st_host(paging).smooth_wheel()
+}
+
+test "wheel momentum leaves slow notches their length and coasts after fast runs" {
+    let s = st_state(900.0, 50_000.0, false)
+    s.behavior.wheel_momentum = true
+    let host = st_host(s)
+    let now = 0.0
+    let i: u64 = 0
+    while i < 10 {
+        now = i.to_f64() * 125.0
+        host.tick(now)
+        host.wheel_smooth(st_off(0.0, 86.2), st_notch(now))
+        i += 1
+    }
+    while host.deadline(now) is .Some(next) {
+        now = next
+        host.tick(now)
+    }
+    assert st_near(host.state.y.value, 862.0, 0.5)
+
+    let fs = st_state(300.0, 10_000.0, false)
+    fs.behavior.wheel_momentum = true
+    let fhost = st_host(fs)
+    assert fhost.smooth_wheel()
+    fhost.wheel_smooth(st_off(0.0, 20.0), st_notch(fhost.clock))
+    fhost.tick(0.0)
+    assert st_close(fhost.state.y.value, 12.0)
+    let k: u64 = 1
+    while k < 10 {
+        fhost.tick(k.to_f64() * 22.0)
+        fhost.wheel_smooth(st_off(0.0, 20.0), st_notch(fhost.clock))
+        k += 1
+    }
+    let coast_now = 198.0
+    fhost.tick(coast_now)
+    let stopped = fhost.state.y.value
+    let fnow = coast_now
+    while fhost.deadline(fnow) is .Some(next) {
+        fnow = next
+        fhost.tick(fnow)
+    }
+    assert fhost.state.y.value > stopped + 100.0
+    assert fhost.state.live.phase == Phase.Idle
+
+    let paging = st_state(300.0, 10_000.0, false)
+    paging.behavior.wheel_momentum = true
+    paging.behavior.paging = true
+    assert !st_host(paging).smooth_wheel()
+}
+
+test "wheel line height rescales each axis and settled touchpads snap to pages" {
+    let lines = st_state(300.0, 10_000.0, false)
+    let plain = st_host(lines)
+    assert plain.wheel_line(st_off(0.0, 30.0), st_off(10.0, 10.0)) == st_off(0.0, 30.0)
+    lines.behavior.wheel_line_height = st_p(40.0)
+    let scaled = st_host(lines)
+    assert scaled.wheel_line(st_off(0.0, 30.0), st_off(10.0, 10.0)) == st_off(0.0, 120.0)
+    assert scaled.wheel_line(st_off(25.0, 30.0), st_off(25.0, 15.0)) == st_off(40.0, 80.0)
+
+    let paged = st_state(300.0, 5000.0, false)
+    paged.behavior.paging = true
+    paged.y = st_p(500.0)
+    let host1 = st_host(paged)
+    host1.wheel_begin()
+    host1.wheel(st_off(0.0, -60.0))
+    host1.wheel_settle()
+    let settle1 = 0.0
+    while host1.deadline(settle1) is .Some(next) {
+        settle1 = next
+        host1.frame(settle1)
+    }
+    assert host1.state.y.value == 500.0
+
+    let paged2 = st_state(300.0, 5000.0, false)
+    paged2.behavior.paging = true
+    paged2.y = st_p(500.0)
+    let host2 = st_host(paged2)
+    host2.wheel_begin()
+    host2.wheel(st_off(0.0, -60.0))
+    host2.wheel_end(0.0, 0.0)
+    let settle2 = 0.0
+    while host2.deadline(settle2) is .Some(next) {
+        settle2 = next
+        host2.frame(settle2)
+    }
+    assert host2.state.y.value == 0.0
+}
+
+test "gesture ended by another action reports drag end once" {
+    let off = ScrollBehavior {}
+    off.enabled = false
+    let scroll_to = ScrollCommand.ScrollTo { x: st_p(0.0), y: st_p(300.0), animated: false }
+
+    let drag_host = st_host(st_state(300.0, 2000.0, false))
+    drag_host.drag_begin()
+    drag_host.drag_move(st_off(0.0, -50.0))
+    drag_host.behavior(off)
+    drag_host.drag_end(0.0, 0.0)
+    assert drag_host.events == [
+        ScrollEventKind.ScrollDragStart,
+        ScrollEventKind.ScrollDragEnd,
+        ScrollEventKind.ScrollEnd,
+    ]
+
+    let drag_host2 = st_host(st_state(300.0, 2000.0, false))
+    drag_host2.drag_begin()
+    drag_host2.drag_move(st_off(0.0, -50.0))
+    drag_host2.command(scroll_to)
+    drag_host2.drag_end(0.0, 0.0)
+    assert drag_host2.events == [
+        ScrollEventKind.ScrollDragStart,
+        ScrollEventKind.ScrollDragEnd,
+        ScrollEventKind.ScrollEnd,
+    ]
+
+    let thumb_host = st_host(st_state(300.0, 2000.0, false))
+    thumb_host.thumb_begin()
+    thumb_host.thumb_move(st_off(0.0, 50.0))
+    thumb_host.behavior(off)
+    thumb_host.thumb_end()
+    assert thumb_host.events == [
+        ScrollEventKind.ScrollDragStart,
+        ScrollEventKind.ScrollDragEnd,
+        ScrollEventKind.ScrollEnd,
+    ]
+
+    let thumb_host2 = st_host(st_state(300.0, 2000.0, false))
+    thumb_host2.thumb_begin()
+    thumb_host2.thumb_move(st_off(0.0, 50.0))
+    thumb_host2.command(scroll_to)
+    thumb_host2.thumb_end()
+    assert thumb_host2.events == [
+        ScrollEventKind.ScrollDragStart,
+        ScrollEventKind.ScrollDragEnd,
+        ScrollEventKind.ScrollEnd,
+    ]
+
+    let wheel_host = st_host(st_state(300.0, 2000.0, false))
+    wheel_host.wheel_begin()
+    wheel_host.wheel(st_off(0.0, 50.0))
+    wheel_host.behavior(off)
+    wheel_host.wheel_end(0.0, 0.0)
+    assert wheel_host.events == [
+        ScrollEventKind.ScrollDragStart,
+        ScrollEventKind.ScrollDragEnd,
+        ScrollEventKind.ScrollEnd,
+    ]
+
+    let wheel_host2 = st_host(st_state(300.0, 2000.0, false))
+    wheel_host2.wheel_begin()
+    wheel_host2.wheel(st_off(0.0, 50.0))
+    wheel_host2.command(scroll_to)
+    wheel_host2.wheel_end(0.0, 0.0)
+    assert wheel_host2.events == [
+        ScrollEventKind.ScrollDragStart,
+        ScrollEventKind.ScrollDragEnd,
+        ScrollEventKind.ScrollEnd,
+    ]
+
+    let bounce = st_host(st_state(300.0, 2000.0, false))
+    bounce.drag_begin()
+    bounce.drag_move(st_off(0.0, 100.0))
+    assert bounce.state.y.value < 0.0
+    bounce.behavior(off)
+    assert bounce.events == [ScrollEventKind.ScrollDragStart, ScrollEventKind.ScrollDragEnd]
+    bounce.tick(ANIMATION)
+    assert bounce.state.y.value == 0.0
+    assert st_last_event(bounce) == ScrollEventKind.ScrollEnd
+
+    let refresh_host = st_host(st_state(300.0, 2000.0, false))
+    refresh_host.wheel_begin()
+    refresh_host.refreshing(true)
+    assert refresh_host.events == [ScrollEventKind.ScrollDragStart, ScrollEventKind.ScrollDragEnd]
+}
+
+test "glide and eased moves end at their deadlines" {
+    let host = st_host(st_state(300.0, 100_000.0, false))
+    assert host.deadline(0.0).is_none()
+
+    host.state.y = st_p(0.0)
+    host.state.live.phase = Phase.Glide { velocity: st_off(0.0, 2.0), last: 0.0 }
+    let now = 0.0
+    let frames: u64 = 0
+    while host.deadline(now) is .Some(next) {
+        now = next
+        host.frame(now)
+        frames += 1
+        assert frames < 5
+    }
+    assert host.state.live.phase == Phase.Idle
+    assert st_near(host.state.y.value, projected(st_p(0.0), 2.0, 0.998).value, 6.0)
+
+    host.state.y = st_p(0.0)
+    host.state.live.phase = Phase.Animate {
+        from_pos: st_off(0.0, 0.0)
+        to_pos: st_off(0.0, 400.0)
+        start: 0.0
+        duration: ANIMATION
+        momentum: false
+        send_end: true
+    }
+    let now2 = 0.0
+    let frames2: u64 = 0
+    while host.deadline(now2) is .Some(next) {
+        now2 = next
+        host.frame(now2)
+        frames2 += 1
+        assert frames2 < 5
+    }
+    assert host.state.live.phase == Phase.Idle
+    assert host.state.y.value == 400.0
+}
+
+test "indicator config and refresh room changes keep state" {
+    let host = st_host(st_state(300.0, 1000.0, false))
+    host.config(false, true, false, false)
+    assert host.state.indicator
+    host.config(false, false, false, false)
+    assert !host.state.indicator
+    host.config(false, true, true, false)
+    assert !host.state.indicator
+    host.config(true, true, false, false)
+    assert host.state.indicator
+    host.config(true, false, false, false)
+    assert !host.state.indicator
+    host.config(true, true, true, false)
+    assert !host.state.indicator
+
+    let own_host = st_host(st_state(300.0, 1000.0, false))
+    let own = ScrollBehavior {}
+    own.refresh_indicator = .Some(st_p(72.0))
+    own_host.behavior(own)
+    own_host.refreshing(true)
+    own_host.frame(1000.0)
+    assert own_host.state.y == st_p(-72.0)
+    let redraws = own_host.redraws
+    let default_behavior = ScrollBehavior {}
+    own_host.behavior(default_behavior)
+    assert own_host.redraws > redraws
+    own_host.frame(1000.0)
+    assert own_host.state.y == st_p(-56.0)
+    own_host.behavior(default_behavior)
+    assert own_host.state.live.phase == Phase.Idle
+}
+
+test "only a backend drawing zoomed content zooms and reports zoom before offset" {
+    let host = st_zooming(300.0, 500.0)
+    host.state.can_zoom = false
+    host.command(ScrollCommand.ZoomTo { scale: 2.0, center: .None, animated: false })
+    assert host.state.zoom == 1.0 && host.state.x == bsh.geometry.Points.ZERO && host.state.y == bsh.geometry.Points.ZERO
+    assert host.reports.is_empty()
+    host.state.can_zoom = true
+    host.command(ScrollCommand.ZoomTo { scale: 2.0, center: .None, animated: false })
+    assert host.state.zoom == 2.0
+    assert host.state.x == st_p(150.0) && host.state.y == st_p(250.0)
+    assert host.reports.len() == 2
+    assert host.reports[0] == Report.Zoom { scale: 2.0 }
+    assert host.reports[1] == Report.Scroll { offset: st_off(150.0, 250.0), applied: 0 }
+}
+
+test "keys move zoomed content along their own axis" {
+    let host = st_zooming(300.0, 500.0)
+    host.command(ScrollCommand.ZoomTo { scale: 2.0, center: .None, animated: false })
+    assert host.state.zoom == 2.0 && host.state.x == st_p(150.0) && host.state.y == st_p(250.0)
+    host.key_scroll(KeyMove.Points(KEY_LINE), true)
+    assert host.state.headed() == st_off(190.0, 250.0)
+    host.key_scroll(KeyMove.Points(KEY_LINE), false)
+    assert host.state.headed() == st_off(190.0, 290.0)
+    host.key_scroll(KeyMove.End, false)
+    assert host.state.headed() == st_off(190.0, 500.0)
+}
+
+test "pinch keeps content under the pointer and springs back" {
+    let host = st_zooming(300.0, 500.0)
+    let size = st_sz(300.0, 500.0)
+    let at = st_off(100.0, 120.0)
+    host.pinch_begin()
+    host.pinch(2.0, at)
+    assert host.state.zoom == 2.0
+    assert host.state.x == st_p(100.0) && host.state.y == st_p(120.0)
+    assert host.state.to_viewport(size, at) == at
+    assert host.state.to_content(size, at) == at
+    host.pinch(6.0, at)
+    let banded = host.state.zoom
+    assert banded > 4.0 && banded < 6.0
+    host.pinch_end(at)
+    host.frame(ANIMATION)
+    assert host.state.zoom == 4.0
+    assert host.state.x == st_p(300.0) && host.state.y == st_p(360.0)
+    assert host.state.live.phase == Phase.Idle
+}
+
+test "zoomed content pans both ways without a bar" {
+    let host = st_zooming(300.0, 500.0)
+    host.state.indicator = true
+    let size = st_sz(300.0, 500.0)
+    assert !host.state.can_scroll(size, st_off(10.0, 10.0))
+    host.command(ScrollCommand.ZoomTo { scale: 2.0, center: .Some(st_off(0.0, 0.0)), animated: false })
+    assert host.state.zoom == 2.0 && host.state.x == bsh.geometry.Points.ZERO && host.state.y == bsh.geometry.Points.ZERO
+    assert host.state.can_scroll(size, st_off(10.0, 0.0))
+    assert host.state.can_scroll(size, st_off(0.0, 10.0))
+    assert !host.state.can_scroll(size, st_off(-10.0, -10.0))
+    assert host.state.thumb(size).is_none()
+    host.wheel(st_off(30.0, 40.0))
+    assert host.state.x == st_p(30.0) && host.state.y == st_p(40.0)
+    host.wheel(st_off(1000.0, 1000.0))
+    assert host.state.x == st_p(300.0) && host.state.y == st_p(500.0)
+    host.wheel_begin()
+    host.wheel(st_off(-10.0, -10.0))
+    host.wheel_end(-1000.0, -500.0)
+    let now = 0.0
+    while host.deadline(now) is .Some(next) {
+        now = next
+        host.frame(now)
+    }
+    assert host.state.x.value < 280.0 && host.state.y.value < 480.0
+    assert host.state.x.value < host.state.y.value
+}
+
+test "zoom_to eases and clamps to limits" {
+    let host = st_zooming(300.0, 500.0)
+    host.command(ScrollCommand.ZoomTo { scale: 2.0, center: .Some(st_off(100.0, 200.0)), animated: true })
+    assert host.state.live.phase is .Zoom { .. }
+    assert host.deadline(0.0) == .Some(ANIMATION + 1.0)
+    host.frame(ANIMATION / 2.0)
+    let half = host.state.zoom
+    assert half > 1.0 && half < 2.0
+    host.frame(ANIMATION)
+    assert host.state.zoom == 2.0
+    assert host.state.x == st_p(50.0) && host.state.y == st_p(150.0)
+    host.command(ScrollCommand.ZoomTo { scale: 10.0, center: .None, animated: false })
+    assert host.state.zoom == 4.0
+}
+
+test "small content centers and new limits clamp zoom back" {
+    let host = st_zooming(300.0, 500.0)
+    host.state.behavior.center_content = true
+    host.command(ScrollCommand.ZoomTo { scale: 0.5, center: .None, animated: false })
+    let size = st_sz(300.0, 500.0)
+    assert host.state.centered(size) == st_off(75.0, 125.0)
+    assert host.state.to_viewport(size, st_off(0.0, 0.0)) == st_off(75.0, 125.0)
+    assert host.state.to_content(size, st_off(75.0, 125.0)) == st_off(0.0, 0.0)
+    assert host.state.x == bsh.geometry.Points.ZERO && host.state.y == bsh.geometry.Points.ZERO
+
+    let zhost = st_zooming(300.0, 500.0)
+    zhost.command(ScrollCommand.ZoomTo { scale: 3.0, center: .None, animated: false })
+    let b = ScrollBehavior {}
+    b.min_zoom = 0.5
+    b.max_zoom = 2.0
+    zhost.behavior(b)
+    assert zhost.state.zoom == 2.0
+    let b2 = ScrollBehavior {}
+    b2.min_zoom = 0.5
+    b2.max_zoom = 0.5
+    zhost.behavior(b2)
+    assert zhost.state.zoom == 1.0
+    assert zhost.state.x == bsh.geometry.Points.ZERO && zhost.state.y == bsh.geometry.Points.ZERO
+    zhost.frame(0.0)
+    assert zhost.reports.len() >= 2
+    assert zhost.reports[zhost.reports.len() - 2] == Report.Zoom { scale: 1.0 }
+    assert zhost.reports[zhost.reports.len() - 1]
+        == Report.Scroll { offset: st_off(0.0, 0.0), applied: 0 }
+}
+
+test "cancel_input clamps overzoom and overscroll without duplicate ticker" {
+    let host = st_zooming(300.0, 500.0)
+    host.state.behavior.max_zoom = 2.0
+    host.state.behavior.bounces_zoom = true
+    host.pinch_begin()
+    host.pinch(3.0, st_off(150.0, 250.0))
+    assert host.state.zoom > 2.0
+    assert host.ticks_started == 1
+    host.cancel_input()
+    assert host.state.zoom == 2.0
+    assert host.state.live.phase == Phase.Idle
+    assert host.state.live.ticking
+    assert host.ticks_started == 1
+
+    let pull = st_host(st_state(300.0, 1000.0, false))
+    pull.drag_begin()
+    pull.drag_move(st_off(0.0, 250.0))
+    assert pull.state.y.value < 0.0
+    assert pull.ticks_started == 1
+    pull.cancel_input()
+    assert pull.state.y == bsh.geometry.Points.ZERO
+    assert pull.state.live.phase == Phase.Idle
+    assert !pull.state.live.refreshing
+    assert !pull.events.contains(ScrollEventKind.Refresh)
+    assert pull.ticks_started == 1
+}
+
+test "catch stops a glide or momentum snap but leaves other animations alone" {
+    let host = st_host(st_state(300.0, 2000.0, false))
+    host.drag_begin()
+    host.drag_move(st_off(0.0, -50.0))
+    host.drag_end(0.0, -2000.0)
+    assert host.state.live.phase is .Glide { .. }
+    assert host.tick(50.0)
+    let stopped_y = host.state.y.value
+    assert stopped_y > 50.0
+    assert host.state.live.phase is .Glide { .. }
+    host.events.clear()
+    host.settled = 0
+    assert host.catch()
+    assert host.state.live.phase == Phase.Idle
+    assert host.state.y.value == stopped_y
+    assert host.events == [ScrollEventKind.MomentumEnd, ScrollEventKind.ScrollEnd]
+    assert host.settled == 1
+    assert host.deadline(50.0).is_none()
+    assert !host.tick(100.0)
+    assert !host.state.live.ticking
+    assert host.state.y.value == stopped_y
+    host.events.clear()
+    assert !host.catch()
+    assert host.events.is_empty()
+    assert host.settled == 1
+
+    let paging = st_state(300.0, 2000.0, false)
+    paging.behavior.paging = true
+    let snap = st_host(paging)
+    snap.drag_begin()
+    snap.drag_move(st_off(0.0, -100.0))
+    snap.drag_end(0.0, -1000.0)
+    assert snap.state.live.phase is .Animate { momentum: true, .. }
+    assert snap.tick(150.0)
+    let mid_y = snap.state.y.value
+    assert mid_y > 100.0 && mid_y < 500.0
+    snap.events.clear()
+    snap.settled = 0
+    assert snap.catch()
+    assert snap.state.live.phase == Phase.Idle
+    assert snap.state.y.value == mid_y
+    assert snap.events == [ScrollEventKind.MomentumEnd, ScrollEventKind.ScrollEnd]
+    assert snap.settled == 1
+    assert !snap.tick(600.0)
+    assert snap.state.y.value == mid_y
+
+    let program = st_host(st_state(300.0, 2000.0, false))
+    program.command(ScrollCommand.ScrollTo { x: st_p(0.0), y: st_p(400.0), animated: true })
+    assert program.state.live.phase is .Animate { momentum: false, .. }
+    assert program.tick(100.0)
+    program.events.clear()
+    program.settled = 0
+    assert !program.catch()
+    assert program.state.live.phase is .Animate { momentum: false, .. }
+    assert program.events.is_empty()
+    assert program.settled == 0
+    program.tick(ANIMATION)
+    assert program.state.y.value == 400.0
+
+    let over = st_host(st_state(300.0, 2000.0, false))
+    over.drag_begin()
+    over.drag_move(st_off(0.0, 120.0))
+    assert over.state.y.value < 0.0
+    over.drag_end(0.0, 0.0)
+    assert over.state.live.phase is .Animate { momentum: false, .. }
+    assert over.tick(100.0)
+    assert over.state.y.value < 0.0
+    over.events.clear()
+    over.settled = 0
+    assert !over.catch()
+    assert over.state.live.phase is .Animate { momentum: false, .. }
+    assert over.events.is_empty()
+    assert over.settled == 0
+    over.tick(ANIMATION)
+    assert over.state.y.value == 0.0
+}
+
+test "edge autoscroll speed ramps with distance past the edge" {
+    let length = st_p(400.0)
+    let inner = st_p(16.0)
+    assert edge_speed(st_p(200.0), length, inner) == bsh.geometry.Points.ZERO
+    let near_edge = edge_speed(st_p(384.05), length, inner)
+    assert st_near(near_edge.value, AUTOSCROLL_MIN_SPEED, 0.2)
+    let near = edge_speed(st_p(410.0), length, inner)
+    let far = edge_speed(st_p(450.0), length, inner)
+    assert near.value > AUTOSCROLL_MIN_SPEED && far.value > near.value
+    assert edge_speed(st_p(1000.0), length, inner) == st_p(AUTOSCROLL_MAX_SPEED)
+    assert edge_speed(st_p(-1000.0), length, inner) == st_p(-AUTOSCROLL_MAX_SPEED)
+    assert edge_speed(st_p(-10.0), length, inner).value < -AUTOSCROLL_MIN_SPEED
+    assert edge_speed(st_p(0.0), length, bsh.geometry.Points.ZERO) == bsh.geometry.Points.ZERO
+    assert edge_speed(st_p(400.0), length, bsh.geometry.Points.ZERO) == bsh.geometry.Points.ZERO
+    assert edge_speed(st_p(-1.0), length, bsh.geometry.Points.ZERO).value < 0.0
+    assert edge_speed(st_p(5.0), bsh.geometry.Points.ZERO, inner) == bsh.geometry.Points.ZERO
+}
+
+test "reveal deltas match browser behavior" {
+    assert reveal_by(100.0, 140.0, 400.0) == 0.0
+    assert reveal_by(-30.0, 10.0, 400.0) == -46.0
+    assert reveal_by(380.0, 420.0, 400.0) == 36.0
+    assert reveal_by(200.0, 900.0, 400.0) == 184.0
+    assert reveal_focus_by(500.0, 1200.0, 400.0) == 484.0
+    assert reveal_focus_by(-1200.0, -500.0, 400.0) == -1216.0
+    assert reveal_focus_by(200.0, 900.0, 400.0) == 0.0
+    assert reveal_focus_by(-2000.0, 300.0, 400.0) == 0.0
+    assert reveal_focus_by(-2000.0, 900.0, 400.0) == 0.0
+    assert reveal_focus_by(-100.0, 290.0, 400.0) == -105.0
+    assert reveal_focus_by(20.0, 410.0, 400.0) == 15.0
+    assert reveal_focus_by(400.0, 800.0, 400.0) == 400.0
+    assert reveal_focus_by(-150.0, 250.0, 400.0) == -150.0
+    assert reveal_focus_by(0.0, 400.0, 400.0) == 0.0
+    let width = 1280.0 / 3.0
+    let start = 2560.0 / 3.0
+    assert start + width - start > width
+    assert reveal_focus_by(start, start + width, width) == start
+    assert reveal_focus_by(0.0, 400.5, 400.0) == 0.0
+    assert reveal_focus_delta(st_p(200.0), st_p(900.0), st_p(400.0)) == bsh.geometry.Points.ZERO
+    assert reveal_delta(st_p(-30.0), st_p(10.0), st_p(400.0)) == st_p(-46.0)
+}
+
+// Handoff tests.
+
+priv fn st_inner() -> Range {
+    Range.new(bsh.geometry.Points.ZERO, st_p(400.0))
+}
+
+priv fn st_outer() -> Range {
+    Range.new(bsh.geometry.Points.ZERO, st_p(800.0))
+}
+
+priv fn st_handoff_drag(mut h: Handoff, at: (f32, f32), by: f32) -> (f32, f32) {
+    let inner_now = std.f32.clamp(at.0 + by, -50.0, 450.0)
+    match h.moved(
+        st_p(inner_now),
+        st_p(by),
+        st_p(by),
+        st_inner(),
+        st_p(at.1),
+        st_outer(),
+    ) {
+        .Some(m) => (m.inner.value, m.outer.value)
+        .None => (inner_now, at.1)
+    }
+}
+
+priv fn st_handoff_step(
+    mut h: Handoff,
+    inner_now: f32,
+    by: f32,
+    outer_by: f32,
+    outer_at: f32,
+) -> Option<(f32, f32)> {
+    match h.moved(
+        st_p(inner_now),
+        st_p(by),
+        st_p(outer_by),
+        st_inner(),
+        st_p(outer_at),
+        st_outer(),
+    ) {
+        .Some(m) => .Some((m.inner.value, m.outer.value))
+        .None => .None
+    }
+}
+
+test "handoff moves inner while it can then outer then back first" {
+    let h1 = Handoff.new(st_p(100.0), st_p(400.0))
+    let at1 = st_handoff_drag(mut h1, (100.0, 400.0), 150.0)
+    assert st_at(at1, 250.0, 400.0)
+    assert !h1.moved_outer()
+
+    let h2 = Handoff.new(st_p(350.0), st_p(400.0))
+    let at2 = st_handoff_drag(mut h2, (350.0, 400.0), 30.0)
+    assert st_at(at2, 380.0, 400.0)
+    match h2.moved(st_p(410.0), st_p(30.0), st_p(30.0), st_inner(), st_p(400.0), st_outer()) {
+        .Some(m) => {
+            assert m.inner == st_p(400.0)
+            assert m.outer == st_p(410.0)
+            assert m.outer_began
+        }
+        .None => assert false
+    }
+    let at2b = st_handoff_drag(mut h2, (400.0, 410.0), 100.0)
+    assert st_at(at2b, 400.0, 510.0)
+    assert h2.holds_outer()
+
+    let h3 = Handoff.new(st_p(400.0), st_p(400.0))
+    let at3 = st_handoff_drag(mut h3, (400.0, 400.0), 20.0)
+    assert st_at(at3, 400.0, 420.0)
+
+    let h4 = Handoff.new(st_p(400.0), st_p(400.0))
+    assert st_some_at(st_handoff_step(mut h4, 410.0, 10.0, 10.0, 400.0), 400.0, 410.0)
+    assert st_some_at(st_handoff_step(mut h4, 410.0, 10.0, 10.0, 425.0), 400.0, 420.0)
+
+    let h5 = Handoff.new(st_p(400.0), st_p(400.0))
+    let at5 = st_handoff_drag(mut h5, (400.0, 400.0), 60.0)
+    assert st_at(at5, 400.0, 460.0)
+    let at5b = st_handoff_drag(mut h5, at5, -40.0)
+    assert st_at(at5b, 400.0, 420.0)
+    let at5c = st_handoff_drag(mut h5, at5b, -50.0)
+    assert st_at(at5c, 370.0, 400.0)
+    assert !h5.holds_outer()
+    let at5d = st_handoff_drag(mut h5, at5c, -70.0)
+    assert st_at(at5d, 300.0, 400.0)
+
+    let h6 = Handoff.new(bsh.geometry.Points.ZERO, bsh.geometry.Points.ZERO)
+    let at6 = st_handoff_drag(mut h6, (0.0, 0.0), -30.0)
+    assert st_at(at6, -30.0, 0.0)
+    let at6b = st_handoff_drag(mut h6, at6, -10.0)
+    assert st_at(at6b, -40.0, 0.0)
+    assert !h6.moved_outer()
+
+    let h7 = Handoff.new(st_p(430.0), st_p(400.0))
+    let at7 = st_handoff_drag(mut h7, (430.0, 400.0), 20.0)
+    assert st_at(at7, 400.0, 420.0)
+    let h8 = Handoff.new(st_p(430.0), st_p(400.0))
+    let at8 = st_handoff_drag(mut h8, (430.0, 400.0), -20.0)
+    assert st_at(at8, 410.0, 400.0)
+
+    let h9 = Handoff.new(st_p(400.0), st_p(400.0))
+    assert st_some_at(st_handoff_step(mut h9, 420.0, 20.0, -20.0, 400.0), 400.0, 380.0)
+}
+
+test "handoff release pages the outer view" {
+    let h = Handoff.new(st_p(400.0), st_p(0.0))
+    let paging = ScrollBehavior {}
+    paging.paging = true
+    let range = Range.new(st_p(0.0), st_p(804.0))
+    assert h.release(st_p(40.0), 1.0, range, paging, st_p(402.0), st_p(1206.0)) == st_p(402.0)
+    assert h.release(st_p(40.0), 0.0, range, paging, st_p(402.0), st_p(1206.0)) == st_p(0.0)
+    assert h.release(st_p(300.0), 0.0, range, paging, st_p(402.0), st_p(1206.0)) == st_p(402.0)
+}
+
+// Wheel glide tests.
+
+priv fn st_stop_y(from: Offset, d: Offset, max: f32) -> Offset {
+    let to = from.add(d)
+    Offset { x: bsh.geometry.Points.ZERO, y: st_p(std.f32.clamp(to.y.value, 0.0, max)) }
+}
+
+priv fn st_handled(
+    start: f32,
+    max: f32,
+    events: Vec<(f64, Notches, f32)>,
+) -> (Glide, Offset) {
+    let last: Option<(Glide, Offset)> = .None
+    let i: u64 = 0
+    while i < events.len() {
+        let e = events[i]
+        let now = e.0
+        let here = match last {
+            .Some((g, to)) => g.value(to, now)
+            .None => st_y(start)
+        }
+        let result = Glide.notch(
+            last,
+            here,
+            st_y(e.2),
+            e.1,
+            now,
+            { from, step => st_stop_y(from, step, max) },
+        )
+        last = .Some(result)
+        i += 1
+    }
+    match last {
+        .Some(v) => v
+        .None => (Glide.new(st_y(start), st_y(start), 0.0), st_y(start))
+    }
+}
+
+priv fn st_turned(start: f32, max: f32, notches: Vec<(f64, f32)>) -> (Glide, Offset) {
+    let events: Vec<(f64, Notches, f32)> = []
+    for n in notches {
+        events.push((n.0, st_notch(n.0), n.1))
+    }
+    st_handled(start, max, events)
+}
+
+priv fn st_run_notches(count: u64, interval: f64, d: f32) -> Vec<(f64, f32)> {
+    let out: Vec<(f64, f32)> = []
+    let i: u64 = 0
+    while i < count {
+        out.push((i.to_f64() * interval, d))
+        i += 1
+    }
+    out
+}
+
+priv fn st_turned_run(
+    start: f32,
+    max: f32,
+    count: u64,
+    interval: f64,
+    d: f32,
+) -> (Glide, Offset) {
+    st_turned(start, max, st_run_notches(count, interval, d))
+}
+
+priv fn st_split_events(count: u64, interval: f64, d: f32, gap: f64) -> Vec<(f64, Notches, f32)> {
+    let events: Vec<(f64, Notches, f32)> = []
+    let total = count * 8u64
+    let i: u64 = 0
+    while i < total {
+        let time = (i / 8u64).to_f64() * interval + (i % 8u64).to_f64() * gap
+        events.push((time, Notches.new(0.125, time), d / 8.0))
+        i += 1
+    }
+    events
+}
+
+priv fn st_momentum_lines(d: f32, interval: f64) -> (f32, f32) {
+    let (g, to) = st_turned_run(0.0, 50_000.0, 10, interval, d)
+    let stop = 9.0 * interval
+    (to.y.value / d, g.value(to, stop).y.value / d)
+}
+
+test "wheel glide durations ease in and out and arrive" {
+    assert std.f64.abs(segment(st_y(40.0), 0.0) - 200.0) < 0.01
+    assert std.f64.abs(segment(st_y(300.0), 0.0) - 150.0) < 0.01
+    assert std.f64.abs(segment(st_y(1000.0), 0.0) - 100.0) < 0.01
+    let to = st_y(100.0)
+    let g = Glide.new(Offset {}, to, 0.0)
+    assert g.value(to, -st_frame()) == Offset {}
+    let mid = g.value(to, Glide.start(g) + Glide.total(g) / 2.0).y.value
+    assert st_near(mid, 50.0, 0.5)
+    assert g.value(to, Glide.end(g)) == to
+}
+
+test "wheel glide mid-step keeps its speed and retargets" {
+    let a = st_y(100.0)
+    let b = st_y(200.0)
+    let g = Glide.new(Offset {}, a, 0.0)
+    let now = Glide.start(g) + Glide.total(g) / 2.0
+    let before = Glide.velocity(g, a, now - Glide.start(g))
+    let h = g.retargeted(a, b, now)
+    assert st_near(h.value(b, now).y.value, g.value(a, now).y.value, 0.01)
+    let after = Glide.velocity(h, b, now - Glide.start(h))
+    assert std.f64.abs(after - before) / std.f64.abs(before) < 0.02
+    assert h.value(b, Glide.end(h)) == b
+}
+
+test "wheel momentum notch moves at once and goes its length" {
+    let one: Vec<(f64, f32)> = [(0.0, 20.0)]
+    let (g, to) = st_turned(1000.0, 5000.0, one)
+    assert to == st_y(1020.0)
+    assert st_near(g.value(to, 0.0).y.value, 1012.0, 0.01)
+    assert g.value(to, st_frame()).y.value > 1015.0
+    assert g.end() < 110.0
+    assert g.value(to, g.end()) == to
+}
+
+test "slow wheel notches go line by line whatever their length" {
+    let ds: [f32; 5] = [10.0, 20.0, 48.0, 86.2, 120.0]
+    let intervals: [f64; 4] = [90.0, 100.0, 125.0, 160.0]
+    for d in ds {
+        for interval in intervals {
+            let (_, to) = st_turned_run(0.0, 5000.0, 10, interval, d)
+            assert st_near(to.y.value, 10.0 * d, 0.05)
+        }
+    }
+    let runs: [f64; 3] = [22.0, 30.0, 50.0]
+    let lengths: [f32; 3] = [10.0, 40.0, 86.2]
+    for interval in runs {
+        let all = st_momentum_lines(20.0, interval)
+        assert all.0 > 10.5
+        for d in lengths {
+            let lines = st_momentum_lines(d, interval)
+            assert st_near(lines.0, all.0, 0.01)
+            assert st_near(lines.1, all.1, 0.01)
+        }
+    }
+}
+
+test "parts of a wheel notch add up and slow runs keep their length" {
+    let ds: [f32; 2] = [20.0, 86.2]
+    let gaps: [f64; 4] = [0.0, 4.0, 8.0, 15.0]
+    for d in ds {
+        for gap in gaps {
+            let (_, to) = st_handled(0.0, 5000.0, st_split_events(1, 0.0, d, gap))
+            assert st_near(to.y.value, d, 0.01)
+        }
+        let pairs: [(f64, f64); 3] = [(125.0, 4.0), (125.0, 15.0), (100.0, 12.5)]
+        for pair in pairs {
+            let (_, to) = st_handled(0.0, 5000.0, st_split_events(10, pair.0, d, pair.1))
+            assert st_near(to.y.value, 10.0 * d, 0.05)
+        }
+        let (_, whole) = st_turned_run(0.0, 50_000.0, 10, 24.0, d)
+        let (_, parts) = st_handled(0.0, 50_000.0, st_split_events(10, 24.0, d, 3.0))
+        let share = parts.y.value / whole.y.value
+        assert share >= 0.85 && share <= 1.0
+
+        let late: Vec<(f64, Notches, f32)> = [
+            (1000.0, Notches.new(1.0, 0.0), 20.0),
+            (1000.0, Notches.new(1.0, 100.0), 20.0),
+            (1000.0, Notches.new(1.0, 200.0), 20.0),
+        ]
+        let (_, slow) = st_handled(0.0, 5000.0, late)
+        assert st_near(slow.y.value, 60.0, 0.01)
+    }
+}
+
+test "fast wheel momentum runs farther, coasts and only slows after stop" {
+    let (g, to) = st_turned_run(0.0, 5000.0, 10, 22.0, 20.0)
+    let stop = 9.0 * 22.0
+    assert to.y.value > 400.0
+    let coast = to.y.value - g.value(to, stop).y.value
+    assert coast > 100.0 && coast < 250.0
+    assert to.y.value - g.value(to, stop + 250.0).y.value < coast * 0.06
+    assert g.end() - stop < 600.0
+
+    let pairs: [(f64, f32); 4] = [
+        (16.0, 100.0),
+        (22.0, 20.0),
+        (40.0, 40.0),
+        (70.0, 60.0),
+    ]
+    for pair in pairs {
+        let (rg, rto) = st_turned_run(0.0, 50_000.0, 10, pair.0, pair.1)
+        let stop_t = 9.0 * pair.0
+        let before = std.f32.INFINITY
+        let now = stop_t
+        while now + st_frame() < rg.end() {
+            let step = rg.value(rto, now + st_frame()).y.value - rg.value(rto, now).y.value
+            assert step >= 0.0 && step <= before + 0.05
+            before = step
+            now += st_frame()
+        }
+    }
+}
+
+test "wheel turning drops momentum and a pause starts a new run" {
+    let notches = st_run_notches(10, 22.0, 20.0)
+    let first = notches.clone()
+    let (g, to) = st_turned(0.0, 5000.0, first)
+    let turn = 9.0 * 22.0 + 60.0
+    let here = g.value(to, turn).y.value
+    notches.push((turn, -20.0))
+    let (g2, to2) = st_turned(0.0, 5000.0, notches)
+    assert st_near(to2.y.value, here - 20.0, 0.01)
+    assert st_near(g2.value(to2, turn).y.value, here - 12.0, 0.01)
+
+    let notches2 = st_run_notches(10, 22.0, 20.0)
+    let next = 9.0 * 22.0 + 180.0
+    let (pg, pto) = st_turned(0.0, 5000.0, notches2)
+    let pause_here = pg.value(pto, next).y.value
+    notches2.push((next, 20.0))
+    let (_, pto2) = st_turned(0.0, 5000.0, notches2)
+    assert st_near(pto2.y.value, pause_here + 20.0, 1.0)
+}
+
+test "wheel momentum stops at the edge and comes back at once" {
+    let (g, to) = st_turned_run(0.0, 260.0, 10, 22.0, 20.0)
+    assert to == st_y(260.0)
+    let now = 9.0 * 22.0
+    while now < g.end() + 100.0 {
+        assert g.value(to, now).y.value <= 260.0
+        now += st_frame()
+    }
+    let back = st_run_notches(10, 22.0, 20.0)
+    back.push((900.0, -20.0))
+    let (g2, to2) = st_turned(0.0, 260.0, back)
+    assert to2 == st_y(240.0)
+    assert st_near(g2.value(to2, 900.0).y.value, 248.0, 0.01)
+}
