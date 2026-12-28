@@ -1,0 +1,880 @@
+/// Typed, host-independent models and a control registry for `nsh/base`'s
+/// interactive controls.
+///
+/// Ported from the behavior-carrying parts of `crates/nsh-base`'s `button.rs`,
+/// `checkbox.rs`, `link.rs`, `toggle.rs`, `switch.rs`, `radio.rs`, `tabs.rs`,
+/// `toolbar.rs`, `progress.rs` and `crates/nsh-core`'s accessibility state.
+/// Rendering, pointer plumbing and the JS face live in `bsh.js`; the rules a
+/// press applies (disabled gating, next value, role and accessibility state,
+/// style state bits) live here so every host can share them.
+namespace bsh.base.controls
+
+/// The accessibility role of a control, matching
+/// `nsh_core::AccessibilityRole`'s names.
+@derive(Copy, Eq, Show)
+pub enum Role {
+    None
+    Button
+    Link
+    Search
+    Textbox
+    Image
+    ImageButton
+    KeyboardKey
+    Text
+    Adjustable
+    Header
+    Summary
+    Alert
+    Status
+    Checkbox
+    Combobox
+    Menu
+    Menubar
+    Menuitem
+    Progressbar
+    Radio
+    Radiogroup
+    Scrollbar
+    Spinbutton
+    Switch
+    Tab
+    Tablist
+    Timer
+    Toolbar
+    List
+    Grid
+    Table
+    Row
+    Cell
+    ColumnHeader
+    RowGroup
+    Listbox
+    Option
+    Group
+    Region
+    Navigation
+    Tree
+    TreeItem
+    MenuItemCheckbox
+    MenuItemRadio
+    Dialog
+    AlertDialog
+    TabPanel
+}
+
+/// The JS/ARIA name of `role`.
+pub fn Role.name(role: Role) -> str {
+    match role {
+        .None => "none"
+        .Button => "button"
+        .Link => "link"
+        .Search => "search"
+        .Textbox => "textbox"
+        .Image => "image"
+        .ImageButton => "imagebutton"
+        .KeyboardKey => "keyboardkey"
+        .Text => "text"
+        .Adjustable => "adjustable"
+        .Header => "header"
+        .Summary => "summary"
+        .Alert => "alert"
+        .Status => "status"
+        .Checkbox => "checkbox"
+        .Combobox => "combobox"
+        .Menu => "menu"
+        .Menubar => "menubar"
+        .Menuitem => "menuitem"
+        .Progressbar => "progressbar"
+        .Radio => "radio"
+        .Radiogroup => "radiogroup"
+        .Scrollbar => "scrollbar"
+        .Spinbutton => "spinbutton"
+        .Switch => "switch"
+        .Tab => "tab"
+        .Tablist => "tablist"
+        .Timer => "timer"
+        .Toolbar => "toolbar"
+        .List => "list"
+        .Grid => "grid"
+        .Table => "table"
+        .Row => "row"
+        .Cell => "cell"
+        .ColumnHeader => "columnheader"
+        .RowGroup => "rowgroup"
+        .Listbox => "listbox"
+        .Option => "option"
+        .Group => "group"
+        .Region => "region"
+        .Navigation => "navigation"
+        .Tree => "tree"
+        .TreeItem => "treeitem"
+        .MenuItemCheckbox => "menuitemcheckbox"
+        .MenuItemRadio => "menuitemradio"
+        .Dialog => "dialog"
+        .AlertDialog => "alertdialog"
+        .TabPanel => "tabpanel"
+    }
+}
+
+/// The role named `name`, or `None` when it is not one NSH declares.
+pub fn role_from_name(name: str) -> Option<Role> {
+    if name == "none" { .Some(.None) }
+    else if name == "button" { .Some(.Button) }
+    else if name == "link" { .Some(.Link) }
+    else if name == "search" { .Some(.Search) }
+    else if name == "textbox" { .Some(.Textbox) }
+    else if name == "image" { .Some(.Image) }
+    else if name == "imagebutton" { .Some(.ImageButton) }
+    else if name == "keyboardkey" { .Some(.KeyboardKey) }
+    else if name == "text" { .Some(.Text) }
+    else if name == "adjustable" { .Some(.Adjustable) }
+    else if name == "header" { .Some(.Header) }
+    else if name == "summary" { .Some(.Summary) }
+    else if name == "alert" { .Some(.Alert) }
+    else if name == "status" { .Some(.Status) }
+    else if name == "checkbox" { .Some(.Checkbox) }
+    else if name == "combobox" { .Some(.Combobox) }
+    else if name == "menu" { .Some(.Menu) }
+    else if name == "menubar" { .Some(.Menubar) }
+    else if name == "menuitem" { .Some(.Menuitem) }
+    else if name == "progressbar" { .Some(.Progressbar) }
+    else if name == "radio" { .Some(.Radio) }
+    else if name == "radiogroup" { .Some(.Radiogroup) }
+    else if name == "scrollbar" { .Some(.Scrollbar) }
+    else if name == "spinbutton" { .Some(.Spinbutton) }
+    else if name == "switch" { .Some(.Switch) }
+    else if name == "tab" { .Some(.Tab) }
+    else if name == "tablist" { .Some(.Tablist) }
+    else if name == "timer" { .Some(.Timer) }
+    else if name == "toolbar" { .Some(.Toolbar) }
+    else if name == "list" { .Some(.List) }
+    else if name == "grid" { .Some(.Grid) }
+    else if name == "table" { .Some(.Table) }
+    else if name == "row" { .Some(.Row) }
+    else if name == "cell" { .Some(.Cell) }
+    else if name == "columnheader" { .Some(.ColumnHeader) }
+    else if name == "rowgroup" { .Some(.RowGroup) }
+    else if name == "listbox" { .Some(.Listbox) }
+    else if name == "option" { .Some(.Option) }
+    else if name == "group" { .Some(.Group) }
+    else if name == "region" { .Some(.Region) }
+    else if name == "navigation" { .Some(.Navigation) }
+    else if name == "tree" { .Some(.Tree) }
+    else if name == "treeitem" { .Some(.TreeItem) }
+    else if name == "menuitemcheckbox" { .Some(.MenuItemCheckbox) }
+    else if name == "menuitemradio" { .Some(.MenuItemRadio) }
+    else if name == "dialog" { .Some(.Dialog) }
+    else if name == "alertdialog" { .Some(.AlertDialog) }
+    else if name == "tabpanel" { .Some(.TabPanel) }
+    else { .None }
+}
+
+/// A checked / unchecked / mixed value (ARIA's `aria-checked`, `aria-pressed`).
+@derive(Copy, Eq, Show)
+pub enum Checked {
+    False
+    True
+    Mixed
+}
+
+/// Dynamic accessibility state of a control. Mirrors
+/// `nsh_core::AccessibilityState`'s control fields.
+@derive(Copy, Eq, std.Default)
+pub struct AccessibilityState {
+    pub disabled: bool = false
+    pub selected: bool = false
+    pub checked: Option<Checked> = .None
+    pub busy: bool = false
+    pub expanded: Option<bool> = .None
+    pub pressed: Option<Checked> = .None
+    pub has_popup: bool = false
+    pub invalid: bool = false
+}
+
+/// The axis a group runs along.
+@derive(Copy, Eq, Show, std.Default)
+pub enum Axis {
+    @std.Default(default)
+    Horizontal
+    Vertical
+}
+
+/// The control families a `ControlSpec` can describe.
+@derive(Copy, Eq, Show)
+pub enum ControlKind {
+    Button
+    Checkbox
+    Link
+    Toggle
+    ToggleGroup
+    Switch
+    Radio
+    RadioGroup
+    Tab
+    Tabs
+    Toolbar
+    ToolbarGroup
+    ToolbarSeparator
+    Progress
+    Input
+}
+
+/// One registered control: its public name, behavior kind, default role,
+/// accepted props and emitted event props (JS `on*` names).
+pub struct ControlSpec {
+    pub name: str
+    pub kind: ControlKind
+    pub role: Role
+    pub props: Vec<str>
+    pub events: Vec<str>
+}
+
+/// A typed, extensible control registry. The JS face installs one export per
+/// entry; a future control family adds a spec here and a dispatch arm.
+pub struct ControlRegistry {
+    priv entries: Vec<ControlSpec>
+}
+
+/// An empty registry.
+pub fn ControlRegistry.new() -> ControlRegistry {
+    ControlRegistry { entries: [] }
+}
+
+/// Registers `spec`; a second registration under the same name is ignored.
+pub fn ControlRegistry.register(mut registry: ControlRegistry, move spec: ControlSpec) {
+    let i: u64 = 0
+    while i < registry.entries.len() {
+        if registry.entries[i].name == spec.name {
+            return
+        }
+        i += 1
+    }
+    registry.entries.push(spec)
+}
+
+/// The spec named `name`.
+pub fn ControlRegistry.find(registry: ControlRegistry, name: str) -> Option<ControlSpec> {
+    let i: u64 = 0
+    while i < registry.entries.len() {
+        if registry.entries[i].name == name {
+            return .Some(registry.entries[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The registered public names, in registration order.
+pub fn ControlRegistry.names(registry: ControlRegistry) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in registry.entries {
+        out.push(entry.name.clone())
+    }
+    out
+}
+
+/// The number of registered controls.
+pub fn ControlRegistry.len(registry: ControlRegistry) -> u64 {
+    registry.entries.len()
+}
+
+/// Whether `spec` declares either a prop or event handling its prop `prop`.
+fn in_list(list: Vec<str>, prop: str) -> bool {
+    for item in list {
+        if item == prop {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `registry` has a control `name` accepting prop `prop` (a declared
+/// prop or an event handler).
+pub fn ControlRegistry.accepts(registry: ControlRegistry, name: str, prop: str) -> bool {
+    match registry.find(name) {
+        .Some(spec) => in_list(spec.props, prop) || in_list(spec.events, prop),
+        .None => false,
+    }
+}
+
+priv fn spec(
+    name: str, kind: ControlKind, role: Role, props: [str], events: [str],
+) -> ControlSpec {
+    let prop_list: Vec<str> = []
+    for prop in props {
+        prop_list.push(prop.clone())
+    }
+    let event_list: Vec<str> = []
+    for event in events {
+        event_list.push(event.clone())
+    }
+    ControlSpec { name: name.clone(), kind, role, props: prop_list, events: event_list }
+}
+
+/// The controls implemented from `nsh/base`'s real source specs. It starts
+/// with the core press/check families, toolbar and tabs, progress and Input.
+pub fn default_registry() -> ControlRegistry {
+    let registry = ControlRegistry.new()
+    registry.register(spec("Button", .Button, .Button, [
+        "disabled", "selected", "selectedStyle", "busy", "expanded", "hasPopup",
+        "accessibilityLabel", "accessibilityHint", "role", "accessibilityState",
+        "hitSlop", "children",
+    ], ["onPress", "onPressDown", "onPressUp"]))
+    registry.register(spec("Checkbox", .Checkbox, .Checkbox, [
+        "checked", "indeterminate", "disabled", "checkedStyle", "indeterminateStyle",
+        "accessibilityLabel", "accessibilityHint", "invalid",
+        "accessibilityDescribedBy", "role", "hitSlop", "indicatorClass",
+        "indicatorStyle", "indicator", "children",
+    ], ["onChange"]))
+    registry.register(spec("Link", .Link, .Link, [
+        "href", "title", "openWith", "disabled", "current", "accessibilityLabel",
+        "accessibilityHint", "hitSlop", "children",
+    ], ["onOpen", "onPress"]))
+    registry.register(spec("Toggle", .Toggle, .Button, [
+        "pressed", "disabled", "pressedStyle", "accessibilityLabel", "hitSlop",
+        "children",
+    ], ["onChange", "onPressDown", "onPressUp"]))
+    registry.register(spec("ToggleGroup", .ToggleGroup, .Toolbar, [
+        "axis", "disabled", "children",
+    ], []))
+    registry.register(spec("Switch", .Switch, .Switch, [
+        "checked", "disabled", "checkedStyle", "accessibilityLabel",
+        "accessibilityHint", "invalid", "accessibilityDescribedBy", "hitSlop",
+        "trackClass", "trackStyle", "thumbClass", "thumbStyle", "thumb",
+        "children",
+    ], ["onChange"]))
+    registry.register(spec("Radio", .Radio, .Radio, [
+        "checked", "disabled", "checkedStyle", "accessibilityLabel", "invalid",
+        "hitSlop", "children",
+    ], ["onChange"]))
+    registry.register(spec("RadioGroup", .RadioGroup, .Radiogroup, [
+        "axis", "accessibilityLabel", "accessibilityDescribedBy", "invalid",
+        "children",
+    ], []))
+    registry.register(spec("Tab", .Tab, .Tab, [
+        "selected", "disabled", "selectedStyle", "accessibilityLabel",
+        "accessibilityDescription", "hitSlop", "children",
+    ], ["onPress"]))
+    registry.register(spec("Tabs", .Tabs, .Tablist, [
+        "orientation", "indicatorClass", "indicatorStyle", "accessibilityLabel",
+        "children",
+    ], []))
+    registry.register(spec("Toolbar", .Toolbar, .Toolbar, [
+        "axis", "disabled", "accessibilityLabel", "children",
+    ], []))
+    registry.register(spec("ToolbarGroup", .ToolbarGroup, .Group, [
+        "disabled", "accessibilityLabel", "children",
+    ], []))
+    registry.register(spec("ToolbarSeparator", .ToolbarSeparator, .None, [
+        "testID", "style", "class", "classList",
+    ], []))
+    registry.register(spec("Progress", .Progress, .Progressbar, [
+        "value", "indeterminate", "accessibilityLabel", "trackClass",
+        "trackStyle", "indicatorClass", "indicatorStyle", "children",
+    ], []))
+    registry.register(spec("Input", .Input, .Textbox, [
+        "value", "defaultValue", "placeholder", "placeholderColor",
+        "selectionColor", "caretColor", "masked", "keyboardType",
+        "keyboardAppearance", "returnKeyType", "autoCapitalize", "autoCorrect",
+        "spellCheck", "autoFill", "multiline", "scrollbar", "maxLength",
+        "readonly", "submitBehavior", "pasteBehavior", "pasteMaxSize",
+        "autoFocus", "selectTextOnFocus", "caret", "inputAccessoryViewID",
+        "selectedRange", "style", "ios", "android", "desktop",
+    ], [
+        "onChange", "onSubmit", "onFocus", "onBlur", "onKeyPress", "onPaste",
+        "onSelectionChange", "onCaretMove", "onContentSizeChange",
+        "onCompositionChange",
+    ]))
+    registry
+}
+
+// ---------------------------------------------------------------------------
+// Button
+// ---------------------------------------------------------------------------
+
+/// The behavior-carrying props of `Button`.
+@derive(Copy)
+pub struct ButtonOptions {
+    pub disabled: bool = false
+    pub selected: bool = false
+    pub busy: bool = false
+    pub expanded: Option<bool> = .None
+    pub has_popup: bool = false
+    pub role: Option<Role> = .None
+    pub app_state: AccessibilityState = AccessibilityState {}
+}
+
+/// Resolved `Button` state: props merged with app accessibility state, as
+/// `button.rs` does.
+@derive(Copy)
+pub struct ButtonState {
+    pub disabled: bool
+    pub selected: bool
+    pub busy: bool
+    pub expanded: Option<bool>
+    pub has_popup: bool
+    pub role: Role
+    pub accessibility_state: AccessibilityState
+}
+
+/// Resolves a button's state.
+pub fn Button.resolve(options: ButtonOptions) -> ButtonState {
+    let app = options.app_state
+    let selected = options.selected || app.selected
+    let busy = options.busy || app.busy
+    let expanded: Option<bool> = match options.expanded {
+        .Some(value) => .Some(value)
+        .None => app.expanded
+    }
+    let has_popup = options.has_popup || app.has_popup
+    let role = match options.role {
+        .Some(value) => value
+        .None => Role.Button
+    }
+    let accessibility_state = AccessibilityState {
+        disabled: options.disabled || app.disabled,
+        selected: selected,
+        checked: app.checked,
+        busy: busy,
+        expanded: expanded,
+        pressed: app.pressed,
+        has_popup: has_popup,
+        invalid: app.invalid,
+    }
+    ButtonState {
+        disabled: options.disabled,
+        selected: selected,
+        busy: busy,
+        expanded: expanded,
+        has_popup: has_popup,
+        role: role,
+        accessibility_state: accessibility_state,
+    }
+}
+
+/// Whether the button takes a press (busy does not block it; disabled does).
+pub fn Button.can_press(state: ButtonState) -> bool {
+    !state.disabled
+}
+
+/// The pressed visual/selected class state bit (the button is selected and
+/// not disabled).
+pub fn Button.shows_selected(state: ButtonState) -> bool {
+    state.selected && !state.disabled
+}
+
+// ---------------------------------------------------------------------------
+// Toggle / ToggleGroup
+// ---------------------------------------------------------------------------
+
+/// The behavior-carrying props of `Toggle`.
+@derive(Copy)
+pub struct ToggleOptions {
+    pub pressed: bool = false
+    pub disabled: bool = false
+    pub group_disabled: bool = false
+}
+
+/// Resolved `Toggle` state.
+@derive(Copy, Eq)
+pub struct ToggleState {
+    pub pressed: bool
+    pub disabled: bool
+    pub role: Role
+    pub accessibility_state: AccessibilityState
+}
+
+/// Resolves a toggle's state, including its group's disabled flag.
+pub fn Toggle.resolve(options: ToggleOptions) -> ToggleState {
+    let disabled = options.disabled || options.group_disabled
+    let accessibility_state = AccessibilityState {
+        disabled: disabled,
+        pressed: if options.pressed { .Some(.True) } else { .Some(.False) },
+        ..AccessibilityState {}
+    }
+    ToggleState {
+        pressed: options.pressed,
+        disabled: disabled,
+        role: Role.Button,
+        accessibility_state: accessibility_state,
+    }
+}
+
+/// The next value a press asks for, or `None` while disabled.
+pub fn Toggle.next(state: ToggleState) -> Option<bool> {
+    if state.disabled { .None } else { .Some(!state.pressed) }
+}
+
+/// Whether press-down/up feedback is delivered.
+pub fn Toggle.can_press(state: ToggleState) -> bool {
+    !state.disabled
+}
+
+/// The behavior-carrying options of `ToggleGroup`.
+@derive(Copy)
+pub struct ToggleGroupOptions {
+    pub disabled: bool = false
+    pub axis: Option<Axis> = .None
+    pub in_toolbar: bool = false
+}
+
+/// The resolved group state used to scope its toggles.
+@derive(Copy, Eq)
+pub struct ToggleGroupState {
+    pub disabled: bool
+    pub axis: Option<Axis>
+    pub role: Role
+}
+
+/// Resolves a toggle group (`role` is toolbar; inside a toolbar it is group).
+pub fn ToggleGroup.resolve(options: ToggleGroupOptions) -> ToggleGroupState {
+    let role = if options.in_toolbar { Role.Group } else { Role.Toolbar }
+    ToggleGroupState { disabled: options.disabled, axis: options.axis, role: role }
+}
+
+// ---------------------------------------------------------------------------
+// Checkbox
+// ---------------------------------------------------------------------------
+
+/// The behavior-carrying props of `Checkbox`.
+@derive(Copy)
+pub struct CheckboxOptions {
+    pub checked: bool = false
+    pub indeterminate: bool = false
+    pub disabled: bool = false
+    pub invalid: bool = false
+    pub role: Option<Role> = .None
+}
+
+/// Resolved `Checkbox` state.
+@derive(Copy, Eq)
+pub struct CheckboxState {
+    pub checked: bool
+    pub indeterminate: bool
+    pub disabled: bool
+    pub invalid: bool
+    pub shows_checked: bool
+    pub role: Role
+    pub accessibility_state: AccessibilityState
+}
+
+/// Resolves a checkbox's state: indeterminate wins over checked, as
+/// `gpui-base`'s `CheckboxState` does.
+pub fn Checkbox.resolve(options: CheckboxOptions) -> CheckboxState {
+    let role = match options.role {
+        .Some(value) => value
+        .None => Role.Checkbox
+    }
+    let accessible_checked = if options.indeterminate {
+        Checked.Mixed
+    } else if options.checked {
+        Checked.True
+    } else {
+        Checked.False
+    }
+    let accessibility_state = AccessibilityState {
+        disabled: options.disabled,
+        checked: .Some(accessible_checked),
+        invalid: options.invalid,
+        ..AccessibilityState {}
+    }
+    CheckboxState {
+        checked: options.checked,
+        indeterminate: options.indeterminate,
+        disabled: options.disabled,
+        invalid: options.invalid,
+        shows_checked: options.checked && !options.indeterminate,
+        role: role,
+        accessibility_state: accessibility_state,
+    }
+}
+
+/// The next value a press asks for: `true` from indeterminate or unchecked,
+/// `false` from checked; `None` while disabled.
+pub fn Checkbox.next(state: CheckboxState) -> Option<bool> {
+    if state.disabled {
+        .None
+    } else {
+        .Some(state.indeterminate || !state.checked)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Switch
+// ---------------------------------------------------------------------------
+
+/// The behavior-carrying props of `Switch`.
+@derive(Copy)
+pub struct SwitchOptions {
+    pub checked: bool = false
+    pub disabled: bool = false
+    pub invalid: bool = false
+}
+
+/// Resolved `Switch` state.
+@derive(Copy, Eq)
+pub struct SwitchState {
+    pub checked: bool
+    pub disabled: bool
+    pub invalid: bool
+    pub role: Role
+    pub accessibility_state: AccessibilityState
+}
+
+/// Resolves a switch's state.
+pub fn Switch.resolve(options: SwitchOptions) -> SwitchState {
+    let checked = if options.checked { Checked.True } else { Checked.False }
+    let accessibility_state = AccessibilityState {
+        disabled: options.disabled,
+        checked: .Some(checked),
+        invalid: options.invalid,
+        ..AccessibilityState {}
+    }
+    SwitchState {
+        checked: options.checked,
+        disabled: options.disabled,
+        invalid: options.invalid,
+        role: Role.Switch,
+        accessibility_state: accessibility_state,
+    }
+}
+
+/// The next value a press asks for, or `None` while disabled.
+pub fn Switch.next(state: SwitchState) -> Option<bool> {
+    if state.disabled { .None } else { .Some(!state.checked) }
+}
+
+// ---------------------------------------------------------------------------
+// Radio / RadioGroup
+// ---------------------------------------------------------------------------
+
+/// The behavior-carrying props of `Radio`.
+@derive(Copy)
+pub struct RadioOptions {
+    pub checked: bool = false
+    pub disabled: bool = false
+    pub invalid: bool = false
+    pub group_disabled: bool = false
+    pub group_invalid: bool = false
+}
+
+/// Resolved `Radio` state.
+@derive(Copy, Eq)
+pub struct RadioState {
+    pub checked: bool
+    pub disabled: bool
+    pub invalid: bool
+    pub role: Role
+    pub accessibility_state: AccessibilityState
+}
+
+/// Resolves a radio's state, including its group's disabled/invalid flags.
+pub fn Radio.resolve(options: RadioOptions) -> RadioState {
+    let disabled = options.disabled || options.group_disabled
+    let invalid = options.invalid || options.group_invalid
+    let checked = if options.checked { Checked.True } else { Checked.False }
+    let accessibility_state = AccessibilityState {
+        disabled: disabled,
+        selected: options.checked,
+        checked: .Some(checked),
+        invalid: invalid,
+        ..AccessibilityState {}
+    }
+    RadioState {
+        checked: options.checked,
+        disabled: disabled,
+        invalid: invalid,
+        role: Role.Radio,
+        accessibility_state: accessibility_state,
+    }
+}
+
+/// The next value a press asks for: `true` from an enabled unchecked radio;
+/// `None` for a disabled or already checked radio (a radio cannot uncheck
+/// itself).
+pub fn Radio.next(state: RadioState) -> Option<bool> {
+    if state.disabled || state.checked { .None } else { .Some(true) }
+}
+
+// ---------------------------------------------------------------------------
+// Tab / Tabs and Toolbar
+// ---------------------------------------------------------------------------
+
+/// The behavior-carrying props of `Tab`.
+@derive(Copy)
+pub struct TabOptions {
+    pub selected: bool = false
+    pub disabled: bool = false
+    pub group_disabled: bool = false
+}
+
+/// Resolved `Tab` state.
+@derive(Copy, Eq)
+pub struct TabState {
+    pub selected: bool
+    pub disabled: bool
+    pub role: Role
+    pub accessibility_state: AccessibilityState
+}
+
+/// Resolves a tab's state.
+pub fn Tab.resolve(options: TabOptions) -> TabState {
+    let disabled = options.disabled || options.group_disabled
+    let accessibility_state = AccessibilityState {
+        disabled: disabled,
+        selected: options.selected,
+        ..AccessibilityState {}
+    }
+    TabState {
+        selected: options.selected,
+        disabled: disabled,
+        role: Role.Tab,
+        accessibility_state: accessibility_state,
+    }
+}
+
+/// Whether a press reports its event (a selected tab still presses).
+pub fn Tab.can_press(state: TabState) -> bool {
+    !state.disabled
+}
+
+// ---------------------------------------------------------------------------
+// Link
+// ---------------------------------------------------------------------------
+
+/// How a link opens its `href`.
+@derive(Copy, Eq, Show, std.Default)
+pub enum LinkOpenWith {
+    /// A URL scheme opens outside the app (the system's opener), other hrefs are
+    /// only reported.
+    @std.Default(default)
+    System
+    /// Nothing opens: the app's `onOpen` handles the route.
+    App
+}
+
+/// The behavior-carrying props of `Link`.
+pub struct LinkOptions {
+    pub href: Option<str> = .None
+    pub open_with: LinkOpenWith = .System
+    pub disabled: bool = false
+    pub current: bool = false
+}
+
+/// Resolved `Link` state.
+@derive(Eq)
+pub struct LinkState {
+    pub href: Option<str>
+    pub open_with: LinkOpenWith
+    pub disabled: bool
+    pub current: bool
+    pub role: Role
+    pub accessibility_state: AccessibilityState
+}
+
+/// Resolves a link's state.
+pub fn Link.resolve(options: LinkOptions) -> LinkState {
+    let accessibility_state = AccessibilityState {
+        disabled: options.disabled,
+        ..AccessibilityState {}
+    }
+    LinkState {
+        href: options.href.clone(),
+        open_with: options.open_with,
+        disabled: options.disabled,
+        current: options.current,
+        role: Role.Link,
+        accessibility_state: accessibility_state,
+    }
+}
+
+/// A press action of a link, in order.
+@derive(Eq, Show)
+pub enum LinkAction {
+    Open(str)
+    Press
+}
+
+/// The events a press emits: `Open(href)` before `Press`; nothing while
+/// disabled.
+pub fn Link.actions(state: LinkState) -> Vec<LinkAction> {
+    let out: Vec<LinkAction> = []
+    if state.disabled {
+        return out
+    }
+    let href_opt = state.href.clone()
+    match href_opt {
+        .Some(href) => {
+            out.push(LinkAction.Open(href))
+        }
+        .None => {}
+    }
+    out.push(LinkAction.Press)
+    out
+}
+
+/// Whether `href` names an external URL a `"system"` link would ask the
+/// system to open: a scheme before any `/`, `?` or `#`.
+pub fn has_url_scheme(href: str) -> bool {
+    let bytes: [u8] = href
+    let n = bytes.len()
+    if n == 0 {
+        return false
+    }
+    let first = bytes[0]
+    if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')) {
+        return false
+    }
+    let i: u64 = 1
+    while i < n {
+        let b = bytes[i]
+        if b == ':' {
+            return i > 0
+        }
+        if b == '/' || b == '?' || b == '#' {
+            return false
+        }
+        i += 1
+    }
+    false
+}
+
+/// Whether pressing `state` asks the platform to open its URL (`system`
+/// opener with a scheme).
+pub fn Link.opens_externally(state: LinkState) -> bool {
+    if state.disabled || state.open_with != .System {
+        return false
+    }
+    match state.href {
+        .Some(href) => has_url_scheme(href),
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Progress
+// ---------------------------------------------------------------------------
+
+/// `Progress`'s range: a percentage from 0 to 100.
+pub const PROGRESS_MAX: f64 = 100.0
+
+/// `value` held to `0..=100` (`NaN` is no progress yet, 0); `None` while
+/// indeterminate so screen readers hear no value.
+pub fn progress_value(value: f64, indeterminate: bool) -> Option<f64> {
+    if indeterminate {
+        return .None
+    }
+    if std.f64.is_nan(value) {
+        return .Some(0.0)
+    }
+    .Some(std.f64.clamp(value, 0.0, PROGRESS_MAX))
+}
+
+/// The indicator's width fraction, `0..=1`.
+pub fn progress_fraction(value: f64, indeterminate: bool) -> f64 {
+    match progress_value(value, indeterminate) {
+        .Some(v) => v / PROGRESS_MAX,
+        .None => 0.0,
+    }
+}

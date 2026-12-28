@@ -1,0 +1,350 @@
+/// Behavioral tests for the portable `nsh/base` control models and registry.
+namespace bsh.base.controls_tests
+
+test "default registry exposes the real implemented control names and looks up specs" {
+    let registry = bsh.base.controls.default_registry()
+    let names = registry.names()
+    assert names.contains("Button")
+    assert names.contains("Checkbox")
+    assert names.contains("Link")
+    assert names.contains("Toggle")
+    assert names.contains("ToggleGroup")
+    assert names.contains("Switch")
+    assert names.contains("Radio")
+    assert names.contains("RadioGroup")
+    assert names.contains("Tab")
+    assert names.contains("Tabs")
+    assert names.contains("Toolbar")
+    assert names.contains("ToolbarGroup")
+    assert names.contains("ToolbarSeparator")
+    assert names.contains("Progress")
+    assert names.contains("Input")
+    let button = match registry.find("Button") {
+        .Some(spec) => spec
+        .None => { assert false; return }
+    }
+    assert button.kind == .Button
+    assert button.role == .Button
+    assert button.props.contains("disabled")
+    assert button.events.contains("onPressDown")
+    assert registry.accepts("Button", "onPress")
+    assert registry.accepts("Button", "selectedStyle")
+    assert !registry.accepts("Button", "inventedProp")
+    assert !registry.accepts("Missing", "anything")
+}
+
+test "registry is extensible with typed entries and ignores duplicate names" {
+    let registry = bsh.base.controls.ControlRegistry.new()
+    let props: Vec<str> = ["pressed", "children"]
+    let events: Vec<str> = ["onChange"]
+    let first = bsh.base.controls.ControlSpec {
+        name: "CustomToggle",
+        kind: .Toggle,
+        role: .Button,
+        props: props,
+        events: events,
+    }
+    registry.register(first)
+    registry.register(bsh.base.controls.ControlSpec {
+        name: "CustomToggle",
+        kind: .Checkbox,
+        role: .Checkbox,
+        props: [],
+        events: [],
+    })
+    assert registry.len() == 1
+    assert registry.names() == ["CustomToggle"]
+    assert registry.accepts("CustomToggle", "pressed")
+    assert registry.accepts("CustomToggle", "onChange")
+    let found = match registry.find("CustomToggle") {
+        .Some(spec) => spec
+        .None => { assert false; return }
+    }
+    assert found.kind == .Toggle
+    assert found.role == .Button
+}
+
+test "role names round-trip through the JS vocabulary" {
+    assert bsh.base.controls.Role.Button.name() == "button"
+    assert bsh.base.controls.Role.Progressbar.name() == "progressbar"
+    assert bsh.base.controls.Role.MenuItemCheckbox.name() == "menuitemcheckbox"
+    assert bsh.base.controls.role_from_name("switch") == .Some(bsh.base.controls.Role.Switch)
+    assert bsh.base.controls.role_from_name("tablist") == .Some(bsh.base.controls.Role.Tablist)
+    assert bsh.base.controls.role_from_name("nonsense") == .None
+}
+
+test "button merges props and app state, and disabled blocks presses" {
+    let app = bsh.base.controls.AccessibilityState {
+        selected: true,
+        busy: true,
+        expanded: .Some(true),
+        has_popup: true,
+        invalid: true,
+        ..bsh.base.controls.AccessibilityState {}
+    }
+    let state = bsh.base.controls.Button.resolve(bsh.base.controls.ButtonOptions {
+        selected: false,
+        busy: false,
+        expanded: .None,
+        has_popup: false,
+        app_state: app,
+        ..bsh.base.controls.ButtonOptions {}
+    })
+    assert state.selected && state.busy
+    assert state.expanded == .Some(true)
+    assert state.has_popup
+    assert state.role == bsh.base.controls.Role.Button
+    assert state.accessibility_state.invalid
+    assert bsh.base.controls.Button.can_press(state)
+    assert bsh.base.controls.Button.shows_selected(state)
+
+    // Prop expanded wins over app state.
+    let overridden = bsh.base.controls.Button.resolve(bsh.base.controls.ButtonOptions {
+        expanded: .Some(false),
+        app_state: bsh.base.controls.AccessibilityState { expanded: .Some(true), ..bsh.base.controls.AccessibilityState {} },
+        ..bsh.base.controls.ButtonOptions {}
+    })
+    assert overridden.expanded == .Some(false)
+
+    let disabled = bsh.base.controls.Button.resolve(bsh.base.controls.ButtonOptions {
+        disabled: true,
+        selected: true,
+        role: .Some(bsh.base.controls.Role.Tab),
+        ..bsh.base.controls.ButtonOptions {}
+    })
+    assert !bsh.base.controls.Button.can_press(disabled)
+    assert !bsh.base.controls.Button.shows_selected(disabled)
+    assert disabled.role == bsh.base.controls.Role.Tab
+    assert disabled.accessibility_state.disabled
+}
+
+test "toggle and toggle group compute next value and group disabling" {
+    let group = bsh.base.controls.ToggleGroup.resolve(bsh.base.controls.ToggleGroupOptions {
+        disabled: true,
+        axis: .Some(.Vertical),
+        in_toolbar: true,
+    })
+    assert group.disabled
+    assert group.role == bsh.base.controls.Role.Group
+    assert group.axis == .Some(bsh.base.controls.Axis.Vertical)
+    let state = bsh.base.controls.Toggle.resolve(bsh.base.controls.ToggleOptions {
+        pressed: false,
+        group_disabled: group.disabled,
+        ..bsh.base.controls.ToggleOptions {}
+    })
+    assert state.disabled
+    assert bsh.base.controls.Toggle.next(state) == .None
+    assert !bsh.base.controls.Toggle.can_press(state)
+
+    let enabled = bsh.base.controls.Toggle.resolve(bsh.base.controls.ToggleOptions {
+        pressed: true,
+        ..bsh.base.controls.ToggleOptions {}
+    })
+    assert bsh.base.controls.Toggle.next(enabled) == .Some(false)
+    assert enabled.accessibility_state.pressed == .Some(bsh.base.controls.Checked.True)
+}
+
+test "checkbox and switch report checked, mixed and disabled transitions" {
+    let mixed = bsh.base.controls.Checkbox.resolve(bsh.base.controls.CheckboxOptions {
+        checked: true,
+        indeterminate: true,
+        ..bsh.base.controls.CheckboxOptions {}
+    })
+    assert !mixed.shows_checked
+    assert mixed.accessibility_state.checked == .Some(bsh.base.controls.Checked.Mixed)
+    assert bsh.base.controls.Checkbox.next(mixed) == .Some(true)
+
+    let on = bsh.base.controls.Checkbox.resolve(bsh.base.controls.CheckboxOptions {
+        checked: true,
+        ..bsh.base.controls.CheckboxOptions {}
+    })
+    assert on.shows_checked
+    assert bsh.base.controls.Checkbox.next(on) == .Some(false)
+
+    let disabled = bsh.base.controls.Checkbox.resolve(bsh.base.controls.CheckboxOptions {
+        disabled: true,
+        role: .Some(bsh.base.controls.Role.Menuitem),
+        ..bsh.base.controls.CheckboxOptions {}
+    })
+    assert bsh.base.controls.Checkbox.next(disabled) == .None
+    assert disabled.role == bsh.base.controls.Role.Menuitem
+
+    let switch_off = bsh.base.controls.Switch.resolve(bsh.base.controls.SwitchOptions {})
+    assert bsh.base.controls.Switch.next(switch_off) == .Some(true)
+    assert switch_off.accessibility_state.checked == .Some(bsh.base.controls.Checked.False)
+    let switch_on = bsh.base.controls.Switch.resolve(bsh.base.controls.SwitchOptions { checked: true })
+    assert bsh.base.controls.Switch.next(switch_on) == .Some(false)
+    let locked = bsh.base.controls.Switch.resolve(bsh.base.controls.SwitchOptions { disabled: true })
+    assert bsh.base.controls.Switch.next(locked) == .None
+}
+
+test "radio, tab and link rules match their specs" {
+    let radio = bsh.base.controls.Radio.resolve(bsh.base.controls.RadioOptions {})
+    assert bsh.base.controls.Radio.next(radio) == .Some(true)
+    let checked = bsh.base.controls.Radio.resolve(bsh.base.controls.RadioOptions { checked: true })
+    assert bsh.base.controls.Radio.next(checked) == .None
+    assert checked.accessibility_state.selected
+    assert checked.accessibility_state.checked == .Some(bsh.base.controls.Checked.True)
+    let group_locked = bsh.base.controls.Radio.resolve(bsh.base.controls.RadioOptions {
+        group_disabled: true,
+        group_invalid: true,
+        ..bsh.base.controls.RadioOptions {}
+    })
+    assert group_locked.disabled && group_locked.invalid
+    assert bsh.base.controls.Radio.next(group_locked) == .None
+
+    let tab = bsh.base.controls.Tab.resolve(bsh.base.controls.TabOptions {
+        selected: true,
+        ..bsh.base.controls.TabOptions {}
+    })
+    assert bsh.base.controls.Tab.can_press(tab)
+    assert tab.accessibility_state.selected
+    let tab_locked = bsh.base.controls.Tab.resolve(bsh.base.controls.TabOptions {
+        disabled: true,
+        ..bsh.base.controls.TabOptions {}
+    })
+    assert !bsh.base.controls.Tab.can_press(tab_locked)
+
+    let link = bsh.base.controls.Link.resolve(bsh.base.controls.LinkOptions {
+        href: .Some("https://example.com"),
+        open_with: .System,
+        ..bsh.base.controls.LinkOptions {}
+    })
+    let actions = bsh.base.controls.Link.actions(link)
+    assert actions.len() == 2
+    assert actions[0] == bsh.base.controls.LinkAction.Open("https://example.com")
+    assert actions[1] == bsh.base.controls.LinkAction.Press
+    assert bsh.base.controls.Link.opens_externally(link)
+    assert bsh.base.controls.has_url_scheme("mailto:a@b.c")
+    assert !bsh.base.controls.has_url_scheme("/orders/42")
+    assert bsh.base.controls.has_url_scheme("https://example.com")
+    let app_link = bsh.base.controls.Link.resolve(bsh.base.controls.LinkOptions {
+        href: .Some("/orders/42"),
+        open_with: .App,
+        ..bsh.base.controls.LinkOptions {}
+    })
+    assert !bsh.base.controls.Link.opens_externally(app_link)
+    let disabled = bsh.base.controls.Link.resolve(bsh.base.controls.LinkOptions {
+        href: .Some("/archive"),
+        disabled: true,
+        ..bsh.base.controls.LinkOptions {}
+    })
+    assert bsh.base.controls.Link.actions(disabled).len() == 0
+}
+
+test "progress clamps to 0..100 and hides the value while indeterminate" {
+    assert bsh.base.controls.progress_value(40.0, false) == .Some(40.0)
+    assert bsh.base.controls.progress_value(120.0, false) == .Some(100.0)
+    assert bsh.base.controls.progress_value(-5.0, false) == .Some(0.0)
+    assert bsh.base.controls.progress_value(0.0 / 0.0, false) == .Some(0.0)
+    assert bsh.base.controls.progress_value(40.0, true) == .None
+    assert bsh.base.controls.progress_fraction(25.0, false) == 0.25
+    assert bsh.base.controls.progress_fraction(25.0, true) == 0.0
+}
+
+test "input model handles controlled value, edits, max length, selection, submit and paste" {
+    let input = bsh.base.controls.Input.new(bsh.base.controls.InputOptions {
+        default_value: .Some("hello"),
+        auto_focus: true,
+        ..bsh.base.controls.InputOptions {}
+    })
+    assert input.text() == "hello"
+    assert input.focused()
+    assert !input.controlled()
+    assert input.selection() == (5, 5)
+
+    // Insert at the end, then editing respects maxLength in user-perceived
+    // characters.
+    let inserted = input.insert(" 世界")
+    assert inserted.changed && inserted.text == "hello 世界"
+    assert input.delete(false).text == "hello 世"
+    assert input.select(0, 2)
+    assert input.selection() == (0, 2)
+    assert input.insert("HE").text == "HEllo 世"
+    let limited = bsh.base.controls.Input.new(bsh.base.controls.InputOptions {
+        default_value: .Some("abc"),
+        max_length: .Some(4),
+        ..bsh.base.controls.InputOptions {}
+    })
+    assert limited.insert("def").text == "abcd"
+    assert limited.edit("😀😀😀").text == "😀😀😀"
+    assert limited.edit("😀😀😀😀😀").text == "😀😀😀😀"
+
+    // The app owns a controlled value and follows it.
+    let controlled = bsh.base.controls.Input.new(bsh.base.controls.InputOptions {
+        value: .Some("  "),
+        ..bsh.base.controls.InputOptions {}
+    })
+    assert controlled.controlled()
+    assert controlled.edit("a").text == "a"
+    assert controlled.follow(.Some("A")) == true
+    assert controlled.text() == "A"
+    assert controlled.follow(.Some("A")) == false
+    assert controlled.follow(.None) == true
+    assert controlled.text() == ""
+
+    let readonly = bsh.base.controls.Input.new(bsh.base.controls.InputOptions {
+        default_value: .Some("fixed"),
+        readonly: true,
+        ..bsh.base.controls.InputOptions {}
+    })
+    assert readonly.edit("changed").changed == false
+    assert readonly.insert("x").changed == false
+    assert readonly.delete(false).changed == false
+    assert readonly.paste("x").changed == false
+    assert readonly.text() == "fixed"
+
+    // Return submits single-line input and blurs; multiline inserts a line
+    // break unless submitBehavior says otherwise.
+    let single = bsh.base.controls.Input.new(bsh.base.controls.InputOptions {
+        default_value: .Some("done"),
+        auto_focus: true,
+        ..bsh.base.controls.InputOptions {}
+    })
+    let outcome = match single.submit() {
+        .Some(value) => value
+        .None => { assert false; return }
+    }
+    assert outcome.text == "done" && outcome.blur
+    assert !single.focused()
+    let multiline = bsh.base.controls.Input.new(bsh.base.controls.InputOptions {
+        default_value: .Some("line"),
+        multiline: true,
+        ..bsh.base.controls.InputOptions {}
+    })
+    assert multiline.submit() is .None
+    assert multiline.text() == "line\n"
+    let submit_only = bsh.base.controls.Input.new(bsh.base.controls.InputOptions {
+        default_value: .Some("stay"),
+        multiline: true,
+        submit_behavior: .Some(.Submit),
+        ..bsh.base.controls.InputOptions {}
+    })
+    let kept = match submit_only.submit() {
+        .Some(value) => value
+        .None => { assert false; return }
+    }
+    assert kept.text == "stay" && !kept.blur
+
+    // pasteBehavior report leaves the text for the app; insert folds a
+    // newline in a single-line field.
+    let reported = bsh.base.controls.Input.new(bsh.base.controls.InputOptions {
+        paste_behavior: .Report,
+        ..bsh.base.controls.InputOptions {}
+    })
+    assert !reported.paste("paste").changed
+    assert reported.text() == ""
+    let pasted = bsh.base.controls.Input.new(bsh.base.controls.InputOptions {
+        default_value: .Some("a"),
+        ..bsh.base.controls.InputOptions {}
+    })
+    assert pasted.paste("b\nc").text == "ab c"
+    let masked = bsh.base.controls.Input.new(bsh.base.controls.InputOptions {
+        masked: true,
+        selected_range: .Some((0, 0)),
+        ..bsh.base.controls.InputOptions {}
+    })
+    assert masked.masked()
+    assert masked.text() == ""
+    assert masked.insert("秘密").text == "秘密"
+}

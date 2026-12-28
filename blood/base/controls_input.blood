@@ -1,0 +1,344 @@
+/// Portable model for `nsh/base`'s `Input`: controlled and uncontrolled text,
+/// read-only, masking, multiline, max length, selection, focus, submit and
+/// paste behavior. Text editing, selection and undo reuse `bsh.text_edit`.
+///
+/// The platform input view and its native events are the host adapter's;
+/// this model owns the behavior those events change and the values a JS face
+/// or test observes. Offsets are UTF-8 bytes internally and UTF-16 units in
+/// the JS-facing helpers, as NSH's input API uses.
+namespace bsh.base.controls
+
+/// What Return does in a single- or multi-line input.
+@derive(Copy, Eq, Show, std.Default)
+pub enum SubmitBehavior {
+    /// Submit and unfocus a single-line input; the default.
+    @std.Default(default)
+    BlurAndSubmit
+    /// Submit without leaving the field.
+    Submit
+    /// Insert a line break (a multiline input's default).
+    Newline
+}
+
+/// What a paste does besides reporting `onPaste`.
+@derive(Copy, Eq, Show, std.Default)
+pub enum PasteBehavior {
+    /// Insert the pasted text as the user's edit.
+    @std.Default(default)
+    Insert
+    /// Insert nothing; the app parses or transforms it and calls `insertText`.
+    Report
+}
+
+/// The behavior-carrying options of `Input`.
+pub struct InputOptions {
+    pub value: Option<str> = .None
+    pub default_value: Option<str> = .None
+    pub readonly: bool = false
+    pub masked: bool = false
+    pub multiline: bool = false
+    pub max_length: Option<u32> = .None
+    pub submit_behavior: Option<SubmitBehavior> = .None
+    pub paste_behavior: PasteBehavior = .Insert
+    /// Controlled selection in UTF-16 units, as JS's `selectedRange`.
+    pub selected_range: Option<(u32, u32)> = .None
+    pub auto_focus: bool = false
+}
+
+/// One user edit's result: whether the text changed and the new text.
+@derive(Eq)
+pub struct InputChange {
+    pub changed: bool
+    pub text: str
+}
+
+/// Return's outcome: the submitted text and whether the field should blur.
+@derive(Eq)
+pub struct InputSubmit {
+    pub text: str
+    pub blur: bool
+}
+
+/// Paste's outcome: the text after the paste action and whether the text
+/// changed.
+@derive(Eq)
+pub struct InputPaste {
+    pub changed: bool
+    pub text: str
+}
+
+/// An input at rest.
+pub struct Input {
+    priv editor: bsh.text_edit.Model
+    priv value_prop: Option<str>
+    priv controlled: bool
+    priv readonly_flag: bool
+    priv masked_flag: bool
+    priv multiline_flag: bool
+    priv max_length_value: Option<u32>
+    priv submit_value: Option<SubmitBehavior>
+    priv paste_value: PasteBehavior
+    priv focused_flag: bool
+}
+
+/// An input from `options`, controlled when `value` was given (even `""`).
+pub fn Input.new(options: InputOptions) -> Input {
+    let controlled = options.value is .Some(_)
+    let initial: str = match options.value {
+        .Some(text) => text.clone()
+        .None => match options.default_value {
+            .Some(text) => text.clone()
+            .None => ""
+        }
+    }
+    let editor = bsh.text_edit.Model.new()
+    editor.set_text(initial)
+    let focused = options.auto_focus
+    Input {
+        editor: editor,
+        value_prop: options.value.clone(),
+        controlled: controlled,
+        readonly_flag: options.readonly,
+        masked_flag: options.masked,
+        multiline_flag: options.multiline,
+        max_length_value: options.max_length,
+        submit_value: options.submit_behavior,
+        paste_value: options.paste_behavior,
+        focused_flag: focused,
+    }
+}
+
+/// The text.
+pub fn Input.text(state: Input) -> str {
+    state.editor.text().to_owned()
+}
+
+/// The selection as UTF-16 `(start, end)` offsets (a caret when equal).
+pub fn Input.selection(state: Input) -> (u32, u32) {
+    let (start, end) = state.editor.selection()
+    let text = state.editor.text()
+    (bsh.text_edit.byte_to_utf16(text, start), bsh.text_edit.byte_to_utf16(text, end))
+}
+
+/// The caret as a UTF-16 offset.
+pub fn Input.caret(state: Input) -> u32 {
+    bsh.text_edit.byte_to_utf16(state.editor.text(), state.editor.caret())
+}
+
+/// Whether the field has focus.
+pub fn Input.focused(state: Input) -> bool {
+    state.focused_flag
+}
+
+/// Whether the app passed `value`, so it owns the text.
+pub fn Input.controlled(state: Input) -> bool {
+    state.controlled
+}
+
+/// Whether the field is read-only.
+pub fn Input.readonly(state: Input) -> bool {
+    state.readonly_flag
+}
+
+/// Whether the field masks its text.
+pub fn Input.masked(state: Input) -> bool {
+    state.masked_flag
+}
+
+/// Whether the field is multiline.
+pub fn Input.multiline(state: Input) -> bool {
+    state.multiline_flag
+}
+
+/// The maximum number of characters, if any.
+pub fn Input.max_length(state: Input) -> Option<u32> {
+    state.max_length_value
+}
+
+/// The configured submit behavior, if any.
+pub fn Input.submit_behavior(state: Input) -> Option<SubmitBehavior> {
+    state.submit_value
+}
+
+/// The paste behavior.
+pub fn Input.paste_behavior(state: Input) -> PasteBehavior {
+    state.paste_value
+}
+
+priv fn clipped(text: str, max_len: Option<u32>) -> str {
+    match max_len {
+        .Some(max) => {
+            let n = max.to_u64()
+            bsh.text_edit.clip_chars(text, n).to_owned()
+        }
+        .None => text.clone()
+    }
+}
+
+/// The whole text replaced by `typed` (what an input method or keyboard
+/// edit reports), clipped to `maxLength`. Read-only inputs refuse it and a
+/// no-op reports `changed: false`.
+pub fn Input.edit(mut state: Input, typed: str) -> InputChange {
+    let current: str = state.editor.text().to_owned()
+    if state.readonly_flag {
+        return InputChange { changed: false, text: current }
+    }
+    let next = clipped(typed, state.max_length_value)
+    if next == current {
+        return InputChange { changed: false, text: current }
+    }
+    state.editor.set_text(next)
+    InputChange { changed: true, text: next }
+}
+
+/// Replaces the selection with `inserted` (`ref.insertText`, typing and
+/// pasting), clipped to what `maxLength` leaves room for. Reads the text
+/// after the edit.
+pub fn Input.insert(mut state: Input, inserted: str) -> InputChange {
+    let current: str = state.editor.text().to_owned()
+    if state.readonly_flag {
+        return InputChange { changed: false, text: current }
+    }
+    let result = state.editor.insert(inserted, state.max_length_value)
+    match result {
+        .Some(_) => {
+            let next: str = state.editor.text().to_owned()
+            InputChange { changed: true, text: next }
+        }
+        .None => InputChange { changed: false, text: current },
+    }
+}
+
+/// Deletes the selection or one character `forward`/backward (Backspace).
+pub fn Input.delete(mut state: Input, forward: bool) -> InputChange {
+    let current: str = state.editor.text().to_owned()
+    if state.readonly_flag {
+        return InputChange { changed: false, text: current }
+    }
+    let deleted = state.editor.delete(bsh.text_edit.Unit.Char, forward)
+    if !deleted {
+        return InputChange { changed: false, text: current }
+    }
+    let next: str = state.editor.text().to_owned()
+    InputChange { changed: true, text: next }
+}
+
+/// Selects UTF-16 `start..end` (clamped to the text).
+pub fn Input.select(mut state: Input, start: u32, end: u32) -> bool {
+    let text: str = state.editor.text().to_owned()
+    let before = state.editor.selection()
+    let a = bsh.text_edit.utf16_to_byte(text, start)
+    let b = bsh.text_edit.utf16_to_byte(text, end)
+    state.editor.select(a, b)
+    state.editor.selection() != before
+}
+
+/// Selects the whole text.
+pub fn Input.select_all(mut state: Input) {
+    state.editor.select_all()
+}
+
+/// Takes focus; false when it was already focused.
+pub fn Input.focus(mut state: Input) -> bool {
+    if state.focused_flag {
+        return false
+    }
+    state.focused_flag = true
+    true
+}
+
+/// Leaves focus; false when it was not focused.
+pub fn Input.blur(mut state: Input) -> bool {
+    if !state.focused_flag {
+        return false
+    }
+    state.focused_flag = false
+    true
+}
+
+/// The app set its controlled `value` (or cleared it). When the text is not
+/// already what the app asks for, the model follows it; the caret stays at
+/// the end when it was there.
+pub fn Input.follow(mut state: Input, value: Option<str>) -> bool {
+    if value is .Some(_) {
+        state.controlled = true
+    }
+    state.value_prop = value.clone()
+    if !state.controlled {
+        return false
+    }
+    let target: str = match state.value_prop {
+        .Some(text) => text.clone()
+        .None => ""
+    }
+    let current: str = state.editor.text().to_owned()
+    if current == target {
+        return false
+    }
+    state.editor.set_text(target)
+    true
+}
+
+/// Return/Enter: submits the text, or inserts a newline in a multiline input
+/// with the default `Newline` submit behavior. `None` means a newline was
+/// inserted instead of submitting.
+pub fn Input.submit(mut state: Input) -> Option<InputSubmit> {
+    let behavior = match state.submit_value {
+        .Some(value) => value
+        .None => if state.multiline_flag { SubmitBehavior.Newline } else { SubmitBehavior.BlurAndSubmit }
+    }
+    match behavior {
+        SubmitBehavior.Newline => {
+            let _ = state.editor.insert("\n", state.max_length_value)
+            return .None
+        }
+        SubmitBehavior.Submit => {
+            return .Some(InputSubmit { text: state.editor.text().to_owned(), blur: false })
+        }
+        SubmitBehavior.BlurAndSubmit => {
+            state.focused_flag = false
+            return .Some(InputSubmit { text: state.editor.text().to_owned(), blur: true })
+        }
+    }
+}
+
+/// Pasted text: inserts it (newlines folded for a single-line field) or,
+/// with `pasteBehavior="report"`, leaves the text for the app's `onPaste`
+/// and `insertText`.
+pub fn Input.paste(mut state: Input, text: str) -> InputPaste {
+    let current: str = state.editor.text().to_owned()
+    if state.readonly_flag || state.paste_value == .Report {
+        return InputPaste { changed: false, text: current }
+    }
+    let folded = bsh.text_edit.pasted(text, state.multiline_flag)
+    let result = state.editor.insert(folded, state.max_length_value)
+    match result {
+        .Some(_) => InputPaste { changed: true, text: state.editor.text().to_owned() }
+        .None => InputPaste { changed: false, text: current },
+    }
+}
+
+/// Updates `readonly`.
+pub fn Input.set_readonly(mut state: Input, readonly: bool) {
+    state.readonly_flag = readonly
+}
+
+/// Updates `multiline`.
+pub fn Input.set_multiline(mut state: Input, multiline: bool) {
+    state.multiline_flag = multiline
+}
+
+/// Updates `maxLength`.
+pub fn Input.set_max_length(mut state: Input, max_length: Option<u32>) {
+    state.max_length_value = max_length
+}
+
+/// Updates `selectedRange` (UTF-16 units) from the app.
+pub fn Input.set_selected_range(mut state: Input, range: Option<(u32, u32)>) {
+    match range {
+        .Some((start, end)) => {
+            let _ = state.select(start, end)
+        }
+        .None => {}
+    }
+}
