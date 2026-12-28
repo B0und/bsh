@@ -1,0 +1,1598 @@
+/// Compatibility script step decoding and assertions for Native Shell's
+/// `tests/compat` fixture scripts.
+///
+/// This ports the assertion and decoding rules of `nsh-compat/src/apps.rs`
+/// and the stable value vocabulary of `nsh-compat/src/values.rs` onto
+/// `bsh.render.Tree` and `bsh.testing.Selector`:
+///
+/// - `expect <text>` / `absent <text>` read the texts on screen: live text
+///   views laid out to a non-zero frame, trimmed, compared exactly. Waiting
+///   for a frame loop is the driver's job; [`COMPAT_EXPECT_WAIT_MS`] and the
+///   other wait constants are exported for it.
+/// - `frame <selector> <x> <y> <width> <height>` compares a view's own frame
+///   relative to its parent in points, with every delta strictly below
+///   [`COMPAT_FRAME_TOLERANCE`].
+/// - `prop` / `noprop` and `style` / `nostyle` compare stable text values.
+///   Numbers have at most three decimals with no trailing zeros, colors are
+///   lower-case `#rrggbbaa`, and a key's absence or its value on a blank view
+///   of the same kind counts as unset (`noprop`/`nostyle` pass then).
+/// - `listens <selector> <event>` checks the event the platform reports,
+///   honoring the same event aliases as the Rust fixture driver
+///   (`onPressIn` / `onPressDown`, `onCancel` / `onRequestClose`, ...).
+///
+/// Selectors use [`Selector`] for `id:`, `label:` and `text:`, extended with
+/// the fixture prefixes `scroll:`, `parent:`, `below:` and `span:` as the
+/// Rust driver resolves them. `CompatHost` is the adapter for platform data
+/// the Blood shadow tree does not carry yet (host props, extra styles and
+/// event masks); values the tree itself carries (frame, style, text, test id,
+/// accessibility label, `onPress`) are read directly from it.
+namespace bsh.testing
+
+/// Why a compatibility script step or script did not decode.
+@derive(Eq, Show)
+pub struct CompatError {
+    pub message: str
+}
+
+/// Why a compatibility assertion did not hold on the current tree.
+@derive(Eq, Show)
+pub struct CompatFailure {
+    pub message: str
+}
+
+/// How long an `expect` or other waited assertion gets in the Rust driver.
+pub const COMPAT_EXPECT_WAIT_MS: u64 = 5000
+/// How long the Rust driver lets the app run before the first step.
+pub const COMPAT_START_WAIT_MS: u64 = 30_000
+/// How long a click waits for the app to be quiet before it is sent.
+pub const COMPAT_TAP_WAIT_MS: u64 = 1000
+/// How long with no batch counts as quiet.
+pub const COMPAT_QUIET_MS: u64 = 300
+/// A display frame interval.
+pub const COMPAT_FRAME_MS: u64 = 16
+/// The strict tolerance, in points, for `frame` and `origin` deltas.
+pub const COMPAT_FRAME_TOLERANCE: f32 = 0.5
+
+/// Pre-step script settings (`viewport`, `platform`, `fontscale`).
+pub struct CompatPrelude {
+    pub viewport_width: f32 = 390.0
+    pub viewport_height: f32 = 844.0
+    pub os: str = "ios"
+    pub idiom: str = ""
+    pub font_scale: f32 = 1.0
+}
+
+/// A decoded compatibility script.
+pub struct CompatScript {
+    pub prelude: CompatPrelude = CompatPrelude {}
+    pub steps: Vec<CompatStep> = []
+}
+
+/// One decoded line of a compatibility script.
+@derive(Eq)
+pub enum CompatStep {
+    Expect { text: str }
+    Absent { text: str }
+    Frame { selector: str, x: f32, y: f32, width: f32, height: f32 }
+    Prop { selector: str, name: str, value: str }
+    NoProp { selector: str, name: str }
+    Style { selector: str, name: str, value: str }
+    NoStyle { selector: str, name: str }
+    Listens { selector: str, event: str }
+    Tap { selector: str }
+    Wait { millis: u64 }
+    Drawing { selector: str, operation: str }
+    NoDrawing { selector: str, operation: str }
+    Animated { selector: str, name: str, value: str }
+    Log { text: str }
+    Event { selector: str, event: str, fields: str }
+    Touch { phase: str, rest: str }
+    Type { selector: str, text: str }
+    KeySelector { selector: str, key: str }
+    Key { keys: str }
+    Back
+    Scroll { selector: str, x: f32, y: f32 }
+    Origin { selector: str, x: f32, y: f32 }
+    State { selector: str, states: Vec<str> }
+    Keyboard { height: f32, duration: f32 }
+    PixelRatio { ratio: f32 }
+    StatusBar { fields: str }
+    Tray { arg: str }
+    Covers { item: str }
+}
+
+/// Platform data the Blood shadow tree does not carry yet, for one node.
+pub struct CompatHostView {
+    pub props: Vec<(str, str)> = []
+    pub styles: Vec<(str, str)> = []
+    pub events: Vec<str> = []
+}
+
+/// Adapter sidecar of host props, extra styles and reported events, keyed by
+/// the tree's node ids. Absent entries are views with no host data.
+pub struct CompatHost {
+    priv views: Vec<CompatHostView> = []
+}
+
+/// A rendered Blood tree together with its host sidecar.
+pub struct CompatScene {
+    pub tree: bsh.render.Tree
+    pub host: CompatHost = CompatHost {}
+}
+
+pub fn CompatHost.new() -> CompatHost {
+    CompatHost { views: [] }
+}
+
+/// A scene over `tree` with no host sidecar.
+pub fn CompatScene.new(move tree: bsh.render.Tree) -> CompatScene {
+    CompatScene { tree: move tree }
+}
+
+/// A scene over `tree` with host props, styles and listeners.
+pub fn CompatScene.with_host(move tree: bsh.render.Tree, move host: CompatHost) -> CompatScene {
+    CompatScene { tree: move tree, host: move host }
+}
+
+/// Sets a host prop by JS name (platform prefixes and aliases normalize as
+/// scripts do); `value` is the stable text form the platform receives.
+pub fn CompatHost.set_prop(move host: CompatHost, id: u32, name: str, value: str) -> CompatHost {
+    let out = move host
+    let need = id.to_u64() + 1u64
+    if out.views.len() < need {
+        out.views.reserve(need - out.views.len())
+        while out.views.len() < need {
+            out.views.push(CompatHostView {})
+        }
+    }
+    let idx = id.to_u64()
+    let key = key_name(name)
+    compat_fields_put(mut out.views[idx].props, key, value)
+    out
+}
+
+/// Sets an extra host style key by JS name. The value is in the stable text
+/// vocabulary of `nsh-compat/src/values.rs`.
+pub fn CompatHost.set_style(move host: CompatHost, id: u32, name: str, value: str) -> CompatHost {
+    let out = move host
+    let need = id.to_u64() + 1u64
+    if out.views.len() < need {
+        out.views.reserve(need - out.views.len())
+        while out.views.len() < need {
+            out.views.push(CompatHostView {})
+        }
+    }
+    let idx = id.to_u64()
+    let key = key_name(name)
+    compat_fields_put(mut out.views[idx].styles, key, value)
+    out
+}
+
+/// Says the platform reports `event` (a script `on…` name or canonical
+/// EventKind name) of node `id`.
+pub fn CompatHost.set_event(move host: CompatHost, id: u32, event: str) -> CompatHost {
+    let out = move host
+    let need = id.to_u64() + 1u64
+    if out.views.len() < need {
+        out.views.reserve(need - out.views.len())
+        while out.views.len() < need {
+            out.views.push(CompatHostView {})
+        }
+    }
+    let idx = id.to_u64()
+    let kinds = script_event_kinds(event)
+    if kinds.len() == 0 {
+        if !out.views[idx].events.contains(event.clone()) {
+            out.views[idx].events.push(event.clone())
+        }
+    } else {
+        for kind in kinds {
+            if !out.views[idx].events.contains(kind.clone()) {
+                out.views[idx].events.push(kind.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn compat_fields_put(mut fields: Vec<(str, str)>, key: str, value: str) {
+    let i: u64 = 0
+    while i < fields.len() {
+        if fields[i].0 == key {
+            fields[i] = (key.clone(), value.clone())
+            return
+        }
+        i += 1u64
+    }
+    fields.push((key.clone(), value.clone()))
+}
+
+priv fn compat_host_prop(host: CompatHost, id: u32, key: str) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= host.views.len() {
+        return .None
+    }
+    let fields = host.views[idx].props.clone()
+    for pair in fields {
+        if pair.0 == key {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn compat_host_style(host: CompatHost, id: u32, key: str) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= host.views.len() {
+        return .None
+    }
+    let fields = host.views[idx].styles.clone()
+    for pair in fields {
+        if pair.0 == key {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn compat_host_events(host: CompatHost, id: u32) -> Vec<str> {
+    let idx = id.to_u64()
+    if idx >= host.views.len() {
+        return []
+    }
+    host.views[idx].events.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Stable text values (`nsh-compat/src/values.rs`)
+// ---------------------------------------------------------------------------
+
+/// The key a script's `name` reads: platform-qualified props lose their
+/// platform prefix (except `windows.`), and the two historical aliases map
+/// to their app-facing names.
+pub fn key_name(name: str) -> str {
+    let stripped: str = compat_match_platform_prefix(name)
+    match stripped {
+        "textContentType" => "autoComplete",
+        "experimental_backgroundImage" => "backgroundImage",
+        other => other.clone(),
+    }
+}
+
+priv fn compat_match_platform_prefix(name: str) -> str {
+    for prefix in ["ios.", "android.", "macos.", "desktop.", "web."] {
+        if name.starts_with(prefix) {
+            return name[prefix.len()..].clone()
+        }
+    }
+    name.clone()
+}
+
+/// A number with at most three decimals, no trailing zeros, and `-0` as `0`.
+pub fn format_number(value: f32) -> str {
+    let r = std.f64.round(value.to_f64() * 1000.0) / 1000.0
+    let clean = if r == 0.0 { 0.0 } else { r }
+    let out = ""
+    std.text.push_f64_shortest(mut out, clean)
+    if std.text.ends_with(out, ".0") {
+        return out[0..out.len() - 2u64].clone()
+    }
+    out
+}
+
+/// A color as lower-case `#rrggbbaa`.
+pub fn format_color(value: bsh.color.Hsla) -> str {
+    bsh.tailwind.color_hex(value)
+}
+
+priv fn compat_u64_text(value: u64) -> str {
+    let out = ""
+    out.push_u64(value)
+    out
+}
+
+priv fn compat_color_or(value: Option<bsh.color.Hsla>, fallback: str) -> str {
+    match value {
+        .Some(c) => format_color(c),
+        .None => fallback.clone(),
+    }
+}
+
+priv fn compat_pointer_text(value: bsh.render.PointerEvents) -> str {
+    match value {
+        .Auto => "auto",
+        .None => "none",
+        .BoxOnly => "box-only",
+        .BoxNone => "box-none",
+    }
+}
+
+priv fn compat_align_text(value: bsh.render.TextAlign) -> str {
+    match value {
+        .Left => "left",
+        .Center => "center",
+        .Right => "right",
+        .Justify => "justify",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Events (`nsh-compat/src/apps.rs` event_kinds and nsh_core::EventKind)
+// ---------------------------------------------------------------------------
+
+/// Every `nsh_core::EventKind` at the frozen revision: canonical name,
+/// handler prop name (empty when only the protocol names it) and protocol
+/// prop name.
+priv const COMPAT_EVENTS: [(str, str, str); 111] = [
+    ("Press", "onPress", "onPress"),
+    ("LongPress", "onLongPress", "onLongPress"),
+    ("PanStart", "onPanStart", "onPanStart"),
+    ("PanEnd", "onPanEnd", "onPanEnd"),
+    ("Refresh", "onRefresh", "onRefresh"),
+    ("LoadMore", "onLoadMore", "onLoadMore"),
+    ("ScrollEnd", "onScrollEnd", "onScrollEnd"),
+    ("Load", "onLoad", "onLoad"),
+    ("Error", "onError", "onError"),
+    ("ChangeText", "onChange", "onChangeText"),
+    ("SubmitEditing", "onSubmit", "onSubmitEditing"),
+    ("Focus", "onFocus", "onFocus"),
+    ("Blur", "onBlur", "onBlur"),
+    ("PressDown", "onPressDown", "onPressIn"),
+    ("PressUp", "onPressUp", "onPressOut"),
+    ("Layout", "onLayout", "onLayout"),
+    ("PinchStart", "onPinchStart", "onPinchStart"),
+    ("PinchEnd", "onPinchEnd", "onPinchEnd"),
+    ("RotationStart", "onRotationStart", "onRotationStart"),
+    ("RotationEnd", "onRotationEnd", "onRotationEnd"),
+    ("AccessibilityAction", "onAccessibilityAction", "onAccessibilityAction"),
+    ("Dismiss", "", "onDismiss"),
+    ("RequestClose", "", "onRequestClose"),
+    ("Show", "", "onShow"),
+    ("Insets", "onInsets", "onInsets"),
+    ("LoadStart", "onLoadStart", "onLoadStart"),
+    ("Message", "onMessage", "onMessage"),
+    ("NavigationStateChange", "onNavigationStateChange", "onNavigationStateChange"),
+    ("Progress", "onProgress", "onProgress"),
+    ("End", "onEnd", "onEnd"),
+    ("Buffer", "onBuffer", "onBuffer"),
+    ("ViewableItemsChange", "onViewableItemsChange", "onViewableItemsChange"),
+    ("BackPress", "", "onBackPress"),
+    ("Scroll", "onScroll", "onScroll"),
+    ("ScrollDragStart", "onScrollDragStart", "onScrollDragStart"),
+    ("ScrollDragEnd", "onScrollDragEnd", "onScrollDragEnd"),
+    ("MomentumStart", "onMomentumStart", "onMomentumStart"),
+    ("MomentumEnd", "onMomentumEnd", "onMomentumEnd"),
+    ("Dialog", "onDialog", "onDialog"),
+    ("Touch", "onTouch", "onTouch"),
+    ("SelectionChange", "onSelectionChange", "onSelectionChange"),
+    ("KeyPress", "onKeyPress", "onKeyPress"),
+    ("LoadEnd", "onLoadEnd", "onLoadEnd"),
+    ("ImageInfo", "onImageInfo", "onImageInfo"),
+    ("TextLayout", "onTextLayout", "onTextLayout"),
+    ("ContentSizeChange", "onContentSizeChange", "onContentSizeChange"),
+    ("BackRequest", "onBackPress", "onBackRequest"),
+    ("NativeEvent", "onNativeEvent", "onNativeEvent"),
+    ("Clipboard", "onClipboard", "onClipboard"),
+    ("KeyCommand", "onKeyCommand", "onKeyCommand"),
+    ("Menu", "onMenu", "onMenu"),
+    ("MouseEnter", "onMouseEnter", "onMouseEnter"),
+    ("MouseLeave", "onMouseLeave", "onMouseLeave"),
+    ("FileDragEnter", "onFileDragEnter", "onFileDragEnter"),
+    ("FileDragLeave", "onFileDragLeave", "onFileDragLeave"),
+    ("FileDrop", "onFileDrop", "onFileDrop"),
+    ("MouseMove", "onMouseMove", "onMouseMove"),
+    ("ContextMenu", "onContextMenu", "onContextMenu"),
+    ("CompositionChange", "onCompositionChange", "onCompositionChange"),
+    ("PressOutside", "onPressOutside", "onPressOutside"),
+    ("Cancel", "onCancel", "onCancel"),
+    ("Position", "onPosition", "onPosition"),
+    ("Host", "onHost", "onHost"),
+    ("Pick", "onPick", "onPick"),
+    ("LoadMoreAtStart", "onLoadMoreAtStart", "onLoadMoreAtStart"),
+    ("OpenUrl", "onOpenUrl", "onOpenUrl"),
+    ("CaretMove", "onCaretMove", "onCaretMove"),
+    ("Paste", "onPaste", "onPaste"),
+    ("ClipboardWrite", "onClipboardWrite", "onClipboardWrite"),
+    ("ScreenColor", "onScreenColor", "onScreenColor"),
+    ("FileRequest", "onFileRequest", "onFileRequest"),
+    ("Download", "onDownload", "onDownload"),
+    ("Notification", "onNotification", "onNotification"),
+    ("UrlScheme", "onUrlScheme", "onUrlScheme"),
+    ("SecondInstance", "onSecondInstance", "onSecondInstance"),
+    ("Audio", "onAudio", "onAudio"),
+    ("Window", "", "onWindow"),
+    ("EditAction", "", "onEditAction"),
+    ("Wheel", "onWheel", "onWheel"),
+    ("Pinch", "onPinch", "onPinch"),
+    ("WebEvaluation", "", "onWebEvaluation"),
+    ("MouseUp", "onMouseUp", "onMouseUp"),
+    ("CanvasImage", "onCanvasImage", "onCanvasImage"),
+    ("KeyDown", "onKeyDown", "onKeyDown"),
+    ("KeyUp", "onKeyUp", "onKeyUp"),
+    ("WebViewReply", "", "onWebViewReply"),
+    ("DownloadPending", "", "onDownloadPending"),
+    ("DownloadOffer", "", "onDownloadOffer"),
+    ("DownloadProgress", "", "onDownloadProgress"),
+    ("DownloadEnd", "", "onDownloadEnd"),
+    ("DetentChange", "onDetentChange", "onDetentChange"),
+    ("FocusIn", "onFocusIn", "onFocusIn"),
+    ("FocusOut", "onFocusOut", "onFocusOut"),
+    ("TextDrop", "", "onTextDrop"),
+    ("OpenAppSettings", "", "onOpenAppSettings"),
+    ("BackProgress", "", "onBackProgress"),
+    ("FloatingCursor", "", "onFloatingCursor"),
+    ("Ready", "onReady", "onReady"),
+    ("Prefetch", "onPrefetch", "onPrefetch"),
+    ("TransitionStart", "onTransitionStart", "onTransitionStart"),
+    ("TransitionEnd", "onTransitionEnd", "onTransitionEnd"),
+    ("GestureCancel", "onGestureCancel", "onGestureCancel"),
+    ("DragEnter", "onDragEnter", "onDragEnter"),
+    ("DragOver", "onDragOver", "onDragOver"),
+    ("DragLeave", "onDragLeave", "onDragLeave"),
+    ("Drop", "onDrop", "onDrop"),
+    ("ShareText", "onShareText", "onShareText"),
+    ("AuxClick", "onAuxClick", "onAuxClick"),
+    ("MediaSession", "", "onMediaSession"),
+    ("TextInput", "onTextInput", "onTextInput"),
+    ("FileDragOver", "onFileDragOver", "onFileDragOver"),
+]
+
+priv fn compat_handler_lookup(name: str) -> Option<str> {
+    for entry in COMPAT_EVENTS {
+        if entry.1.len() > 0 && entry.1 == name {
+            return .Some(entry.0.clone())
+        }
+    }
+    .None
+}
+
+priv fn compat_protocol_lookup(name: str) -> Option<str> {
+    for entry in COMPAT_EVENTS {
+        if entry.2.len() > 0 && entry.2 == name {
+            return .Some(entry.0.clone())
+        }
+    }
+    .None
+}
+
+/// The event kinds a script's `on…` name reports, in the Rust driver's
+/// order: `nsh/base` component handlers first, then the host handler name,
+/// else the host protocol name, deduplicated.
+pub fn script_event_kinds(name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    match name {
+        "onDismiss" => out.push("Dismiss"),
+        "onBackPress" => out.push("BackRequest"),
+        "onCancel" | "onOpenChange" => out.push("RequestClose"),
+        "onOpen" => out.push("Show"),
+        "onClose" => out.push("Dismiss"),
+        _ => (),
+    }
+    let host: Option<str> = match compat_handler_lookup(name) {
+        .Some(kind) => .Some(kind),
+        .None => compat_protocol_lookup(name),
+    }
+    match host {
+        .Some(kind) => {
+            if !out.contains(kind.clone()) {
+                out.push(kind)
+            }
+        }
+        .None => (),
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Selectors
+// ---------------------------------------------------------------------------
+
+priv fn compat_split_once(text: str, separator: str) -> Option<(str, str)> {
+    let at: u64 = match std.text.find_sub_in(text, 0u64, text.len(), separator) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    .Some((text[0..at].clone(), text[at + separator.len()..].clone()))
+}
+
+/// Splits a step's argument into its selector and the rest, accepting the
+/// fixture's quoted selector value form (`text:"Taps: 0"`).
+priv fn compat_selector_and_rest(arg: str) -> (str, str) {
+    if compat_split_once(arg, ":\"") is .Some((prefix, quoted)) && !prefix.contains(" ") {
+        if compat_split_once(quoted, "\"") is .Some((value, rest)) {
+            return ("${prefix}:${value}", std.text.trim_start(rest))
+        }
+    }
+    match compat_split_once(arg, " ") {
+        .Some((selector, rest)) => (selector, rest),
+        .None => (arg.clone(), ""),
+    }
+}
+
+/// Whether `arg`'s first word is a selector prefix rather than a keystroke.
+priv fn compat_starts_with_selector(arg: str) -> bool {
+    let words: Vec<str> = std.text.split_whitespace(arg)
+    if words.len() == 0 {
+        return false
+    }
+    let word = words[0].clone()
+    for prefix in ["id:", "label:", "text:", "span:", "scroll:", "parent:", "below:"] {
+        if word.starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn compat_node_live(tree: bsh.render.Tree, id: u32) -> bool {
+    let idx = id.to_u64()
+    idx < tree.nodes.len() && tree.nodes[idx].live
+}
+
+priv fn compat_node_text(tree: bsh.render.Tree, id: u32) -> str {
+    let idx = id.to_u64()
+    if idx >= tree.nodes.len() {
+        return ""
+    }
+    let content = tree.nodes[idx].content.clone()
+    if content.len() > 0 {
+        return content
+    }
+    let out = ""
+    let spans = tree.nodes[idx].spans.clone()
+    for span in spans {
+        out.push(span.text)
+    }
+    out
+}
+
+priv fn compat_visible_dfs(tree: bsh.render.Tree) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let stack: Vec<u32> = []
+    if tree.nodes.len() > 1u64 && tree.nodes[1u64].live {
+        let kids = tree.nodes[1u64].children.clone()
+        let i = kids.len()
+        while i > 0u64 {
+            i -= 1u64
+            stack.push(kids[i])
+        }
+    }
+    let guard: u64 = 0
+    while stack.try_pop() is .Some(id) {
+        if guard > tree.nodes.len() + 2u64 {
+            break
+        }
+        guard += 1u64
+        let idx = id.to_u64()
+        if idx >= tree.nodes.len() || !tree.nodes[idx].live || tree.nodes[idx].kind == .Root {
+            continue
+        }
+        out.push(id)
+        let kids = tree.nodes[idx].children.clone()
+        let i = kids.len()
+        while i > 0u64 {
+            i -= 1u64
+            stack.push(kids[i])
+        }
+    }
+    if out.len() == 0 && tree.nodes.len() > 1u64 {
+        let idx: u64 = 1
+        while idx < tree.nodes.len() {
+            if tree.nodes[idx].live && tree.nodes[idx].kind != .Root {
+                out.push(idx.to_u32())
+            }
+            idx += 1u64
+        }
+    }
+    out
+}
+
+/// Finds the first view matching a compatibility selector, using
+/// [`Selector`] for the `id:`, `label:` and `text:` forms and the fixture's
+/// `scroll:`, `parent:`, `below:` and `span:` prefixes around them.
+priv fn compat_find_selector(
+    tree: bsh.render.Tree, selector: str,
+) -> Option<u32> fails { CompatFailure } {
+    if selector.starts_with("scroll:") {
+        let inner = selector[7u64..].clone()
+        let at = match compat_find_selector(tree, inner)? {
+            .Some(id) => id,
+            .None => return .None,
+        }
+        let guard: u64 = 0
+        while guard <= tree.nodes.len() {
+            let idx = at.to_u64()
+            if idx == 0 || idx >= tree.nodes.len() {
+                return .None
+            }
+            let parent = tree.nodes[idx].parent
+            if parent == 0 {
+                return .None
+            }
+            if compat_node_live(tree, parent) {
+                let kind = tree.nodes[parent.to_u64()].kind
+                if kind == .Scroll || kind == .List {
+                    return .Some(parent)
+                }
+            }
+            at = parent
+            guard += 1u64
+        }
+        return .None
+    }
+    if selector.starts_with("parent:") {
+        let inner = selector[7u64..].clone()
+        let id = match compat_find_selector(tree, inner)? {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        let idx = id.to_u64()
+        if idx >= tree.nodes.len() {
+            return .None
+        }
+        let parent = tree.nodes[idx].parent
+        if parent == 0 || !compat_node_live(tree, parent) {
+            return .None
+        }
+        return .Some(parent)
+    }
+    if selector.starts_with("below:") {
+        let inner = selector[6u64..].clone()
+        let id = match compat_find_selector(tree, inner)? {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        let idx = id.to_u64()
+        if idx >= tree.nodes.len() {
+            return .None
+        }
+        let parent = tree.nodes[idx].parent
+        if parent == 0 || parent.to_u64() >= tree.nodes.len() {
+            return .None
+        }
+        let siblings = tree.nodes[parent.to_u64()].children.clone()
+        let i: u64 = 0
+        while i < siblings.len() {
+            if siblings[i] == id {
+                if i == 0 {
+                    return .None
+                }
+                let prev = siblings[i - 1u64]
+                if !compat_node_live(tree, prev) {
+                    return .None
+                }
+                return .Some(prev)
+            }
+            i += 1u64
+        }
+        return .None
+    }
+    if selector.starts_with("span:") {
+        let want = selector[5u64..].clone()
+        for id in compat_visible_dfs(tree) {
+            if compat_node_text(tree, id).contains(want) {
+                return .Some(id)
+            }
+        }
+        return .None
+    }
+    let parsed = try {
+        Selector.parse(selector)?
+    } catch {
+        SelectorError { message } => {
+            fail CompatFailure { message: message }
+        },
+    }
+    let found = parsed.resolve(tree)
+    if found.len() > 0 {
+        .Some(found[0])
+    } else {
+        .None
+    }
+}
+
+/// The UTF-16 offset in a text view where `span:<text>`'s text starts.
+priv fn compat_span_start(tree: bsh.render.Tree, selector: str, id: u32) -> Option<u32> {
+    if !selector.starts_with("span:") {
+        return .None
+    }
+    let want = selector[5u64..].clone()
+    let text = compat_node_text(tree, id)
+    let at: u64 = match std.text.find_sub_in(text, 0u64, text.len(), want) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    .Some(bsh.text_edit.byte_to_utf16(text, at))
+}
+
+// ---------------------------------------------------------------------------
+// Texts on screen (`expect` / `absent`)
+// ---------------------------------------------------------------------------
+
+priv fn compat_texts_walk(
+    tree: bsh.render.Tree,
+    id: u32,
+    mut out: Vec<str>,
+    depth: u64,
+) {
+    if depth > tree.nodes.len() + 2u64 {
+        return
+    }
+    let idx = id.to_u64()
+    if idx >= tree.nodes.len() || !tree.nodes[idx].live {
+        return
+    }
+    if tree.nodes[idx].kind == .Root {
+        return
+    }
+    if tree.nodes[idx].style.display == .None {
+        return
+    }
+    if tree.nodes[idx].kind == .Text {
+        let frame = tree.nodes[idx].frame
+        let no_size = frame.size.width == 0.0 && frame.size.height == 0.0
+        let text = compat_node_text(tree, id)
+        if !no_size && text.len() > 0 {
+            out.push(std.text.trim(text))
+        }
+        return
+    }
+    let kids = tree.nodes[idx].children.clone()
+    for child in kids {
+        compat_texts_walk(tree, child, mut out, depth + 1u64)
+    }
+}
+
+/// The trimmed texts on screen, in tree order: live `Text` views laid out to
+/// a non-zero frame, with hidden (`display: none`) subtrees left out.
+pub fn texts(tree: bsh.render.Tree) -> Vec<str> {
+    let out: Vec<str> = []
+    if tree.nodes.len() <= 1u64 || !tree.nodes[1u64].live {
+        return out
+    }
+    let kids = tree.nodes[1u64].children.clone()
+    for child in kids {
+        compat_texts_walk(tree, child, mut out, 0u64)
+    }
+    out
+}
+
+/// Whether a text on screen reads `text` exactly.
+pub fn shows(tree: bsh.render.Tree, text: str) -> bool {
+    for shown in texts(tree) {
+        if shown == text {
+            return true
+        }
+    }
+    false
+}
+
+/// `expect <text>`: some text on screen reads `text`.
+pub fn check_expect(scene: CompatScene, text: str) -> () fails { CompatFailure } {
+    if shows(scene.tree, text) {
+        return
+    }
+    fail CompatFailure { message: "not shown" }
+}
+
+/// `absent <text>`: no text on screen reads `text`.
+pub fn check_absent(scene: CompatScene, text: str) -> () fails { CompatFailure } {
+    if shows(scene.tree, text) {
+        fail CompatFailure { message: "still shown" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Props and styles
+// ---------------------------------------------------------------------------
+
+priv fn compat_node_present(tree: bsh.render.Tree, id: u32) -> bool {
+    let idx = id.to_u64()
+    idx > 0u64 && idx < tree.nodes.len() && tree.nodes[idx].live
+}
+
+/// A key's default value on a blank view of `kind` (or `None` when the view
+/// of that kind has no such key with nothing set).
+priv fn compat_default_prop(kind: bsh.render.Kind, key: str) -> Option<str> {
+    match key {
+        "role" => return .Some("none")
+        "accessibilityState" => return .Some("{}")
+        "accessibilityElementsHidden" => return .Some("false")
+        "accessibilityLiveRegion" => return .Some("none")
+        "accessibilityActions" => return .Some("")
+        "hitSlop" => return .Some("{}")
+        "elevation" => return .Some("0")
+        "backdropMaterial" => return .Some("ultraThin")
+        "pointerEvents" => return .None
+        _ => ()
+    }
+    match kind {
+        .Image => match key {
+            "resizeMode" => return .Some("cover")
+            "blurRadius" => return .Some("0")
+            _ => ()
+        },
+        .Scroll | .List => match key {
+            "horizontal" => return .Some("false")
+            "scrollbar" => return .Some("true")
+            "keyboardDismissMode" => return .Some("none")
+            "pagingEnabled" => return .Some("false")
+            "snapToInterval" => return .Some("0")
+            "snapToOffsets" => return .Some("")
+            "snapToAlignment" => return .Some("start")
+            "decelerationRate" => return .Some("0")
+            "scrollable" => return .Some("true")
+            "smoothWheel" => return .Some("false")
+            "wheelLineHeight" => return .Some("0")
+            "wheelMomentum" => return .Some("false")
+            "bounces" => return .Some("true")
+            "contentInset" => return .Some("{}")
+            "scrollbarInset" => return .Some("{}")
+            "fadingEdgeLength" => return .Some("{}")
+            "keyboardShouldPersistTaps" => return .Some("never")
+            "disableIntervalMomentum" => return .Some("false")
+            "minimumZoomScale" => return .Some("1")
+            "maximumZoomScale" => return .Some("1")
+            "bouncesZoom" => return .Some("true")
+            "zoomable" => return .Some("true")
+            "centerContent" => return .Some("false")
+            "refreshing" => return .Some("false")
+            _ => ()
+        },
+        .Input => match key {
+            "placeholder" => return .Some("")
+            "masked" => return .Some("false")
+            "keyboardType" => return .Some("default")
+            "keyboardAppearance" => return .Some("default")
+            "returnKeyType" => return .Some("default")
+            "autoCapitalize" => return .Some("sentences")
+            "autoCorrect" => return .Some("true")
+            "multiline" => return .Some("false")
+            "readonly" => return .Some("false")
+            "pasteBehavior" => return .Some("insert")
+            "autoFocus" => return .Some("false")
+            "selectTextOnFocus" => return .Some("false")
+            "autoComplete" => return .Some("default")
+            "caret" => return .Some("true")
+            _ => ()
+        },
+        _ => (),
+    }
+    match kind {
+        .Overlay => match key {
+            "animation" => return .Some("slide")
+            "presentation" => return .Some("fullScreen")
+            "statusBarTranslucent" => return .Some("false")
+            "supportedOrientations" => return .Some("")
+            "closeOnEscape" => return .Some("true")
+            "closeOnBackdropPress" => return .Some("true")
+            "closeOnSwipe" => return .Some("true")
+            _ => ()
+        },
+        _ => (),
+    }
+    .None
+}
+
+priv fn compat_prop_value(scene: CompatScene, id: u32, key: str) -> Option<str> {
+    if !compat_node_present(scene.tree, id) {
+        return .None
+    }
+    let kind = scene.tree.nodes[id.to_u64()].kind
+    match compat_host_prop(scene.host, id, key) {
+        .Some(value) => return .Some(value),
+        .None => (),
+    }
+    if key == "testID" {
+        let value = scene.tree.nodes[id.to_u64()].test_id.clone()
+        if value.len() > 0 {
+            return .Some(value)
+        }
+        return .None
+    }
+    if key == "accessibilityLabel" {
+        let value = scene.tree.nodes[id.to_u64()].label.clone()
+        if value.len() > 0 {
+            return .Some(value)
+        }
+        return .None
+    }
+    compat_default_prop(kind, key)
+}
+
+priv fn compat_missing_or_got(got: Option<str>, key: str, step: str) -> str {
+    match got {
+        .None => "no ${step} `${key}`",
+        .Some(value) => "`${key}` is `${value}`",
+    }
+}
+
+priv fn compat_font_at(tree: bsh.render.Tree, id: u32, span_at: Option<u32>) -> bsh.render.Font {
+    let idx = id.to_u64()
+    if idx >= tree.nodes.len() {
+        return bsh.render.Font {}
+    }
+    let kind = tree.nodes[idx].kind
+    if kind != .Text && kind != .Input {
+        return tree.nodes[idx].style.font
+    }
+    if tree.nodes[idx].spans.len() == 0 {
+        return tree.nodes[idx].style.font
+    }
+    match span_at {
+        .Some(at) => {
+            let want = at.to_u64()
+            let cursor: u64 = 0
+            let spans = tree.nodes[idx].spans.clone()
+            for span in spans {
+                let len = bsh.text_edit.utf16_len(span.text)
+                if cursor <= want && want < cursor + len {
+                    return span.font
+                }
+                cursor += len
+            }
+            bsh.render.Font {}
+        }
+        .None => tree.nodes[idx].spans[0u64].font,
+    }
+}
+
+priv fn compat_style_field(
+    kind: bsh.render.Kind,
+    style: bsh.render.Style,
+    pointer_events: bsh.render.PointerEvents,
+    max_lines: u32,
+    font: bsh.render.Font,
+    key: str,
+) -> Option<str> {
+    let paint = style.paint
+    match key {
+        "pointerEvents" => return .Some(compat_pointer_text(pointer_events)),
+        "backgroundColor" => return .Some(compat_color_or(paint.background, "#00000000")),
+        "borderRadius" | "borderTopLeftRadius" | "borderTopRightRadius"
+        | "borderBottomRightRadius" | "borderBottomLeftRadius" => {
+            return .Some(format_number(paint.radius.value))
+        }
+        "borderCurve" => return .Some("circular"),
+        "borderWidth" | "borderTopWidth" | "borderRightWidth" | "borderBottomWidth"
+        | "borderLeftWidth" => return .Some(format_number(paint.border_width.value)),
+        "borderColor" | "borderTopColor" | "borderRightColor" | "borderBottomColor"
+        | "borderLeftColor" => return .Some(compat_color_or(paint.border_color, "#000000ff")),
+        "borderStyle" => return .Some("solid"),
+        "opacity" => return .Some(format_number(paint.opacity)),
+        "overflow" => return .Some(if paint.clip { "hidden" } else { "visible" }),
+        "transform" => return .Some("none"),
+        "transformOrigin" => return .Some("50% 50% 0"),
+        "backfaceVisibility" => return .Some("visible"),
+        "boxShadow" => return .Some("none"),
+        "backgroundImage" => return .Some("none"),
+        "backgroundClip" => return .Some("border-box"),
+        "filter" => return .Some("none"),
+        "backdropFilter" => return .Some("none"),
+        "glassEffect" => return .Some("none"),
+        "maskImage" => return .Some("none"),
+        "clipPath" => return .Some("none"),
+        "outlineWidth" => return .Some("0"),
+        "outlineColor" => return .Some("#000000ff"),
+        "outlineStyle" => return .Some("solid"),
+        "outlineOffset" => return .Some("0"),
+        "visibility" => return .Some("visible"),
+        "mixBlendMode" => return .Some("normal"),
+        "cursor" => return .Some("auto"),
+        "objectPosition" => {
+            if kind == .Image {
+                return .Some("left 50% top 50%")
+            }
+            return .None
+        }
+        "numberOfLines" => {
+            if kind == .Text {
+                return .Some(compat_u64_text(max_lines.to_u64()))
+            }
+            return .None
+        }
+        "textOverflow" => {
+            if kind == .Text {
+                return .Some("ellipsis")
+            }
+            return .None
+        }
+        _ => ()
+    }
+    if kind != .Text && kind != .Input {
+        return .None
+    }
+    let font_size = match font.size {
+        .Some(value) => value,
+        .None => 14.0,
+    }
+    match key {
+        "color" => match font.color {
+            .Some(c) => .Some(format_color(c)),
+            .None => .Some("#000000ff"),
+        },
+        "fontSize" => .Some(format_number(font_size)),
+        "fontWeight" => match font.weight {
+            .Some(weight) => .Some(compat_u64_text(weight.to_u64())),
+            .None => .Some("400"),
+        },
+        "lineHeight" => {
+            let height = match font.line_height_multiple {
+                .Some(multiple) => multiple * font_size,
+                .None => match font.line_height {
+                    .Some(value) => value,
+                    .None => 0.0,
+                },
+            }
+            .Some(format_number(height))
+        }
+        "fontStyle" => match font.italic {
+            .Some(true) => .Some("italic"),
+            _ => .Some("normal"),
+        },
+        "letterSpacing" => match font.letter_spacing {
+            .Some(value) => .Some(format_number(value)),
+            .None => .Some("0"),
+        },
+        "textAlign" => match font.align {
+            .Some(align) => .Some(compat_align_text(align)),
+            .None => .Some("auto"),
+        },
+        "writingDirection" => .Some("auto"),
+        "textDecorationLine" => .Some("none"),
+        "textDecorationStyle" => .Some("solid"),
+        "textTransform" => .Some("none"),
+        "fontVariant" => .Some(""),
+        "fontFeatureSettings" => .Some("normal"),
+        "fontVariationSettings" => .Some("normal"),
+        _ => .None,
+    }
+}
+
+priv fn compat_style_value(scene: CompatScene, id: u32, span_at: Option<u32>, key: str) -> Option<str> {
+    if !compat_node_present(scene.tree, id) {
+        return .None
+    }
+    match compat_host_style(scene.host, id, key) {
+        .Some(value) => return .Some(value),
+        .None => (),
+    }
+    let idx = id.to_u64()
+    let kind = scene.tree.nodes[idx].kind
+    let style = scene.tree.nodes[idx].style.clone()
+    let pe = scene.tree.nodes[idx].pointer_events
+    let max_lines = scene.tree.nodes[idx].max_lines
+    let font = compat_font_at(scene.tree, id, span_at)
+    compat_style_field(kind, style, pe, max_lines, font, key)
+}
+
+priv fn compat_blank_style_value(kind: bsh.render.Kind, key: str) -> Option<str> {
+    compat_style_field(kind, bsh.render.Style {}, .Auto, 0u32, bsh.render.Font {}, key)
+}
+
+// ---------------------------------------------------------------------------
+// Assertions
+// ---------------------------------------------------------------------------
+
+/// `frame <selector> <x> <y> <width> <height>`: the first view the selector
+/// names is laid out at that frame relative to its parent, within the strict
+/// half-point tolerance.
+pub fn check_frame(
+    scene: CompatScene, selector: str, x: f32, y: f32, width: f32, height: f32,
+) -> () fails { CompatFailure } {
+    let id = match compat_find_selector(scene.tree, selector)? {
+        .Some(value) => value,
+        .None => fail CompatFailure { message: "no such view" },
+    }
+    if !compat_node_present(scene.tree, id) {
+        fail CompatFailure { message: "no such view" }
+    }
+    let frame = scene.tree.nodes[id.to_u64()].frame
+    let fits = std.f32.abs(frame.origin.x - x) < COMPAT_FRAME_TOLERANCE
+        && std.f32.abs(frame.origin.y - y) < COMPAT_FRAME_TOLERANCE
+        && std.f32.abs(frame.size.width - width) < COMPAT_FRAME_TOLERANCE
+        && std.f32.abs(frame.size.height - height) < COMPAT_FRAME_TOLERANCE
+    if fits {
+        return
+    }
+    let actual = "laid out at ${compat_f32_text(frame.origin.x)} ${compat_f32_text(frame.origin.y)} ${compat_f32_text(frame.size.width)} ${compat_f32_text(frame.size.height)}"
+    fail CompatFailure { message: actual }
+}
+
+priv fn compat_f32_text(value: f32) -> str {
+    let out = ""
+    out.push_f32_shortest(value)
+    if std.text.ends_with(out, ".0") {
+        return out[0..out.len() - 2u64].clone()
+    }
+    out
+}
+
+/// `prop <selector> <name> <value>`: the first view the selector names has
+/// the host prop at that stable text value.
+pub fn check_prop(scene: CompatScene, selector: str, name: str, value: str) -> () fails { CompatFailure } {
+    let id = match compat_find_selector(scene.tree, selector)? {
+        .Some(found) => found,
+        .None => fail CompatFailure { message: "no such view" },
+    }
+    let key = key_name(name)
+    let got = compat_prop_value(scene, id, key)
+    if got == .Some(value.clone()) {
+        return
+    }
+    let message = compat_missing_or_got(got, key, "prop")
+    fail CompatFailure { message: message }
+}
+
+/// `noprop <selector> <name>`: the view has no such prop, or its value is
+/// the value a blank view of its kind has.
+pub fn check_noprop(scene: CompatScene, selector: str, name: str) -> () fails { CompatFailure } {
+    let id = match compat_find_selector(scene.tree, selector)? {
+        .Some(found) => found,
+        .None => fail CompatFailure { message: "no such view" },
+    }
+    let key = key_name(name)
+    let got = compat_prop_value(scene, id, key)
+    match got {
+        .None => return,
+        .Some(actual) => {
+            let kind = scene.tree.nodes[id.to_u64()].kind
+            match compat_default_prop(kind, key) {
+                .Some(blank) => {
+                    if actual == blank {
+                        return
+                    }
+                }
+                .None => (),
+            }
+            fail CompatFailure { message: "`${key}` is `${actual}`" }
+        }
+    }
+}
+
+/// `style <selector> <key> <value>`: the first view the selector names has
+/// the style key at that stable text value.
+pub fn check_style(scene: CompatScene, selector: str, name: str, value: str) -> () fails { CompatFailure } {
+    let selector_text = selector.clone()
+    let id = match compat_find_selector(scene.tree, selector_text)? {
+        .Some(found) => found,
+        .None => fail CompatFailure { message: "no such view" },
+    }
+    let key = key_name(name)
+    let at = compat_span_start(scene.tree, selector_text, id)
+    let got = compat_style_value(scene, id, at, key)
+    if got == .Some(value.clone()) {
+        return
+    }
+    let message = compat_missing_or_got(got, key, "style")
+    fail CompatFailure { message: message }
+}
+
+/// `nostyle <selector> <key>`: the view has no such style key, or its value
+/// is the value a blank view of its kind has.
+pub fn check_nostyle(scene: CompatScene, selector: str, name: str) -> () fails { CompatFailure } {
+    let selector_text = selector.clone()
+    let id = match compat_find_selector(scene.tree, selector_text)? {
+        .Some(found) => found,
+        .None => fail CompatFailure { message: "no such view" },
+    }
+    let key = key_name(name)
+    let at = compat_span_start(scene.tree, selector_text, id)
+    let got = compat_style_value(scene, id, at, key)
+    match got {
+        .None => return,
+        .Some(actual) => {
+            let kind = scene.tree.nodes[id.to_u64()].kind
+            match compat_blank_style_value(kind, key) {
+                .Some(blank) => {
+                    if actual == blank {
+                        return
+                    }
+                }
+                .None => (),
+            }
+            fail CompatFailure { message: "`${key}` is `${actual}`" }
+        }
+    }
+}
+
+/// `listens <selector> <event>`: the platform reports that event of the
+/// view.
+pub fn check_listens(scene: CompatScene, selector: str, event: str) -> () fails { CompatFailure } {
+    let kinds = script_event_kinds(event)
+    if kinds.len() == 0 {
+        fail CompatFailure { message: "`${event}` is no event" }
+    }
+    let id = match compat_find_selector(scene.tree, selector)? {
+        .Some(found) => found,
+        .None => fail CompatFailure { message: "`${event}` not reported" },
+    }
+    let reported = compat_host_events(scene.host, id)
+    if scene.tree.nodes[id.to_u64()].on_press {
+        if !reported.contains("Press") {
+            reported.push("Press")
+        }
+    }
+    for kind in kinds {
+        if reported.contains(kind.clone()) {
+            return
+        }
+    }
+    fail CompatFailure { message: "`${event}` not reported" }
+}
+
+/// Whether `step` is one of the checks [`check_step`] evaluates.
+pub fn is_assertion_step(step: CompatStep) -> bool {
+    match step {
+        .Expect { .. }
+        | .Absent { .. }
+        | .Frame { .. }
+        | .Prop { .. }
+        | .NoProp { .. }
+        | .Style { .. }
+        | .NoStyle { .. }
+        | .Listens { .. } => true,
+        _ => false,
+    }
+}
+
+/// Evaluates one decoded assertion step against `scene`. Action steps
+/// (`tap`, `event`, `wait`, ...) are driven by the CLI/host loop; failing
+/// here says so instead of silently passing.
+pub fn check_step(step: CompatStep, scene: CompatScene) -> () fails { CompatFailure } {
+    match step {
+        .Expect { text } => check_expect(scene, text)?,
+        .Absent { text } => check_absent(scene, text)?,
+        .Frame { selector, x, y, width, height } => {
+            check_frame(scene, selector, x, y, width, height)?
+        }
+        .Prop { selector, name, value } => check_prop(scene, selector, name, value)?,
+        .NoProp { selector, name } => check_noprop(scene, selector, name)?,
+        .Style { selector, name, value } => check_style(scene, selector, name, value)?,
+        .NoStyle { selector, name } => check_nostyle(scene, selector, name)?,
+        .Listens { selector, event } => check_listens(scene, selector, event)?,
+        _ => fail CompatFailure {
+            message: "this step is driven by the compatibility driver, not an assertion check",
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Decoding
+// ---------------------------------------------------------------------------
+
+priv fn compat_parse_f32_arg(text: str) -> Option<f32> {
+    let value = try {
+        std.num.parse_f32(std.text.trim(text))?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(value)
+}
+
+priv fn compat_parse_u64_arg(text: str) -> Option<u64> {
+    let value = try {
+        std.num.parse_u64(std.text.trim(text))?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow {} => return .None,
+    }
+    .Some(value)
+}
+
+priv fn compat_parse_pair_f32(text: str) -> Option<(f32, f32)> {
+    let words: Vec<str> = std.text.split_whitespace(text)
+    if words.len() != 2u64 {
+        return .None
+    }
+    let a = match compat_parse_f32_arg(words[0].clone()) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let b = match compat_parse_f32_arg(words[1].clone()) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    .Some((a, b))
+}
+
+priv fn compat_parse_quad_f32(text: str) -> Option<(f32, f32, f32, f32)> {
+    let words: Vec<str> = std.text.split_whitespace(text)
+    if words.len() != 4u64 {
+        return .None
+    }
+    let a = match compat_parse_f32_arg(words[0].clone()) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let b = match compat_parse_f32_arg(words[1].clone()) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let c = match compat_parse_f32_arg(words[2].clone()) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let d = match compat_parse_f32_arg(words[3].clone()) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    .Some((a, b, c, d))
+}
+
+/// Decodes one script step line (comments and blank lines are not steps).
+pub fn decode_step(line: str) -> CompatStep fails { CompatError } {
+    let trimmed = std.text.trim(line)
+    let (verb, arg) = match compat_split_once(trimmed, " ") {
+        .Some((step, rest)) => (step, rest),
+        .None => (trimmed.clone(), ""),
+    }
+    match verb {
+        "expect" => return .Expect { text: arg }
+        "absent" => return .Absent { text: arg }
+        "tap" => return .Tap { selector: arg }
+        "covers" => return .Covers { item: std.text.trim(arg) }
+        "log" => return .Log { text: arg }
+        "back" => return .Back
+        "wait" => {
+            let millis = match compat_parse_u64_arg(arg) {
+                .Some(value) => value,
+                .None => fail CompatError { message: "`${trimmed}`: wait <ms>" },
+            }
+            return .Wait { millis: millis }
+        }
+        "frame" => {
+            let (selector, rest) = compat_selector_and_rest(arg)
+            let (x, y, width, height) = match compat_parse_quad_f32(rest) {
+                .Some(value) => value,
+                .None => fail CompatError {
+                    message: "frame `${arg}`: <selector> <x> <y> <width> <height>",
+                },
+            }
+            return .Frame { selector: selector, x: x, y: y, width: width, height: height }
+        }
+        "prop" | "style" => {
+            let (selector, rest) = compat_selector_and_rest(arg)
+            let (name, value) = match compat_split_once(rest, " ") {
+                .Some((key, tail)) => (key, std.text.trim(tail)),
+                .None => fail CompatError {
+                    message: "`${trimmed}`: ${verb} <selector> <name> <value>",
+                },
+            }
+            let key = key_name(name)
+            if verb == "prop" {
+                return .Prop { selector: selector, name: key, value: value }
+            }
+            return .Style { selector: selector, name: key, value: value }
+        }
+        "noprop" | "nostyle" => {
+            let (selector, rest) = compat_selector_and_rest(arg)
+            let key = key_name(std.text.trim(rest))
+            if verb == "noprop" {
+                return .NoProp { selector: selector, name: key }
+            }
+            return .NoStyle { selector: selector, name: key }
+        }
+        "listens" => {
+            let (selector, rest) = compat_selector_and_rest(arg)
+            let event = std.text.trim(rest)
+            if script_event_kinds(event).len() == 0 {
+                fail CompatError { message: "`${trimmed}`: `${event}` is no event" }
+            }
+            return .Listens { selector: selector, event: event }
+        }
+        "drawing" | "nodrawing" => {
+            let (selector, rest) = compat_selector_and_rest(arg)
+            let operation = std.text.trim(rest)
+            if operation.len() == 0 {
+                fail CompatError { message: "`${trimmed}`: ${verb} <selector> <operation>" }
+            }
+            if verb == "drawing" {
+                return .Drawing { selector: selector, operation: operation }
+            }
+            return .NoDrawing { selector: selector, operation: operation }
+        }
+        "animated" => {
+            let (selector, rest) = compat_selector_and_rest(arg)
+            let (name, value) = match compat_split_once(rest, " ") {
+                .Some((key, tail)) => (key, std.text.trim(tail)),
+                .None => fail CompatError {
+                    message: "`${trimmed}`: animated <selector> <name> <value>",
+                },
+            }
+            return .Animated { selector: selector, name: name, value: value }
+        }
+        "event" => {
+            let (selector, rest) = compat_selector_and_rest(arg)
+            let rest_trimmed = std.text.trim(rest)
+            let (name, fields) = match compat_split_once(rest_trimmed, " ") {
+                .Some((event, tail)) => (event, std.text.trim(tail)),
+                .None => (rest_trimmed.clone(), ""),
+            }
+            if script_event_kinds(name).len() == 0 {
+                fail CompatError { message: "`${trimmed}`: `${name}` is no event" }
+            }
+            return .Event { selector: selector, event: name, fields: fields }
+        }
+        "touch" => {
+            let (phase, rest) = match compat_split_once(arg, " ") {
+                .Some((value, tail)) => (value, tail),
+                .None => (arg, ""),
+            }
+            if phase != "start" && phase != "move" && phase != "end" && phase != "cancel" {
+                fail CompatError { message: "`${trimmed}`: touch start|move|end|cancel" }
+            }
+            return .Touch { phase: phase, rest: rest }
+        }
+        "type" => {
+            let (selector, rest) = compat_selector_and_rest(arg)
+            return .Type { selector: selector, text: rest }
+        }
+        "key" => {
+            if compat_starts_with_selector(arg) {
+                let (selector, rest) = compat_selector_and_rest(arg)
+                return .KeySelector { selector: selector, key: std.text.trim(rest) }
+            }
+            return .Key { keys: std.text.trim(arg) }
+        }
+        "scroll" | "origin" => {
+            let (selector, rest) = compat_selector_and_rest(arg)
+            let (x, y) = match compat_parse_pair_f32(rest) {
+                .Some(value) => value,
+                .None => fail CompatError {
+                    message: "`${trimmed}`: ${verb} <selector> <x> <y>",
+                },
+            }
+            if verb == "scroll" {
+                return .Scroll { selector: selector, x: x, y: y }
+            }
+            return .Origin { selector: selector, x: x, y: y }
+        }
+        "state" => {
+            let (selector, rest) = compat_selector_and_rest(arg)
+            let words: Vec<str> = std.text.split_whitespace(rest)
+            let states: Vec<str> = []
+            for name in words {
+                if name != "pressed" && name != "hovered" && name != "focused" && name != "none" {
+                    fail CompatError {
+                        message: "`${trimmed}`: state <selector> pressed|hovered|focused|none...",
+                    }
+                }
+                states.push(name.clone())
+            }
+            return .State { selector: selector, states: states }
+        }
+        "keyboard" => {
+            let (height, duration) = match compat_parse_pair_f32(arg) {
+                .Some(value) => value,
+                .None => fail CompatError { message: "`${trimmed}`: keyboard <height> <duration>" },
+            }
+            return .Keyboard { height: height, duration: duration }
+        }
+        "pixelratio" => {
+            let words: Vec<str> = std.text.split_whitespace(arg)
+            if words.len() != 1u64 {
+                fail CompatError { message: "`${trimmed}`: pixelratio <ratio>" }
+            }
+            let ratio = match compat_parse_f32_arg(words[0].clone()) {
+                .Some(value) if value > 0.0 => value,
+                _ => fail CompatError { message: "`${trimmed}`: pixelratio <ratio>" },
+            }
+            return .PixelRatio { ratio: ratio }
+        }
+        "statusbar" => {
+            if std.text.trim(arg).len() == 0 {
+                fail CompatError { message: "`${trimmed}`: statusbar <key>=<value>..." }
+            }
+            return .StatusBar { fields: std.text.trim(arg) }
+        }
+        "tray" => return .Tray { arg: std.text.trim(arg) }
+        other => fail CompatError { message: "unknown step `${other}`" },
+    }
+}
+
+priv fn compat_parse_script_prelude(
+    prelude: CompatPrelude, line: str,
+) -> Option<CompatPrelude> fails { CompatError } {
+    if line.starts_with("viewport ") {
+        let rest = line[9u64..].clone()
+        let (w_text, h_text) = match compat_split_once(rest, " ") {
+            .Some(value) => value,
+            .None => fail CompatError { message: "`${line}`: viewport <width> <height>" },
+        }
+        let width = match compat_parse_f32_arg(w_text) {
+            .Some(value) => value,
+            .None => fail CompatError { message: "`${line}`: viewport <width> <height>" },
+        }
+        let height = match compat_parse_f32_arg(h_text) {
+            .Some(value) => value,
+            .None => fail CompatError { message: "`${line}`: viewport <width> <height>" },
+        }
+        return .Some(CompatPrelude {
+            viewport_width: width,
+            viewport_height: height,
+            os: prelude.os.clone(),
+            idiom: prelude.idiom.clone(),
+            font_scale: prelude.font_scale,
+        })
+    }
+    if line.starts_with("platform ") {
+        let rest = line[9u64..].clone()
+        let words: Vec<str> = std.text.split_whitespace(rest)
+        if words.len() == 0 {
+            fail CompatError {
+                message: "`${line}`: platform ios|android|macos|windows|linux|web [desktop|terminal]",
+            }
+        }
+        let os = words[0].clone()
+        let known = os == "ios" || os == "android" || os == "macos" || os == "windows"
+            || os == "linux" || os == "web"
+        if !known {
+            fail CompatError {
+                message: "`${line}`: platform ios|android|macos|windows|linux|web [desktop|terminal]",
+            }
+        }
+        let idiom: str = if words.len() > 1u64 {
+            let second = words[1].clone()
+            if second != "desktop" && second != "terminal" {
+                fail CompatError { message: "`${line}`: `${second}`, not `desktop` or `terminal`" }
+            }
+            second
+        } else if os == "macos" || os == "windows" || os == "linux" {
+            "desktop"
+        } else {
+            ""
+        }
+        return .Some(CompatPrelude {
+            viewport_width: prelude.viewport_width,
+            viewport_height: prelude.viewport_height,
+            os: os,
+            idiom: idiom,
+            font_scale: prelude.font_scale,
+        })
+    }
+    if line.starts_with("fontscale ") {
+        let rest = line[10u64..].clone()
+        let scale = match compat_parse_f32_arg(rest) {
+            .Some(value) => value,
+            .None => fail CompatError { message: "`${line}`: fontscale <scale>" },
+        }
+        return .Some(CompatPrelude {
+            viewport_width: prelude.viewport_width,
+            viewport_height: prelude.viewport_height,
+            os: prelude.os.clone(),
+            idiom: prelude.idiom.clone(),
+            font_scale: scale,
+        })
+    }
+    .None
+}
+
+/// Decodes a compatibility script: pre-step settings, then one step per
+/// non-comment line.
+pub fn decode_script(text: str) -> CompatScript fails { CompatError } {
+    let prelude = CompatPrelude {}
+    let steps: Vec<CompatStep> = []
+    let lines: Vec<str> = std.text.lines(text)
+    let in_prelude = true
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = std.text.trim(lines[i].clone())
+        i += 1u64
+        if line.len() == 0 || line.starts_with("#") {
+            continue
+        }
+        if in_prelude {
+            let next = compat_parse_script_prelude(prelude, line)?
+            match next {
+                .Some(value) => {
+                    prelude = value
+                    continue
+                }
+                .None => in_prelude = false,
+            }
+        }
+        steps.push(decode_step(line)?)
+    }
+    CompatScript { prelude: prelude, steps: steps }
+}

@@ -1,0 +1,688 @@
+/// Tests for compatibility script decoding and assertions over
+/// `bsh.render.Tree` and the `CompatHost` adapter.
+namespace bsh.testing
+
+priv fn compat_add_node(
+    mut tree: bsh.render.Tree, parent: u32, kind: bsh.render.Kind,
+) -> u32 {
+    let id = tree.nodes.len().to_u32()
+    tree.nodes.push(bsh.render.Node {
+        kind: kind,
+        parent: parent,
+        live: true,
+    })
+    tree.nodes[parent.to_u64()].children.push(id)
+    id
+}
+
+priv fn compat_set_frame(mut tree: bsh.render.Tree, id: u32, x: f32, y: f32, w: f32, h: f32) {
+    let idx = id.to_u64()
+    tree.nodes[idx].frame = bsh.geometry.bounds(
+        bsh.geometry.point(x, y),
+        bsh.geometry.size(w, h),
+    )
+}
+
+priv fn compat_add_view(
+    mut tree: bsh.render.Tree,
+    parent: u32,
+    test_id: str,
+    label: str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) -> u32 {
+    let id = compat_add_node(mut tree, parent, .View)
+    tree.nodes[id.to_u64()].test_id = test_id.clone()
+    tree.nodes[id.to_u64()].label = label.clone()
+    compat_set_frame(mut tree, id, x, y, w, h)
+    id
+}
+
+priv fn compat_add_text(
+    mut tree: bsh.render.Tree,
+    parent: u32,
+    test_id: str,
+    content: str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) -> u32 {
+    let id = compat_add_node(mut tree, parent, .Text)
+    tree.nodes[id.to_u64()].test_id = test_id.clone()
+    tree.nodes[id.to_u64()].content = content.clone()
+    compat_set_frame(mut tree, id, x, y, w, h)
+    id
+}
+
+priv fn compat_failure(step: CompatStep, scene: CompatScene) -> str {
+    try {
+        check_step(step, scene)?
+        ""
+    } catch {
+        CompatFailure { message } => message,
+    }
+}
+
+priv fn compat_decode_failure(line: str) -> str {
+    try {
+        let _ = decode_step(line)?
+        ""
+    } catch {
+        CompatError { message } => message,
+    }
+}
+
+priv fn compat_fixture_root() -> Option<str> needs { std.sys.Fs } {
+    for prefix in ["../", "", "../../", "blood/"] {
+        let candidate = "${prefix}tests/compat"
+        if (std.sys.Fs.exists(candidate) ?? false) {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+test "decodes assertion step forms with quoted selectors and stable values" {
+    let expect_step = decode_step("expect Plain page")?
+    assert match expect_step {
+        .Expect { text } => text == "Plain page",
+        _ => false,
+    }
+    let absent_step = decode_step("absent Dialog content")?
+    assert match absent_step {
+        .Absent { text } => text == "Dialog content",
+        _ => false,
+    }
+    let frame_step = decode_step("frame parent:text:\"AL\" 0 0 40 40")?
+    assert match frame_step {
+        .Frame { selector, x, y, width, height } => {
+            selector == "parent:text:AL" && x == 0.0 && y == 0.0 && width == 40.0 && height == 40.0
+        }
+        _ => false,
+    }
+    let prop_step = decode_step("prop id:first headerStyle backgroundColor=#112233ff color=#445566ff")?
+    assert match prop_step {
+        .Prop { selector, name, value } => {
+            selector == "id:first"
+                && name == "headerStyle"
+                && value == "backgroundColor=#112233ff color=#445566ff"
+        }
+        _ => false,
+    }
+    let prefix_step = decode_step("prop id:field ios.textContentType email")?
+    assert match prefix_step {
+        .Prop { selector, name, value } => {
+            selector == "id:field" && name == "autoComplete" && value == "email"
+        }
+        _ => false,
+    }
+    let alias_step = decode_step("style id:card experimental_backgroundImage none")?
+    assert match alias_step {
+        .Style { selector, name, value } => {
+            selector == "id:card" && name == "backgroundImage" && value == "none"
+        }
+        _ => false,
+    }
+    let noprop_step = decode_step("noprop id:first headerBackTitle")?
+    assert match noprop_step {
+        .NoProp { selector, name } => selector == "id:first" && name == "headerBackTitle",
+        _ => false,
+    }
+    let style_step = decode_step("style span:\"red text\" color #e54545ff")?
+    assert match style_step {
+        .Style { selector, name, value } => {
+            selector == "span:red text" && name == "color" && value == "#e54545ff"
+        }
+        _ => false,
+    }
+    let nostyle_step = decode_step("nostyle id:docs backgroundColor")?
+    assert match nostyle_step {
+        .NoStyle { selector, name } => selector == "id:docs" && name == "backgroundColor",
+        _ => false,
+    }
+    let listens_step = decode_step("listens id:plain onPressDown")?
+    assert match listens_step {
+        .Listens { selector, event } => selector == "id:plain" && event == "onPressDown",
+        _ => false,
+    }
+    let windows_step = decode_step("prop id:surface windows.backdrop material=blur")?
+    assert match windows_step {
+        .Prop { name, .. } => name == "windows.backdrop",
+        _ => false,
+    }
+
+    let actions = decode_step("event below:id:ada-dot onLoad width=96 height=96")?
+    assert match actions {
+        .Event { selector, event, fields } => {
+            selector == "below:id:ada-dot"
+                && event == "onLoad"
+                && fields == "width=96 height=96"
+        }
+        _ => false,
+    }
+    assert match decode_step("key id:field Backspace")? {
+        .KeySelector { selector, key } => selector == "id:field" && key == "Backspace",
+        _ => false,
+    }
+    assert match decode_step("key mod+right")? {
+        .Key { keys } => keys == "mod+right",
+        _ => false,
+    }
+    assert match decode_step("state id:target hovered pressed")? {
+        .State { selector, states } => {
+            selector == "id:target" && states == ["hovered", "pressed"]
+        }
+        _ => false,
+    }
+    assert match decode_step("wait 250")? {
+        .Wait { millis } => millis == 250u64,
+        _ => false,
+    }
+    assert match decode_step("covers [props] role")? {
+        .Covers { item } => item == "[props] role",
+        _ => false,
+    }
+}
+
+test "decoding rejects malformed and unknown steps" {
+    assert compat_decode_failure("bogus thing") == "unknown step `bogus`"
+    assert compat_decode_failure("prop id:card role").contains("prop <selector> <name> <value>")
+    assert compat_decode_failure("frame id:card 1 2 3").contains("frame `id:card 1 2 3`")
+    assert compat_decode_failure("wait soon").contains("wait <ms>")
+    assert compat_decode_failure("listens id:plain onBogus").contains("`onBogus` is no event")
+    assert compat_decode_failure("state id:card sideways").contains("pressed|hovered|focused|none")
+    assert compat_decode_failure("pixelratio 0").contains("pixelratio <ratio>")
+}
+
+test "script preludes parse viewport platform and fontscale" {
+    let script = decode_script(
+        "# comment\n\nplatform web desktop\nfontscale 2\nviewport 1200 800\n# step\nexpect Hello\nabsent Gone\n",
+    )?
+    assert script.prelude.viewport_width == 1200.0
+    assert script.prelude.viewport_height == 800.0
+    assert script.prelude.os == "web"
+    assert script.prelude.idiom == "desktop"
+    assert script.prelude.font_scale == 2.0
+    assert script.steps.len() == 2u64
+    assert match script.steps[0u64] {
+        .Expect { text } => text == "Hello",
+        _ => false,
+    }
+    assert match script.steps[1u64] {
+        .Absent { text } => text == "Gone",
+        _ => false,
+    }
+    let android = decode_script("platform android\n")?
+    assert android.prelude.os == "android"
+    assert android.prelude.idiom == ""
+    let web = decode_script("platform web\n")?
+    assert web.prelude.os == "web"
+    assert web.prelude.idiom == ""
+    let terminal = decode_script("platform linux terminal\n")?
+    assert terminal.prelude.os == "linux"
+    assert terminal.prelude.idiom == "terminal"
+    let missing = try {
+        let _ = decode_script("platform plan9\n")?
+        ""
+    } catch {
+        CompatError { message } => message,
+    }
+    assert missing.contains("platform ios|android|macos|windows|linux|web")
+}
+
+test "every assertion in the unmodified compatibility scripts decodes" {
+    provide { std.sys.SystemFs } {
+        let root = match compat_fixture_root() {
+            .Some(path) => path,
+            .None => return,
+        }
+        let cases = "${root}/cases"
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(cases)?
+        let scripts = 0u64
+        let steps = 0u64
+        let expects = 0u64
+        let absents = 0u64
+        let frames = 0u64
+        let props = 0u64
+        let noprops = 0u64
+        let styles = 0u64
+        let nostyles = 0u64
+        let listens = 0u64
+        for entry in entries {
+            let script_path = "${cases}/${entry.name}/script.txt"
+            if !(std.sys.Fs.exists(script_path) ?? false) {
+                continue
+            }
+            let text: str = std.sys.Fs.read_text(script_path)?
+            let script = decode_script(text)?
+            scripts += 1u64
+            for step in script.steps {
+                steps += 1u64
+                match step {
+                    .Expect { .. } => expects += 1u64,
+                    .Absent { .. } => absents += 1u64,
+                    .Frame { .. } => frames += 1u64,
+                    .Prop { .. } => props += 1u64,
+                    .NoProp { .. } => noprops += 1u64,
+                    .Style { .. } => styles += 1u64,
+                    .NoStyle { .. } => nostyles += 1u64,
+                    .Listens { .. } => listens += 1u64,
+                    _ => (),
+                }
+            }
+        }
+        let examples = "${root}/examples"
+        let example_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(examples)?
+        for entry in example_entries {
+            if !entry.name.ends_with(".txt") {
+                continue
+            }
+            let text: str = std.sys.Fs.read_text("${examples}/${entry.name}")?
+            let script = decode_script(text)?
+            scripts += 1u64
+            for step in script.steps {
+                steps += 1u64
+                match step {
+                    .Expect { .. } => expects += 1u64,
+                    .Absent { .. } => absents += 1u64,
+                    .Frame { .. } => frames += 1u64,
+                    .Prop { .. } => props += 1u64,
+                    .NoProp { .. } => noprops += 1u64,
+                    .Style { .. } => styles += 1u64,
+                    .NoStyle { .. } => nostyles += 1u64,
+                    .Listens { .. } => listens += 1u64,
+                    _ => (),
+                }
+            }
+        }
+        assert scripts > 10u64
+        assert steps > 5000u64
+        let assertions = expects + absents + frames + props + noprops + styles + nostyles + listens
+        assert assertions > 5000u64
+        assert expects > 2500u64
+        assert absents > 200u64
+        assert frames > 700u64
+        assert props > 700u64
+        assert noprops > 30u64
+        assert styles > 900u64
+        assert nostyles > 50u64
+        assert listens > 50u64
+    }
+}
+
+test "expect and absent read trimmed visible texts only" {
+    let tree = bsh.render.Tree.new()
+    let card = compat_add_view(mut tree, 1u32, "card", "Card label", 0.0, 0.0, 100.0, 80.0)
+    let _ = compat_add_text(mut tree, card, "title", "  Hello  ", 0.0, 0.0, 50.0, 20.0)
+    let _ = compat_add_text(mut tree, card, "body", "World", 0.0, 20.0, 50.0, 20.0)
+    let _ = compat_add_text(mut tree, card, "zero", "Hidden", 0.0, 0.0, 0.0, 0.0)
+    let gone = compat_add_node(mut tree, card, .View)
+    tree.nodes[gone.to_u64()].style.display = .None
+    let _ = compat_add_text(mut tree, gone, "gone", "Gone", 0.0, 0.0, 20.0, 10.0)
+    let scene = CompatScene.new(move tree)
+
+    assert texts(scene.tree) == ["Hello", "World"]
+    assert shows(scene.tree, "Hello")
+    assert !shows(scene.tree, "  Hello  ")
+    assert !shows(scene.tree, "Gone")
+    check_step(decode_step("expect Hello")?, scene)?
+    check_step(decode_step("expect World")?, scene)?
+    check_step(decode_step("absent Gone")?, scene)?
+    check_step(decode_step("absent Hidden")?, scene)?
+    assert compat_failure(decode_step("expect Hidden")?, scene) == "not shown"
+    assert compat_failure(decode_step("expect Missing")?, scene) == "not shown"
+    assert compat_failure(decode_step("absent Hello")?, scene) == "still shown"
+}
+
+test "frame assertions use parent-relative points and strict half-point tolerance" {
+    let tree = bsh.render.Tree.new()
+    let card = compat_add_view(mut tree, 1u32, "card", "Card label", 10.0, 20.0, 40.0, 30.0)
+    let _ = compat_add_view(mut tree, card, "info", "Info", 2.0, 0.0, 20.0, 15.0)
+    let child = compat_add_view(mut tree, card, "child", "Child", 0.0, 30.0, 40.0, 10.0)
+    let _ = compat_add_text(mut tree, child, "title", "Title", 1.0, 2.0, 30.0, 10.0)
+    let scene = CompatScene.new(move tree)
+
+    check_step(decode_step("frame id:card 10 20 40 30")?, scene)?
+    check_step(decode_step("frame id:card 10.49 19.51 39.51 30.49")?, scene)?
+    assert compat_failure(decode_step("frame id:card 10.5 20 40 30")?, scene)
+        .starts_with("laid out at 10 20 40 30")
+    assert compat_failure(decode_step("frame id:card 10 20 40.5 30")?, scene)
+        .starts_with("laid out at 10 20 40 30")
+    assert compat_failure(decode_step("frame id:missing 0 0 1 1")?, scene) == "no such view"
+    // A frame is relative to the parent, and parent:/below: select it.
+    check_step(decode_step("frame parent:text:Title 0 30 40 10")?, scene)?
+    check_step(decode_step("frame below:id:child 2 0 20 15")?, scene)?
+}
+
+test "style and nostyle compare stable values and blank-kind defaults" {
+    let tree = bsh.render.Tree.new()
+    let card = compat_add_view(mut tree, 1u32, "card", "Card label", 10.0, 20.0, 40.0, 30.0)
+    let style = bsh.render.Style {}
+    style.set("backgroundColor", .Text("#33669980"))?
+    style.set("opacity", .Number(0.3334))?
+    style.set("borderRadius", .Number(20.0))?
+    style.set("borderWidth", .Number(2.0))?
+    style.set("borderColor", .Text("#112233ff"))?
+    style.set("overflow", .Text("hidden"))?
+    tree.nodes[card.to_u64()].style = move style
+    tree.nodes[card.to_u64()].pointer_events = .BoxNone
+    let plain = compat_add_view(mut tree, 1u32, "plain", "Plain", 0.0, 40.0, 20.0, 10.0)
+    let title = compat_add_text(mut tree, plain, "title", "Title", 0.0, 0.0, 30.0, 10.0)
+    let font_style = bsh.render.Style {}
+    font_style.set("color", .Text("#ff0000ff"))?
+    font_style.set("fontSize", .Number(18.0))?
+    font_style.set("fontWeight", .Number(600.0))?
+    font_style.set("lineHeight", .Number(24.0))?
+    font_style.set("letterSpacing", .Number(2.0))?
+    font_style.set("fontStyle", .Text("italic"))?
+    font_style.set("textAlign", .Text("center"))?
+    tree.nodes[title.to_u64()].style = move font_style
+    tree.nodes[title.to_u64()].max_lines = 2u32
+    let _ = compat_add_text(mut tree, plain, "plain-text", "Plain text", 0.0, 10.0, 40.0, 10.0)
+    let leading = compat_add_text(mut tree, plain, "leading", "Leading", 0.0, 15.0, 40.0, 10.0)
+    let leading_style = bsh.render.Style {}
+    leading_style.set("fontSize", .Number(20.0))?
+    leading_style.set("lineHeight", .Text("1.5"))?
+    tree.nodes[leading.to_u64()].style = move leading_style
+    let rich = compat_add_text(mut tree, plain, "rich", "a😀bold", 0.0, 20.0, 60.0, 10.0)
+    let red = bsh.color.rgb(0xff0000).to_hsla()
+    tree.nodes[rich.to_u64()].spans = [
+        bsh.render.Span {
+            text: "a😀",
+            font: bsh.render.Font { size: .Some(16.0), color: .Some(red) },
+        },
+        bsh.render.Span {
+            text: "bold",
+            font: bsh.render.Font { size: .Some(16.0), weight: .Some(700u32) },
+        },
+    ]
+    let host = CompatHost.new()
+    let host = host.set_style(card, "cursor", "pointer")
+    let host = host.set_style(card, "experimental_backgroundImage", "none")
+    let scene = CompatScene.with_host(move tree, move host)
+
+    check_step(decode_step("style id:card backgroundColor #33669980")?, scene)?
+    check_step(decode_step("style id:card opacity 0.333")?, scene)?
+    check_step(decode_step("style id:card borderRadius 20")?, scene)?
+    check_step(decode_step("style id:card borderTopLeftRadius 20")?, scene)?
+    check_step(decode_step("style id:card borderWidth 2")?, scene)?
+    check_step(decode_step("style id:card borderLeftWidth 2")?, scene)?
+    check_step(decode_step("style id:card borderColor #112233ff")?, scene)?
+    check_step(decode_step("style id:card borderTopColor #112233ff")?, scene)?
+    check_step(decode_step("style id:card overflow hidden")?, scene)?
+    check_step(decode_step("style id:card pointerEvents box-none")?, scene)?
+    check_step(decode_step("style id:card cursor pointer")?, scene)?
+    check_step(decode_step("style id:card backgroundImage none")?, scene)?
+    assert compat_failure(decode_step("style id:card opacity 0.5")?, scene)
+        == "`opacity` is `0.333`"
+    assert compat_failure(decode_step("nostyle id:card backgroundColor")?, scene)
+        == "`backgroundColor` is `#33669980`"
+    assert compat_failure(decode_step("nostyle id:card cursor")?, scene)
+        == "`cursor` is `pointer`"
+    assert compat_failure(decode_step("style id:card tintColor #ff0000ff")?, scene)
+        == "no style `tintColor`"
+    check_step(decode_step("nostyle id:card tintColor")?, scene)?
+    check_step(decode_step("nostyle id:plain backgroundColor")?, scene)?
+    check_step(decode_step("style id:plain backgroundColor #00000000")?, scene)?
+    check_step(decode_step("style id:plain borderColor #000000ff")?, scene)?
+    check_step(decode_step("style id:plain opacity 1")?, scene)?
+    check_step(decode_step("style id:plain pointerEvents auto")?, scene)?
+
+    // Text styles resolve from the folded font and UTF-16 span offsets.
+    check_step(decode_step("style id:title color #ff0000ff")?, scene)?
+    check_step(decode_step("style id:title fontSize 18")?, scene)?
+    check_step(decode_step("style id:title fontWeight 600")?, scene)?
+    check_step(decode_step("style id:title lineHeight 24")?, scene)?
+    check_step(decode_step("style id:title letterSpacing 2")?, scene)?
+    check_step(decode_step("style id:title fontStyle italic")?, scene)?
+    check_step(decode_step("style id:title textAlign center")?, scene)?
+    check_step(decode_step("style id:title numberOfLines 2")?, scene)?
+    check_step(decode_step("style id:plain-text color #000000ff")?, scene)?
+    check_step(decode_step("style id:plain-text fontSize 14")?, scene)?
+    check_step(decode_step("style id:plain-text fontWeight 400")?, scene)?
+    check_step(decode_step("style id:plain-text lineHeight 0")?, scene)?
+    check_step(decode_step("style id:plain-text textAlign auto")?, scene)?
+    check_step(decode_step("style id:plain-text textDecorationLine none")?, scene)?
+    check_step(decode_step("style id:leading lineHeight 30")?, scene)?
+    check_step(decode_step("style label:Plain opacity 1")?, scene)?
+    check_step(decode_step("style label:\"Plain\" opacity 1")?, scene)?
+    check_step(decode_step("nostyle id:plain-text color")?, scene)?
+    check_step(decode_step("nostyle id:plain-text fontWeight")?, scene)?
+    assert compat_failure(decode_step("nostyle id:title fontWeight")?, scene)
+        == "`fontWeight` is `600`"
+    check_step(decode_step("style span:bold fontWeight 700")?, scene)?
+    check_step(decode_step("style span:😀 fontSize 16")?, scene)?
+    check_step(decode_step("style span:😀 color #ff0000ff")?, scene)?
+    assert compat_failure(decode_step("style span:bold fontWeight 400")?, scene)
+        == "`fontWeight` is `700`"
+    assert compat_failure(decode_step("style id:missing opacity 1")?, scene) == "no such view"
+    assert compat_failure(decode_step("style span:missing opacity 1")?, scene) == "no such view"
+}
+
+test "prop and noprop normalize keys and compare blank-kind defaults" {
+    let tree = bsh.render.Tree.new()
+    let card = compat_add_view(mut tree, 1u32, "card", "Card label", 0.0, 0.0, 40.0, 30.0)
+    let plain = compat_add_view(mut tree, 1u32, "plain", "", 0.0, 30.0, 40.0, 20.0)
+    let _ = compat_add_view(mut tree, plain, "other", "", 0.0, 0.0, 10.0, 10.0)
+    let photo = compat_add_node(mut tree, 1u32, .Image)
+    tree.nodes[photo.to_u64()].test_id = "photo"
+    compat_set_frame(mut tree, photo, 0.0, 50.0, 20.0, 20.0)
+    let list = compat_add_node(mut tree, 1u32, .Scroll)
+    tree.nodes[list.to_u64()].test_id = "list"
+    compat_set_frame(mut tree, list, 0.0, 70.0, 40.0, 20.0)
+    let field = compat_add_node(mut tree, 1u32, .Input)
+    tree.nodes[field.to_u64()].test_id = "field"
+    compat_set_frame(mut tree, field, 0.0, 90.0, 40.0, 20.0)
+    let photo_default = compat_add_node(mut tree, 1u32, .Image)
+    tree.nodes[photo_default.to_u64()].test_id = "photo-default"
+    compat_set_frame(mut tree, photo_default, 0.0, 110.0, 20.0, 20.0)
+    let list_default = compat_add_node(mut tree, 1u32, .Scroll)
+    tree.nodes[list_default.to_u64()].test_id = "list-default"
+    compat_set_frame(mut tree, list_default, 0.0, 130.0, 40.0, 20.0)
+
+    let host = CompatHost.new()
+    let host = host.set_prop(card, "role", "button")
+    let host = host.set_prop(card, "accessibilityState", "selected=true")
+    let host = host.set_prop(card, "ios.backdropMaterial", "chrome")
+    let host = host.set_prop(card, "windows.backdrop", "material=blur")
+    let host = host.set_prop(card, "android.elevation", "4")
+    let host = host.set_prop(field, "autoComplete", "email")
+    let host = host.set_prop(photo, "resizeMode", "contain")
+    let host = host.set_prop(list, "scrollable", "false")
+    let host = host.set_prop(field, "maxLength", "4")
+    let host = host.set_prop(field, "placeholder", "Name")
+    let host = host.set_prop(field, "readonly", "false")
+    let host = host.set_prop(plain, "role", "none")
+    let scene = CompatScene.with_host(move tree, move host)
+
+    check_step(decode_step("prop id:card testID card")?, scene)?
+    check_step(decode_step("prop id:card accessibilityLabel Card label")?, scene)?
+    check_step(decode_step("prop id:card role button")?, scene)?
+    check_step(decode_step("prop id:card accessibilityState selected=true")?, scene)?
+    check_step(decode_step("prop id:card ios.backdropMaterial chrome")?, scene)?
+    check_step(decode_step("prop id:card backdropMaterial chrome")?, scene)?
+    check_step(decode_step("prop id:card windows.backdrop material=blur")?, scene)?
+    check_step(decode_step("prop id:card android.elevation 4")?, scene)?
+    check_step(decode_step("prop id:card elevation 4")?, scene)?
+    assert compat_failure(decode_step("prop id:card role link")?, scene)
+        == "`role` is `button`"
+    assert compat_failure(decode_step("prop id:card nope value")?, scene)
+        == "no prop `nope`"
+    assert compat_failure(decode_step("prop id:missing role button")?, scene) == "no such view"
+    assert compat_failure(decode_step("noprop id:card role")?, scene)
+        == "`role` is `button`"
+    check_step(decode_step("noprop id:plain role")?, scene)?
+    check_step(decode_step("noprop id:plain accessibilityState")?, scene)?
+    check_step(decode_step("noprop id:plain accessibilityLabel")?, scene)?
+    check_step(decode_step("noprop id:plain accessibilityDescription")?, scene)?
+    check_step(decode_step("noprop id:plain accessible")?, scene)?
+    check_step(decode_step("prop id:plain role none")?, scene)?
+    check_step(decode_step("noprop id:plain hitSlop")?, scene)?
+    assert compat_failure(decode_step("noprop id:photo resizeMode")?, scene)
+        == "`resizeMode` is `contain`"
+    check_step(decode_step("prop id:photo blurRadius 0")?, scene)?
+    check_step(decode_step("prop id:photo-default resizeMode cover")?, scene)?
+    check_step(decode_step("noprop id:photo-default resizeMode")?, scene)?
+    check_step(decode_step("prop id:list-default scrollable true")?, scene)?
+    check_step(decode_step("noprop id:list-default scrollable")?, scene)?
+    check_step(decode_step("noprop id:field readonly")?, scene)?
+    assert compat_failure(decode_step("noprop id:list scrollable")?, scene)
+        == "`scrollable` is `false`"
+    check_step(decode_step("prop id:list horizontal false")?, scene)?
+    check_step(decode_step("prop id:field placeholder Name")?, scene)?
+    check_step(decode_step("prop id:field ios.textContentType email")?, scene)?
+    check_step(decode_step("prop id:field autoComplete email")?, scene)?
+    check_step(decode_step("prop id:field maxLength 4")?, scene)?
+    assert compat_failure(decode_step("noprop id:field maxLength")?, scene)
+        == "`maxLength` is `4`"
+    check_step(decode_step("noprop id:field submitBehavior")?, scene)?
+    assert compat_failure(decode_step("prop id:card textContentType email")?, scene)
+        == "no prop `autoComplete`"
+}
+
+test "listens maps event aliases and component handlers like the Rust driver" {
+    let tree = bsh.render.Tree.new()
+    let card = compat_add_view(mut tree, 1u32, "card", "Card label", 0.0, 0.0, 40.0, 30.0)
+    tree.nodes[card.to_u64()].on_press = true
+    let other = compat_add_view(mut tree, card, "other", "Other", 0.0, 0.0, 20.0, 10.0)
+    let host = CompatHost.new()
+    let host = host.set_event(other, "onPressDown")
+    let host = host.set_event(card, "onCancel")
+    let host = host.set_event(card, "onBackPress")
+    let scene = CompatScene.with_host(move tree, move host)
+
+    check_step(decode_step("listens id:card onPress")?, scene)?
+    check_step(decode_step("listens id:card onCancel")?, scene)?
+    check_step(decode_step("listens id:card onOpenChange")?, scene)?
+    check_step(decode_step("listens id:card onRequestClose")?, scene)?
+    check_step(decode_step("listens id:card onBackPress")?, scene)?
+    check_step(decode_step("listens id:card onBackRequest")?, scene)?
+    assert compat_failure(decode_step("listens id:card onPressUp")?, scene)
+        == "`onPressUp` not reported"
+    assert compat_failure(decode_step("listens id:card onOpen")?, scene)
+        == "`onOpen` not reported"
+    check_step(decode_step("listens id:other onPressIn")?, scene)?
+    check_step(decode_step("listens id:other onPressDown")?, scene)?
+    assert compat_failure(decode_step("listens id:other onPress")?, scene)
+        == "`onPress` not reported"
+    assert compat_failure(decode_step("listens id:other onPressUp")?, scene)
+        == "`onPressUp` not reported"
+    // Component aliases are accepted and decoded to their EventKind.
+    assert script_event_kinds("onOpen") == ["Show"]
+    assert script_event_kinds("onDismiss") == ["Dismiss"]
+    assert script_event_kinds("onClose") == ["Dismiss"]
+    assert script_event_kinds("onCancel") == ["RequestClose", "Cancel"]
+    assert script_event_kinds("onPressIn") == ["PressDown"]
+    assert script_event_kinds("onPressDown") == ["PressDown"]
+    assert script_event_kinds("onPressUp") == ["PressUp"]
+    assert script_event_kinds("onPressOut") == ["PressUp"]
+    assert script_event_kinds("onChange") == ["ChangeText"]
+    assert script_event_kinds("onChangeText") == ["ChangeText"]
+    assert script_event_kinds("onBackRequest") == ["BackRequest"]
+    assert script_event_kinds("onBackPress") == ["BackRequest"]
+    assert compat_decode_failure("listens id:card onBogus").contains("`onBogus` is no event")
+}
+
+test "selectors extend existing selector forms with parent below scroll and span" {
+    let tree = bsh.render.Tree.new()
+    let scroll = compat_add_node(mut tree, 1u32, .Scroll)
+    tree.nodes[scroll.to_u64()].test_id = "list"
+    compat_set_frame(mut tree, scroll, 0.0, 0.0, 200.0, 120.0)
+    let _ = compat_add_view(mut tree, scroll, "before", "Before", 0.0, 0.0, 200.0, 5.0)
+    let row = compat_add_view(mut tree, scroll, "row", "Row label", 0.0, 10.0, 200.0, 40.0)
+    let _ = compat_add_text(mut tree, row, "row-text", "Row 7", 4.0, 0.0, 80.0, 20.0)
+    let _ = compat_add_text(mut tree, scroll, "after", "After", 0.0, 60.0, 80.0, 20.0)
+    let scene = CompatScene.new(move tree)
+
+    check_step(decode_step("frame scroll:text:\"Row 7\" 0 0 200 120")?, scene)?
+    check_step(decode_step("frame parent:text:\"Row 7\" 0 10 200 40")?, scene)?
+    check_step(decode_step("frame below:id:row 0 0 200 5")?, scene)?
+    check_step(decode_step("frame parent:below:id:row 0 0 200 120")?, scene)?
+    check_step(decode_step("style parent:text:\"Row 7\" backgroundColor #00000000")?, scene)?
+    check_step(decode_step("style text:\"Row 7\" color #000000ff")?, scene)?
+    assert compat_failure(decode_step("frame parent:nope 0 0 1 1")?, scene) == "no such view"
+}
+
+test "check_step dispatches assertions and reports non-assertion actions" {
+    let tree = bsh.render.Tree.new()
+    let _ = compat_add_view(mut tree, 1u32, "card", "Card", 0.0, 0.0, 10.0, 10.0)
+    let scene = CompatScene.new(move tree)
+    assert is_assertion_step(decode_step("style id:card opacity 1")?)
+    assert is_assertion_step(decode_step("absent Gone")?)
+    assert !is_assertion_step(decode_step("tap id:card")?)
+    assert compat_failure(decode_step("tap id:card")?, scene)
+        .contains("driven by the compatibility driver")
+    check_step(decode_step("style id:card opacity 1")?, scene)?
+}
+
+test "wait and tolerance constants match the Rust fixture driver" {
+    assert COMPAT_EXPECT_WAIT_MS == 5000u64
+    assert COMPAT_START_WAIT_MS == 30000u64
+    assert COMPAT_TAP_WAIT_MS == 1000u64
+    assert COMPAT_QUIET_MS == 300u64
+    assert COMPAT_FRAME_MS == 16u64
+    assert COMPAT_FRAME_TOLERANCE == 0.5
+}
+
+test "formatting matches stable text vocabulary" {
+    assert format_number(8.0) == "8"
+    assert format_number(0.5) == "0.5"
+    assert format_number(-3.0) == "-3"
+    assert format_number(-0.0) == "0"
+    assert format_number(1.0 / 3.0) == "0.333"
+    assert format_number(0.1) == "0.1"
+    let c = bsh.color.rgba(0xff001080).to_hsla()
+    assert format_color(c) == "#ff001080"
+    assert format_color(bsh.color.rgb(0x336699).to_hsla()) == "#336699ff"
+    assert key_name("ios.keyboardAppearance") == "keyboardAppearance"
+    assert key_name("android.textContentType") == "autoComplete"
+    assert key_name("experimental_backgroundImage") == "backgroundImage"
+    assert key_name("windows.backdrop") == "windows.backdrop"
+}
+
+test "actual renderer commits feed every assertion over the tree" {
+    let tree = bsh.render.Tree.new()
+    let viewport = bsh.geometry.size(200.0, 100.0)
+    let view_style = bsh.render.Style {}
+    view_style.set("width", .Number(120.0))?
+    view_style.set("height", .Number(40.0))?
+    view_style.set("backgroundColor", .Text("#336699ff"))?
+    view_style.set("opacity", .Number(0.5))?
+    view_style.set("borderRadius", .Number(8.0))?
+    let text_style = bsh.render.Style {}
+    text_style.set("color", .Text("#ff0000ff"))?
+    text_style.set("fontSize", .Number(16.0))?
+    let ops: [bsh.render.Op] = [
+        .Create(2u32, .View),
+        .Style(2u32, move view_style),
+        .TestId(2u32, "card"),
+        .Label(2u32, "Card label"),
+        .Press(2u32, true),
+        .Create(4u32, .Text),
+        .Style(4u32, move text_style),
+        .Text(4u32, "  Hello  "),
+        .Insert(2u32, 4u32, 0u32),
+        .Insert(1u32, 2u32, 0u32),
+    ]
+    let batch = tree.commit(ops, viewport)?
+    assert batch.items.len() > 0u64
+    let scene = CompatScene.new(move tree)
+    check_step(decode_step("expect Hello")?, scene)?
+    check_step(decode_step("absent Missing")?, scene)?
+    check_step(decode_step("frame id:card 0 0 120 40")?, scene)?
+    check_step(decode_step("style id:card backgroundColor #336699ff")?, scene)?
+    check_step(decode_step("style id:card opacity 0.5")?, scene)?
+    check_step(decode_step("style id:card borderRadius 8")?, scene)?
+    check_step(decode_step("prop id:card testID card")?, scene)?
+    check_step(decode_step("prop id:card accessibilityLabel Card label")?, scene)?
+    check_step(decode_step("listens id:card onPress")?, scene)?
+    check_step(decode_step("style text:Hello color #ff0000ff")?, scene)?
+    check_step(decode_step("style text:Hello fontSize 16")?, scene)?
+    assert compat_failure(decode_step("style id:card opacity 1")?, scene)
+        == "`opacity` is `0.5`"
+    assert compat_failure(decode_step("nostyle id:card backgroundColor")?, scene)
+        == "`backgroundColor` is `#336699ff`"
+}
