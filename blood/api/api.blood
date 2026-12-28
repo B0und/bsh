@@ -1,0 +1,353 @@
+namespace bsh.api
+
+/// How the JSX compiler lowers a primitive element export's tag.
+@derive(Copy, Eq)
+pub enum PrimitiveKind {
+    /// A host element made in place with `nsh:rt`'s `element(tag)`.
+    Host,
+    /// The renderer's list (`nsh:rt`'s `list`), whose host tag is `list`.
+    List,
+    /// A component call rendering the host tag.
+    Component,
+}
+
+/// How the JS module exposes an export.
+@derive(Copy, Eq)
+pub enum ExportKind {
+    /// An `Export::Function` (a native function with its JS `.length`).
+    Function,
+    /// An `Export::Value` (a value made when the module loads).
+    Value,
+}
+
+/// The operating systems named by the reference runtime's `Os`.
+@derive(Copy, Eq)
+pub enum Platform {
+    Ios,
+    Android,
+    MacOs,
+    Windows,
+    Linux,
+    Web,
+}
+
+/// The platforms an export is available on.
+@derive(Copy, Eq)
+pub struct Platforms {
+    pub ios: bool,
+    pub android: bool,
+    pub macos: bool,
+    pub windows: bool,
+    pub linux: bool,
+    pub web: bool,
+}
+
+/// Every platform the reference runtime supports.
+pub const ALL_PLATFORMS: Platforms = Platforms {
+    ios: true,
+    android: true,
+    macos: true,
+    windows: true,
+    linux: true,
+    web: true,
+}
+
+/// A primitive element export, its compiler tag mapping and declaration.
+@derive(Eq)
+pub struct Primitive {
+    /// The module JS imports it from (`nsh`, `nsh/base`, `nsh/mobile`).
+    pub module: str,
+    /// The exported binding name.
+    pub export: str,
+    /// The host element tag its tag compiles to (or renders as).
+    pub tag: str,
+    /// How the compiler lowers its JSX tag.
+    pub kind: PrimitiveKind,
+    /// How the module exports it at run time.
+    pub export_kind: ExportKind,
+    /// The JS function length of the export.
+    pub arity: u64,
+    /// Where the export is available.
+    pub platforms: Platforms,
+    /// The reference declaration type or signatures (overloads joined by `\n`).
+    pub signature: str,
+}
+
+/// An `nsh:rt` export: what compiled JSX calls.
+@derive(Eq)
+pub struct RtExport {
+    /// The export name.
+    pub name: str,
+    /// How the module exports it.
+    pub kind: ExportKind,
+    /// The JS function length (`Export::Function`'s second argument).
+    pub arity: u64,
+    /// Where the export is available.
+    pub platforms: Platforms,
+    /// The canonical call signature: parameters (optional `?`, variadic `...`)
+    /// and its result. Runtime value categories are `Node` (host node),
+    /// `Child` (renderable child), `Props`, `SpreadSource`, `Component`,
+    /// `EachHandle`, `Template`, `TemplateDesc` and `ListProps`.
+    pub signature: str,
+}
+
+/// A registry invariant violation found by [`validate`].
+@derive(Eq)
+pub enum RegistryError {
+    DuplicatePrimitive { module: str, export: str },
+    DuplicateTag { tag: str },
+    DuplicateRtExport { name: str },
+    EmptyField { entry: str, field: str },
+    UnavailablePlatforms { entry: str },
+    ZeroArity { entry: str },
+}
+
+/// Parses an `Os::name()` platform name (`ios`, `android`, `macos`, `windows`,
+/// `linux`, `web`); unknown names are `.None`.
+pub fn Platform.from_name(name: str) -> Option<Platform> {
+    match name {
+        "ios" => .Some(.Ios),
+        "android" => .Some(.Android),
+        "macos" => .Some(.MacOs),
+        "windows" => .Some(.Windows),
+        "linux" => .Some(.Linux),
+        "web" => .Some(.Web),
+        _ => .None,
+    }
+}
+
+/// Whether `platforms` includes `platform`.
+pub fn supports(platforms: Platforms, platform: Platform) -> bool {
+    match platform {
+        .Ios => platforms.ios,
+        .Android => platforms.android,
+        .MacOs => platforms.macos,
+        .Windows => platforms.windows,
+        .Linux => platforms.linux,
+        .Web => platforms.web,
+    }
+}
+
+/// The primitive exported as `module`'s `export`, if any.
+pub fn find_primitive(module: str, export: str) -> Option<Primitive> {
+    for p in PRIMITIVES {
+        if p.module == module && p.export == export {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+/// The primitive whose compiler tag is `tag`, if any.
+pub fn find_primitive_by_tag(tag: str) -> Option<Primitive> {
+    for p in PRIMITIVES {
+        if p.tag == tag {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+/// The `nsh:rt` export named `name`, if any.
+pub fn find_rt_export(name: str) -> Option<RtExport> {
+    for r in RT_EXPORTS {
+        if r.name == name {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+/// Checks no primitive or `nsh:rt` key is declared twice, no host tag has two
+/// homes, and every entry has its fields, platform and positive arity.
+pub fn validate(primitives: [Primitive], rt_exports: [RtExport]) -> Option<RegistryError> {
+    for i in 0..primitives.len() {
+        let p = primitives[i]
+        let name = if p.export.len() > 0 { p.export.clone() } else { "primitive" }
+        if p.module.len() == 0 {
+            return .Some(.EmptyField { entry: name, field: "module" })
+        }
+        if p.export.len() == 0 {
+            return .Some(.EmptyField { entry: name, field: "export" })
+        }
+        if p.tag.len() == 0 {
+            return .Some(.EmptyField { entry: name, field: "tag" })
+        }
+        if p.signature.len() == 0 {
+            return .Some(.EmptyField { entry: name, field: "signature" })
+        }
+        if p.arity == 0 {
+            return .Some(.ZeroArity { entry: p.export.clone() })
+        }
+        if !has_platform(p.platforms) {
+            return .Some(.UnavailablePlatforms { entry: p.export.clone() })
+        }
+        for j in i + 1..primitives.len() {
+            let q = primitives[j]
+            if p.module == q.module && p.export == q.export {
+                return .Some(.DuplicatePrimitive {
+                    module: p.module.clone(),
+                    export: p.export.clone(),
+                })
+            }
+            if p.tag == q.tag {
+                return .Some(.DuplicateTag { tag: p.tag.clone() })
+            }
+        }
+    }
+    for i in 0..rt_exports.len() {
+        let r = rt_exports[i]
+        let name = if r.name.len() > 0 { r.name.clone() } else { "rt" }
+        if r.name.len() == 0 {
+            return .Some(.EmptyField { entry: name, field: "name" })
+        }
+        if r.signature.len() == 0 {
+            return .Some(.EmptyField { entry: name, field: "signature" })
+        }
+        if r.arity == 0 {
+            return .Some(.ZeroArity { entry: r.name.clone() })
+        }
+        if !has_platform(r.platforms) {
+            return .Some(.UnavailablePlatforms { entry: r.name.clone() })
+        }
+        for j in i + 1..rt_exports.len() {
+            if r.name == rt_exports[j].name {
+                return .Some(.DuplicateRtExport { name: r.name.clone() })
+            }
+        }
+    }
+    .None
+}
+
+/// The deterministic canonical manifest of the registry (sorted by key, with
+/// quoted signatures and a trailing newline).
+pub fn manifest() -> str {
+    let out = "bsh.api/1\nreference "
+    out.push(REFERENCE_REVISION)
+    out.push_byte('\n')
+    for p in PRIMITIVES {
+        out.push("primitive ")
+        out.push(p.module)
+        out.push_byte(' ')
+        out.push(p.export)
+        out.push(" tag=")
+        out.push(p.tag)
+        out.push(" kind=")
+        out.push(primitive_kind_name(p.kind))
+        out.push(" export=")
+        out.push(export_kind_name(p.export_kind))
+        out.push(" arity=")
+        out.push_u64(p.arity)
+        out.push(" platforms=")
+        out.push(platforms_label(p.platforms))
+        out.push(" signature=")
+        out.push(quote(p.signature))
+        out.push_byte('\n')
+    }
+    for r in RT_EXPORTS {
+        out.push("rt ")
+        out.push(r.name)
+        out.push(" kind=")
+        out.push(export_kind_name(r.kind))
+        out.push(" arity=")
+        out.push_u64(r.arity)
+        out.push(" platforms=")
+        out.push(platforms_label(r.platforms))
+        out.push(" signature=")
+        out.push(quote(r.signature))
+        out.push_byte('\n')
+    }
+    out
+}
+
+priv fn has_platform(platforms: Platforms) -> bool {
+    platforms.ios || platforms.android || platforms.macos || platforms.windows
+        || platforms.linux || platforms.web
+}
+
+priv fn primitive_kind_name(kind: PrimitiveKind) -> str {
+    match kind {
+        .Host => "host",
+        .List => "list",
+        .Component => "component",
+    }
+}
+
+priv fn export_kind_name(kind: ExportKind) -> str {
+    match kind {
+        .Function => "function",
+        .Value => "value",
+    }
+}
+
+priv fn platforms_label(platforms: Platforms) -> str {
+    if platforms.ios && platforms.android && platforms.macos && platforms.windows
+        && platforms.linux && platforms.web {
+        return "all"
+    }
+    let out = ""
+    let sep = false
+    if platforms.ios {
+        if sep { out.push_byte(',') }
+        out.push("ios")
+        sep = true
+    }
+    if platforms.android {
+        if sep { out.push_byte(',') }
+        out.push("android")
+        sep = true
+    }
+    if platforms.macos {
+        if sep { out.push_byte(',') }
+        out.push("macos")
+        sep = true
+    }
+    if platforms.windows {
+        if sep { out.push_byte(',') }
+        out.push("windows")
+        sep = true
+    }
+    if platforms.linux {
+        if sep { out.push_byte(',') }
+        out.push("linux")
+        sep = true
+    }
+    if platforms.web {
+        if sep { out.push_byte(',') }
+        out.push("web")
+        sep = true
+    }
+    if out.len() == 0 {
+        out.push("none")
+    }
+    out
+}
+
+priv fn quote(value: str) -> str {
+    let out = ""
+    out.push_byte('"')
+    for c in value.chars() {
+        if c == '\\' {
+            out.push_byte('\\')
+            out.push_byte('\\')
+        } else if c == '"' {
+            out.push_byte('\\')
+            out.push_byte('"')
+        } else if c == '\n' {
+            out.push_byte('\\')
+            out.push_byte('n')
+        } else if c == '\r' {
+            out.push_byte('\\')
+            out.push_byte('r')
+        } else if c == '\t' {
+            out.push_byte('\\')
+            out.push_byte('t')
+        } else if c < 128 {
+            out.push_byte(c.to_u8())
+        } else {
+            std.text.push_char(mut out, c)
+        }
+    }
+    out.push_byte('"')
+    out
+}
