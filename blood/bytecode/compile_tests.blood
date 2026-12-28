@@ -1,0 +1,54 @@
+namespace bsh.bytecode
+
+test "compilation does not evaluate app code or link exports" {
+    provide { Native } {
+        let src = "import { later } from 'nsh/base'; throw Error('never execute'); later()"
+        let bytes = compile(src, .Nothing)?
+        assert matches_build(src, .Nothing, BYTECODE_VERSION, bytes.view_of())?
+        assert !matches_build(src, .Nothing, "other-revision", bytes.view_of())?
+        assert !matches_build(src, .Nothing, BYTECODE_VERSION, bytes[0..bytes.len() - 1])?
+        bytes[0] = 0
+        assert !matches_build(src, .Nothing, BYTECODE_VERSION, bytes.view_of())?
+        let changed = compile(src, .Nothing)?
+        changed[6] = changed[6] ^ 1u8
+        assert !matches_build(src, .Nothing, BYTECODE_VERSION, changed.view_of())?
+    }
+}
+
+test "syntax and unsupported imports fail before writing" {
+    provide { Native } {
+        for src in ["import './unknown.js'", "import 'nsh/unknown'", "export const x ="] {
+            let message = try {
+                let _ = compile(src, .All)?
+                ""
+            } catch {
+                BytecodeError { message } => message,
+            }
+            assert message.len() > 0
+        }
+    }
+}
+
+test "strip retains dynamic import filenames and otherwise drops debug metadata" {
+    provide { Native } {
+        let src = "export function f(x) { return x * 2 }"
+        let full = compile(src, .Nothing)?
+        let lines = compile(src, .Source)?
+        let release = compile(src, .All)?
+        assert full.len() > lines.len()
+        assert lines.len() > release.len()
+        let split = "export const load = () => import /* chunk */ // next\n\u{feff}('./chunk.js')"
+        let lazy = compile(split, .All)?
+        assert matches_build(split, .Source, BYTECODE_VERSION, lazy.view_of())?
+    }
+}
+
+test "compile the unchanged counter through esbuild, JSX lowering and QuickJS" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, bsh.compiler.Parser, Native } {
+        let tool = if std.os.windows() { "esbuild.exe" } else { "esbuild" }
+        let src = bsh.compiler.bundle("compiler/.nsh/$tool", "../examples/counter/App.tsx")?
+        let bytes = compile(src, .All)?
+        assert bytes.len() > 0
+        assert matches_build(src, .All, BYTECODE_VERSION, bytes.view_of())?
+    }
+}

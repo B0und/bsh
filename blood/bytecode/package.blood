@@ -1,0 +1,14 @@
+Package {
+    name: "bsh.bytecode"
+    entry: "bsh.bytecode.main"
+    caps: [.Env, .Fs, .Stdio, .Process]
+    test_caps: [.Env, .Fs, .Stdio, .Process]
+    deps: [
+        Dep { name: "bsh.js", allow_ffi: true }
+        Dep { name: "bsh.compiler", caps: [.Process], allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["bsh_bytecode_*"]
+        common: Link { c_sources: ["writer.c"] }
+    }
+}

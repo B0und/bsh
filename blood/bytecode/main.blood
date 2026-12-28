@@ -1,0 +1,50 @@
+namespace bsh.bytecode
+
+@derive(cli.Command)
+@cli.Command(name: "bsh-bytecode", about: "Compile a bundled Native Shell ES module")
+priv struct Args {
+    @cli.Command(positional: true, value_name: "BUNDLE.JS")
+    input: str
+    @cli.Command(short: "o", value_name: "FILE")
+    output: str
+    @cli.Command(help: "Strip source and debug info, keeping filenames needed by dynamic imports")
+    release: bool = false
+    @cli.Command(value_name: "VERSION", help: "Check an existing output against the given bytecode version and a fresh build")
+    verify: Option<str>
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, Native } {
+        let args: Args = try {
+            cli.try_parse_env_as<Args>("bsh-bytecode", "")?
+        } catch {
+            usage => return cli.report(usage),
+        }
+        try {
+            let src = std.sys.Fs.read_text(args.input)?
+            let strip: Strip = if args.release { .All } else { .Nothing }
+            if args.verify is .Some(version) {
+                let found = std.sys.Fs.read(args.output)?
+                if matches_build(src, strip, version, found.view_of())? { return 0u8 }
+                std.sys.Stdio.eprintln("bytecode mismatch, expected $BYTECODE_VERSION and an identical build")
+                return 1u8
+            }
+            let bytes = compile(src, strip)?
+            std.sys.Fs.write_atomic(args.output, bytes.view_of())?
+            0u8
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("$path: $kind")
+                1u8
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("source is not valid UTF-8")
+                1u8
+            },
+            BytecodeError { message } => {
+                std.sys.Stdio.eprintln(message)
+                1u8
+            },
+        }
+    }
+}

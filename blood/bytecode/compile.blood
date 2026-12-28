@@ -1,0 +1,74 @@
+/// Compile the already bundled ES module, without evaluating it.
+namespace bsh.bytecode
+
+@derive(Copy)
+@repr(transparent)
+struct Writer { priv address: u64 }
+
+pub extern service Native {
+    fn open(src: [u8], source: u32, debug: u32, mut error: [u8]) -> Option<Writer> = "bsh_bytecode_compile"
+    fn size(writer: Writer) -> u64 = "bsh_bytecode_size"
+    fn copy(writer: Writer, mut out: [u8]) = "bsh_bytecode_copy"
+    fn close(writer: Writer) = "bsh_bytecode_close"
+}
+
+pub struct BytecodeError { message: str }
+
+@derive(Copy, Eq)
+pub enum Strip { Nothing, Source, All }
+
+// QuickJS uses the caller's debug filename to resolve dynamic imports.
+// Like the Rust writer, err on the side of retaining it even in a comment.
+priv fn dynamic_import(src: str) -> bool {
+    let at = 0u64
+    while at < src.len() {
+        let offset = src[at..].find("import") ?? src.len()
+        if offset == src.len() { return false }
+        at += offset + 6
+        let rest = src[at..].trim_start()
+        while rest.len() > 0 {
+            if rest.starts_with("/*") {
+                let end = rest[2..].find("*/") ?? rest.len()
+                if end == rest.len() { return false }
+                rest = rest[end + 4..].trim_start()
+            } else if rest.starts_with("//") {
+                let end = rest.len()
+                for term in ["\n", "\r", "\u{2028}", "\u{2029}"] {
+                    let i = rest.find(term) ?? end
+                    if i < end { end = i }
+                }
+                rest = rest[end..].trim_start()
+            } else if rest.starts_with("\u{feff}") {
+                rest = rest[3..].trim_start()
+            } else {
+                if rest.starts_with("(") { return true }
+                break
+            }
+        }
+    }
+    false
+}
+
+pub fn compile(src: str, strip: Strip) -> Vec<u8> needs { Native } fails { BytecodeError } {
+    let error: [u8; 512] = [0; 512]
+    let source = if strip == .Nothing { 0u32 } else { 1u32 }
+    let debug = if strip == .All && !dynamic_import(src) { 1u32 } else { 0u32 }
+    let .Some(writer) = Native.open(src, source, debug, mut error) else {
+        let n = 0u64
+        while n < 512 && error[n] != 0 { n += 1 }
+        let message = if n == 0 { "cannot compile module" } else { std.text.from_utf8_lossy(error[0..n]) }
+        fail BytecodeError { message }
+    }
+    defer Native.close(writer)
+    let out = Vec.filled<u8>(Native.size(writer), 0)
+    Native.copy(writer, mut out)
+    out
+}
+
+/// Compare an artifact with a rebuild. Never deserialize caller-supplied bytes.
+/// Matching a build does not authenticate its source or authorize execution.
+pub fn matches_build(src: str, strip: Strip, version: str, bytes: [u8]) -> bool needs { Native } fails { BytecodeError } {
+    if version != BYTECODE_VERSION { return false }
+    let expected = compile(src, strip)?
+    std.bytes.eq(expected.view_of(), bytes)
+}
