@@ -1,0 +1,460 @@
+/// WASM export boundary for one browser rendering surface.
+///
+/// All rendering state (the validated `bsh.render.Tree`, viewport, pending
+/// typed operations, class table and output buffers) lives in a `Session`
+/// held by a `std.hot` box. JavaScript receives an opaque 64-bit handle and
+/// calls typed, validating exports; no browser value handles are needed.
+namespace bsh.web
+
+pub struct Session {
+    priv tree: bsh.render.Tree
+    priv viewport: bsh.geometry.Size
+    priv pending: Vec<bsh.render.Op>
+    priv classes: ClassTable
+    priv batch_out: str
+    priv event_out: str
+    priv error: str
+}
+
+pub fn Session.new(viewport: bsh.geometry.Size) -> Session {
+    Session {
+        tree: bsh.render.Tree.new()
+        viewport: viewport
+        pending: Vec.new<bsh.render.Op>()
+        classes: ClassTable.new("web")
+        batch_out: ""
+        event_out: ""
+        error: ""
+    }
+}
+
+fn decode_text(bytes: [u8]) -> Option<str> {
+    match try { std.text.from_utf8_slice(bytes)? } {
+        .Ok(text) => .Some(text)
+        .Err(_) => .None
+    }
+}
+
+fn kind_from_name(name: str) -> Option<bsh.render.Kind> {
+    match name {
+        "view" => .Some(.View)
+        "text" => .Some(.Text)
+        "scroll" => .Some(.Scroll)
+        "input" => .Some(.Input)
+        "image" => .Some(.Image)
+        "overlay" => .Some(.Overlay)
+        "canvas" => .Some(.Canvas)
+        "list" => .Some(.List)
+        _ => .None
+    }
+}
+
+fn pointer_from_name(name: str) -> Option<bsh.render.PointerEvents> {
+    match name {
+        "auto" => .Some(.Auto)
+        "none" => .Some(.None)
+        "box-only" => .Some(.BoxOnly)
+        "box-none" => .Some(.BoxNone)
+        _ => .None
+    }
+}
+
+priv fn Session.clear_error(mut s: Session) {
+    s.error = ""
+}
+
+priv fn Session.fail(mut s: Session, code: u32, message: str) -> u32 {
+    s.error = message.clone()
+    s.event_out = ""
+    code
+}
+
+pub fn Session.create(mut s: Session, id: u32, kind_name: str) -> u32 {
+    let kind = match kind_from_name(kind_name) {
+        .Some(k) => k
+        .None => return s.fail(STATUS_INVALID_INPUT, "unknown node kind '$kind_name'")
+    }
+    s.pending.push(.Create(id, kind))
+    s.clear_error()
+    STATUS_OK
+}
+
+pub fn Session.style(mut s: Session, id: u32, data: [u8]) -> u32 {
+    let decoded = try decode_style_packet(data)
+    match decoded {
+        .Err(err) => return s.fail(STATUS_STYLE_ERROR, err.message)
+        .Ok(style) => {
+            s.pending.push(.Style(id, move style))
+            s.clear_error()
+            STATUS_OK
+        }
+    }
+}
+
+pub fn Session.text(mut s: Session, id: u32, content: str) -> u32 {
+    s.pending.push(.Text(id, content.clone()))
+    s.clear_error()
+    STATUS_OK
+}
+
+pub fn Session.press(mut s: Session, id: u32, enabled: bool) -> u32 {
+    s.pending.push(.Press(id, enabled))
+    s.clear_error()
+    STATUS_OK
+}
+
+pub fn Session.test_id(mut s: Session, id: u32, test_id: str) -> u32 {
+    s.pending.push(.TestId(id, test_id.clone()))
+    s.clear_error()
+    STATUS_OK
+}
+
+pub fn Session.label(mut s: Session, id: u32, label: str) -> u32 {
+    s.pending.push(.Label(id, label.clone()))
+    s.clear_error()
+    STATUS_OK
+}
+
+pub fn Session.max_lines(mut s: Session, id: u32, max_lines: u32) -> u32 {
+    s.pending.push(.MaxLines(id, max_lines))
+    s.clear_error()
+    STATUS_OK
+}
+
+pub fn Session.pointer(mut s: Session, id: u32, pointer_name: str) -> u32 {
+    let pointer = match pointer_from_name(pointer_name) {
+        .Some(p) => p
+        .None => return s.fail(STATUS_INVALID_INPUT, "unknown pointerEvents '$pointer_name'")
+    }
+    s.pending.push(.Pointer(id, pointer))
+    s.clear_error()
+    STATUS_OK
+}
+
+pub fn Session.insert(mut s: Session, parent: u32, child: u32, before: u32) -> u32 {
+    s.pending.push(.Insert(parent, child, before))
+    s.clear_error()
+    STATUS_OK
+}
+
+pub fn Session.remove(mut s: Session, parent: u32, child: u32) -> u32 {
+    s.pending.push(.Remove(parent, child))
+    s.clear_error()
+    STATUS_OK
+}
+
+pub fn Session.delete(mut s: Session, id: u32) -> u32 {
+    s.pending.push(.Delete(id))
+    s.clear_error()
+    STATUS_OK
+}
+
+pub fn Session.discard(mut s: Session) -> u32 {
+    s.pending = Vec.new<bsh.render.Op>()
+    s.clear_error()
+    STATUS_OK
+}
+
+pub fn Session.commit(mut s: Session) -> u32 {
+    let ops = std.mem.replace<Vec<bsh.render.Op>>(mut s.pending, Vec.new<bsh.render.Op>())
+    let viewport = s.viewport
+    let outcome = try s.tree.commit(ops.view_of(), viewport)
+    match outcome {
+        .Err(err) => {
+            s.batch_out = ""
+            s.error = move err.message
+            STATUS_RENDER_ERROR
+        }
+        .Ok(batch) => {
+            let json = serialize_batch(mut s.classes, move batch)
+            s.batch_out = move json
+            s.clear_error()
+            STATUS_OK
+        }
+    }
+}
+
+pub fn Session.resize(mut s: Session, width: f32, height: f32) -> u32 {
+    if !std.f32.is_finite(width) || !std.f32.is_finite(height)
+        || width < 0.0 || height < 0.0
+    {
+        return s.fail(STATUS_INVALID_INPUT, "viewport size must be finite and non-negative")
+    }
+    s.viewport = bsh.geometry.size(width, height)
+    s.commit()
+}
+
+pub fn Session.press_event(mut s: Session, id: u32) -> u32 {
+    if id == 0u32 || id == 1u32 {
+        return s.fail(STATUS_NOT_PRESSABLE, "node $id is not a pressable view")
+    }
+    let idx = id.to_u64()
+    if idx >= s.tree.nodes.len() || !s.tree.nodes[idx].live {
+        return s.fail(STATUS_INVALID_INPUT, "unknown node $id")
+    }
+    let node = s.tree.nodes[idx]
+    if !node.on_press || node.parent == 0u32 {
+        return s.fail(STATUS_NOT_PRESSABLE, "node $id does not accept presses")
+    }
+    let event = "{\"type\":\"press\",\"id\":"
+    json_push_u32(mut event, id)
+    event.push_byte(125u8)
+    s.event_out = move event
+    s.clear_error()
+    STATUS_OK
+}
+
+priv fn write_text(text: str, mut out: [u8]) -> u32 {
+    let n = std.num.min(text.len(), out.len())
+    let i = 0u64
+    while i < n {
+        out[i] = text.byte(i)
+        i += 1u64
+    }
+    n.to_u32()
+}
+
+// --- WASM exports -----------------------------------------------------------
+
+@export("bsh_web_protocol_version")
+pub fn exported_protocol_version() -> u32 {
+    PROTOCOL_VERSION
+}
+
+@export("bsh_web_open")
+pub fn exported_open(width: f32, height: f32) -> u64 {
+    if !std.f32.is_finite(width) || !std.f32.is_finite(height)
+        || width < 0.0 || height < 0.0
+    {
+        return 0u64
+    }
+    let session = Session.new(bsh.geometry.size(width, height))
+    match std.hot.try_box_new<Session>(move session) {
+        .Ok(handle) => handle
+        .Err(_) => 0u64
+    }
+}
+
+@export("bsh_web_close")
+pub fn exported_close(session: u64) -> u32 {
+    if session == 0u64 {
+        return STATUS_INVALID_SESSION
+    }
+    if std.hot.try_box_drop<Session>(session) {
+        STATUS_OK
+    } else {
+        STATUS_INVALID_SESSION
+    }
+}
+
+@export("bsh_web_resize")
+pub fn exported_resize(session: u64, width: f32, height: f32) -> u32 {
+    match std.hot.try_with_box_mut<Session, u32>(session, |mut s| s.resize(width, height)) {
+        .Some(code) => code
+        .None => STATUS_INVALID_SESSION
+    }
+}
+
+@export("bsh_web_create")
+pub fn exported_create(session: u64, id: u32, kind: [u8]) -> u32 {
+    let name = match decode_text(kind) {
+        .Some(v) => v
+        .None => return with_error(session, STATUS_INVALID_INPUT, "node kind is not UTF-8")
+    }
+    match std.hot.try_with_box_mut<Session, u32>(session, |mut s| s.create(id, name)) {
+        .Some(code) => code
+        .None => STATUS_INVALID_SESSION
+    }
+}
+
+@export("bsh_web_style")
+pub fn exported_style(session: u64, id: u32, data: [u8]) -> u32 {
+    match std.hot.try_with_box_mut<Session, u32>(session, |mut s| s.style(id, data)) {
+        .Some(code) => code
+        .None => STATUS_INVALID_SESSION
+    }
+}
+
+@export("bsh_web_text")
+pub fn exported_text(session: u64, id: u32, content: [u8]) -> u32 {
+    let text = match decode_text(content) {
+        .Some(v) => v
+        .None => return with_error(session, STATUS_INVALID_INPUT, "text is not UTF-8")
+    }
+    match std.hot.try_with_box_mut<Session, u32>(session, |mut s| s.text(id, text)) {
+        .Some(code) => code
+        .None => STATUS_INVALID_SESSION
+    }
+}
+
+@export("bsh_web_press")
+pub fn exported_press(session: u64, id: u32, enabled: u32) -> u32 {
+    if enabled > 1u32 {
+        return with_error(session, STATUS_INVALID_INPUT, "press enabled must be 0 or 1")
+    }
+    match std.hot.try_with_box_mut<Session, u32>(session, |mut s| s.press(id, enabled == 1u32)) {
+        .Some(code) => code
+        .None => STATUS_INVALID_SESSION
+    }
+}
+
+@export("bsh_web_test_id")
+pub fn exported_test_id(session: u64, id: u32, test_id: [u8]) -> u32 {
+    let text = match decode_text(test_id) {
+        .Some(v) => v
+        .None => return with_error(session, STATUS_INVALID_INPUT, "test id is not UTF-8")
+    }
+    match std.hot.try_with_box_mut<Session, u32>(session, |mut s| s.test_id(id, text)) {
+        .Some(code) => code
+        .None => STATUS_INVALID_SESSION
+    }
+}
+
+@export("bsh_web_label")
+pub fn exported_label(session: u64, id: u32, label: [u8]) -> u32 {
+    let text = match decode_text(label) {
+        .Some(v) => v
+        .None => return with_error(session, STATUS_INVALID_INPUT, "label is not UTF-8")
+    }
+    match std.hot.try_with_box_mut<Session, u32>(session, |mut s| s.label(id, text)) {
+        .Some(code) => code
+        .None => STATUS_INVALID_SESSION
+    }
+}
+
+@export("bsh_web_max_lines")
+pub fn exported_max_lines(session: u64, id: u32, max_lines: u32) -> u32 {
+    match std.hot.try_with_box_mut<Session, u32>(session, |mut s| s.max_lines(id, max_lines)) {
+        .Some(code) => code
+        .None => STATUS_INVALID_SESSION
+    }
+}
+
+@export("bsh_web_pointer")
+pub fn exported_pointer(session: u64, id: u32, pointer: [u8]) -> u32 {
+    let text = match decode_text(pointer) {
+        .Some(v) => v
+        .None => return with_error(session, STATUS_INVALID_INPUT, "pointerEvents is not UTF-8")
+    }
+    match std.hot.try_with_box_mut<Session, u32>(session, |mut s| s.pointer(id, text)) {
+        .Some(code) => code
+        .None => STATUS_INVALID_SESSION
+    }
+}
+
+@export("bsh_web_insert")
+pub fn exported_insert(session: u64, parent: u32, child: u32, before: u32) -> u32 {
+    match std.hot.try_with_box_mut<Session, u32>(
+        session,
+        |mut s| s.insert(parent, child, before),
+    ) {
+        .Some(code) => code
+        .None => STATUS_INVALID_SESSION
+    }
+}
+
+@export("bsh_web_remove")
+pub fn exported_remove(session: u64, parent: u32, child: u32) -> u32 {
+    match std.hot.try_with_box_mut<Session, u32>(session, |mut s| s.remove(parent, child)) {
+        .Some(code) => code
+        .None => STATUS_INVALID_SESSION
+    }
+}
+
+@export("bsh_web_delete")
+pub fn exported_delete(session: u64, id: u32) -> u32 {
+    match std.hot.try_with_box_mut<Session, u32>(session, |mut s| s.delete(id)) {
+        .Some(code) => code
+        .None => STATUS_INVALID_SESSION
+    }
+}
+
+@export("bsh_web_commit")
+pub fn exported_commit(session: u64) -> u32 {
+    match std.hot.try_with_box_mut<Session, u32>(session, |mut s| s.commit()) {
+        .Some(code) => code
+        .None => STATUS_INVALID_SESSION
+    }
+}
+
+@export("bsh_web_discard")
+pub fn exported_discard(session: u64) -> u32 {
+    match std.hot.try_with_box_mut<Session, u32>(session, |mut s| s.discard()) {
+        .Some(code) => code
+        .None => STATUS_INVALID_SESSION
+    }
+}
+
+@export("bsh_web_press_event")
+pub fn exported_press_event(session: u64, id: u32) -> u32 {
+    match std.hot.try_with_box_mut<Session, u32>(session, |mut s| s.press_event(id)) {
+        .Some(code) => code
+        .None => STATUS_INVALID_SESSION
+    }
+}
+
+@export("bsh_web_batch_len")
+pub fn exported_batch_len(session: u64) -> u32 {
+    match std.hot.try_with_box<Session, u32>(session, |s| s.batch_out.len().to_u32()) {
+        .Some(n) => n
+        .None => 0u32
+    }
+}
+
+@export("bsh_web_batch_write")
+pub fn exported_batch_write(session: u64, mut out: [u8]) -> u32 {
+    let text = match std.hot.try_with_box<Session, str>(session, |s| s.batch_out.clone()) {
+        .Some(v) => v
+        .None => return 0u32
+    }
+    write_text(text, mut out)
+}
+
+@export("bsh_web_event_len")
+pub fn exported_event_len(session: u64) -> u32 {
+    match std.hot.try_with_box<Session, u32>(session, |s| s.event_out.len().to_u32()) {
+        .Some(n) => n
+        .None => 0u32
+    }
+}
+
+@export("bsh_web_event_write")
+pub fn exported_event_write(session: u64, mut out: [u8]) -> u32 {
+    let text = match std.hot.try_with_box<Session, str>(session, |s| s.event_out.clone()) {
+        .Some(v) => v
+        .None => return 0u32
+    }
+    write_text(text, mut out)
+}
+
+@export("bsh_web_error_len")
+pub fn exported_error_len(session: u64) -> u32 {
+    match std.hot.try_with_box<Session, u32>(session, |s| s.error.len().to_u32()) {
+        .Some(n) => n
+        .None => 0u32
+    }
+}
+
+@export("bsh_web_error_write")
+pub fn exported_error_write(session: u64, mut out: [u8]) -> u32 {
+    let text = match std.hot.try_with_box<Session, str>(session, |s| s.error.clone()) {
+        .Some(v) => v
+        .None => return 0u32
+    }
+    write_text(text, mut out)
+}
+
+@export("bsh_web_pending_len")
+pub fn exported_pending_len(session: u64) -> u32 {
+    match std.hot.try_with_box<Session, u32>(session, |s| s.pending.len().to_u32()) {
+        .Some(n) => n
+        .None => 0u32
+    }
+}
+
+priv fn with_error(session: u64, code: u32, message: str) -> u32 {
+    match std.hot.try_with_box_mut<Session, u32>(session, |mut s| s.fail(code, message)) {
+        .Some(v) => v
+        .None => STATUS_INVALID_SESSION
+    }
+}

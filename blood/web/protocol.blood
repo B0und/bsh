@@ -1,0 +1,28 @@
+/// Wire constants and typed input limits for the browser rendering boundary.
+namespace bsh.web
+
+/// Version of the `bsh_web_*` ABI and batch JSON encoding.
+pub const PROTOCOL_VERSION: u32 = 1u32
+
+pub const STATUS_OK: u32 = 0u32
+pub const STATUS_INVALID_SESSION: u32 = 1u32
+pub const STATUS_INVALID_INPUT: u32 = 2u32
+pub const STATUS_STYLE_ERROR: u32 = 3u32
+pub const STATUS_RENDER_ERROR: u32 = 4u32
+pub const STATUS_NOT_PRESSABLE: u32 = 5u32
+
+/// Style value type tags in the typed style-property packet.
+pub const STYLE_VALUE_NUMBER: u8 = 0u8
+pub const STYLE_VALUE_TEXT: u8 = 1u8
+pub const STYLE_VALUE_BOOL: u8 = 2u8
+pub const STYLE_VALUE_LIST: u8 = 3u8
+pub const STYLE_VALUE_OBJECT: u8 = 4u8
+pub const STYLE_VALUE_NULL: u8 = 5u8
+
+/// Hard limits checked while decoding untrusted host input.
+pub const MAX_STYLE_ENTRIES: u32 = 1024u32
+pub const MAX_STYLE_KEY_BYTES: u32 = 256u32
+pub const MAX_STYLE_TEXT_BYTES: u32 = 65536u32
+pub const MAX_STYLE_ITEMS: u32 = 1024u32
+pub const MAX_STYLE_DEPTH: u32 = 32u32
+pub const MAX_NODE_ID: u32 = 65536u32

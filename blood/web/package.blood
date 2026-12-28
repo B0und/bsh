@@ -1,0 +1,7 @@
+Package {
+    name: "bsh.web"
+    deps: [Dep { name: "bsh" }]
+    ffi: Ffi {
+        symbols: ["bsh_web_*"]
+    }
+}

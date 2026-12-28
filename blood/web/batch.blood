@@ -1,0 +1,395 @@
+/// Native mount-batch encoder for the browser.
+///
+/// Item names and common field layouts follow `crates/nsh-platform-web/src/encode.rs`
+/// and `web/nsh.js`: `c`, `i`, `r`, `d`, `f`, `s`, `css`, `t`, `e`, `al` and `vp`.
+/// `s`/`t` use the same shared CSS-class protocol (`css` before first use) so no
+/// parallel style naming scheme is introduced.
+namespace bsh.web
+
+pub struct ClassTable {
+    priv by_css: Map<str, str> = Map.new()
+    priv names: Map<str, str> = Map.new()
+    priv id: str
+    priv seq: u32 = 0u32
+}
+
+pub fn ClassTable.new(id: str) -> ClassTable {
+    ClassTable { id: id.clone() }
+}
+
+priv fn push_hex_digit(mut out: str, d: u32) {
+    let digits = "0123456789abcdef"
+    let at = (d & 15u32).to_u64()
+    out.push(digits[at..at + 1u64])
+}
+
+priv fn push_hex8(mut out: str, v: u32) {
+    let shift: u32 = 28u32
+    while true {
+        push_hex_digit(mut out, (v >> shift) & 15u32)
+        if shift == 0u32 {
+            break
+        }
+        shift -= 4u32
+    }
+    // `shift` underflow is refused by the trap checker; this loop ends on zero.
+}
+
+@overflow(wrap)
+pub fn fnv1a32(text: str) -> u32 {
+    let hash = 0x811c9dc5u32
+    let i = 0u64
+    while i < text.len() {
+        hash = (hash ^ text.byte(i).to_u32()) * 0x01000193u32
+        i += 1u64
+    }
+    hash
+}
+
+/// The class name for CSS text: `nsh-` and 8 lowercase hex digits of its FNV-1a
+/// hash, matching `encode.rs`'s shared class naming. A collision gets a suffix.
+fn ClassTable.class_for(mut t: ClassTable, css: str) -> (str, bool) {
+    match t.by_css.get_cloned_str(css) {
+        .Some(name) => return (name, false)
+        .None => {}
+    }
+    let base = "nsh-"
+    push_hex8(mut base, fnv1a32(css))
+    let name = base.clone()
+    while t.names.contains_str(name) {
+        t.seq += 1u32
+        name = base.clone()
+        name.push_byte(45u8)
+        std.text.push_u64(mut name, t.seq.to_u64())
+    }
+    t.by_css.insert(css.clone(), name.clone())
+    t.names.insert(name.clone(), css.clone())
+    (name, true)
+}
+
+pub fn json_push_string(mut out: str, text: str) {
+    out.push_byte(34u8)
+    let start = 0u64
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 34u8 || b == 92u8 || b < 32u8 {
+            if i > start {
+                out.push(text[start..i])
+            }
+            if b == 34u8 {
+                out.push("\\\"")
+            } else if b == 92u8 {
+                out.push("\\\\")
+            } else if b == 10u8 {
+                out.push("\\n")
+            } else if b == 13u8 {
+                out.push("\\r")
+            } else if b == 9u8 {
+                out.push("\\t")
+            } else {
+                out.push("\\u00")
+                push_hex_digit(mut out, (b >> 4u8).to_u32())
+                push_hex_digit(mut out, (b & 15u8).to_u32())
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < text.len() {
+        out.push(text[start..text.len()])
+    }
+    out.push_byte(34u8)
+}
+
+pub fn json_push_u32(mut out: str, value: u32) {
+    std.text.push_u64(mut out, value.to_u64())
+}
+
+pub fn json_push_i32(mut out: str, value: i32) {
+    std.text.push_i64(mut out, value.to_i64())
+}
+
+pub fn json_push_f32(mut out: str, value: f32) {
+    if std.f32.is_finite(value) {
+        std.text.push_f64_shortest(mut out, value.to_f64())
+    } else {
+        out.push("null")
+    }
+}
+
+priv fn start_item(mut out: str, mut first: bool, op: str) {
+    if !first {
+        out.push_byte(44u8)
+    }
+    first = false
+    out.push_byte(91u8)
+    json_push_string(mut out, op)
+}
+
+priv fn push_comma(mut out: str) {
+    out.push_byte(44u8)
+}
+
+priv fn push_close(mut out: str) {
+    out.push_byte(93u8)
+}
+
+priv fn push_item_u32(mut out: str, value: u32) {
+    push_comma(mut out)
+    json_push_u32(mut out, value)
+}
+
+priv fn push_item_f32(mut out: str, value: f32) {
+    push_comma(mut out)
+    json_push_f32(mut out, value)
+}
+
+pub fn kind_name(kind: bsh.render.Kind) -> str {
+    match kind {
+        .Root => "root"
+        .View => "view"
+        .Text => "text"
+        .Literal => "literal"
+        .Scroll => "scroll"
+        .Input => "input"
+        .Image => "image"
+        .Overlay => "overlay"
+        .Canvas => "canvas"
+        .List => "list"
+    }
+}
+
+pub fn pointer_name(value: bsh.render.PointerEvents) -> str {
+    match value {
+        .Auto => "auto"
+        .None => "none"
+        .BoxOnly => "box-only"
+        .BoxNone => "box-none"
+    }
+}
+
+/// UTF-16 code units in `text`, matching Native Shell text offsets.
+pub fn utf16_len(text: str) -> u64 {
+    let units = 0u64
+    for c in text.chars() {
+        if c > 0xffffu32 {
+            units += 2u64
+        } else {
+            units += 1u64
+        }
+    }
+    units
+}
+
+priv fn emit_css(
+    mut out: str, mut first: bool, mut classes: ClassTable, css: str,
+) -> str {
+    let (name, fresh) = classes.class_for(css)
+    if fresh {
+        start_item(mut out, mut first, "css")
+        push_comma(mut out)
+        json_push_string(mut out, name)
+        push_comma(mut out)
+        json_push_string(mut out, css)
+        push_close(mut out)
+    }
+    name
+}
+
+priv fn serialize_style(
+    mut out: str, mut first: bool, mut classes: ClassTable, id: u32,
+    style: bsh.render.Style,
+) {
+    let css = style_css(style)
+    let name = emit_css(mut out, mut first, mut classes, css)
+    start_item(mut out, mut first, "s")
+    push_item_u32(mut out, id)
+    push_comma(mut out)
+    json_push_string(mut out, name)
+    // Border class and tint/transform are not emitted by this boundary yet.
+    push_comma(mut out)
+    out.push("null")
+    push_close(mut out)
+}
+
+priv fn serialize_text(
+    mut out: str,
+    mut first: bool,
+    mut classes: ClassTable,
+    id: u32,
+    content: str,
+    spans: Vec<bsh.render.Span>,
+) {
+    let run_list: Vec<(f32, u64, str, u64)> = Vec.new()
+    let style_names: Vec<str> = Vec.new()
+    let cursor_x = 0.0f32
+    let start = 0u64
+    let count = spans.len()
+    if count == 0u64 && content.len() > 0u64 {
+        // Defensive fallback; folded block text carries at least one span.
+        let font = bsh.render.Font {}
+        let name = emit_css(mut out, mut first, mut classes, font_css(font))
+        style_names.push(name)
+        run_list.push((cursor_x, start, content.clone(), 0u64))
+    } else {
+        let i = 0u64
+        while i < count {
+            let span = spans[i]
+            let name = emit_css(mut out, mut first, mut classes, font_css(span.font))
+            style_names.push(name)
+            run_list.push((cursor_x, start, span.text.clone(), i))
+            let size: f32 = match span.font.size { .Some(v) => v, .None => 14.0 }
+            let advance = utf16_len(span.text).to_f32() * size * 0.55
+            cursor_x += advance
+            start += utf16_len(span.text)
+            i += 1u64
+        }
+    }
+    start_item(mut out, mut first, "t")
+    push_item_u32(mut out, id)
+    // Content box origin and size; the browser host positions runs from the
+    // frame it already received. Keep NSH's six fixed fields before runs.
+    push_item_f32(mut out, 0.0f32)
+    push_item_f32(mut out, 0.0f32)
+    push_item_f32(mut out, 0.0f32)
+    push_item_f32(mut out, 0.0f32)
+    push_comma(mut out)
+    out.push_byte(91u8)
+    let ri = 0u64
+    while ri < run_list.len() {
+        if ri > 0u64 { push_comma(mut out) }
+        let (x, offset, text, style_index) = run_list[ri]
+        out.push_byte(91u8)
+        json_push_f32(mut out, x)
+        push_comma(mut out)
+        json_push_f32(mut out, 0.0f32)
+        push_comma(mut out)
+        json_push_string(mut out, text)
+        push_comma(mut out)
+        json_push_u32(mut out, style_index.to_u32())
+        push_comma(mut out)
+        json_push_u32(mut out, offset.to_u32())
+        push_close(mut out)
+        ri += 1u64
+    }
+    out.push_byte(93u8)
+    push_comma(mut out)
+    out.push_byte(91u8)
+    let si = 0u64
+    while si < style_names.len() {
+        if si > 0u64 { push_comma(mut out) }
+        json_push_string(mut out, style_names[si])
+        si += 1u64
+    }
+    out.push_byte(93u8)
+    // Existing NSH `t` continues with selectable, selection and text color.
+    push_comma(mut out)
+    out.push("null")
+    push_comma(mut out)
+    out.push("null")
+    push_comma(mut out)
+    out.push("null")
+    push_close(mut out)
+}
+
+/// Serialize one `bsh.render.Batch` as the browser's JSON mount batch. Classes
+/// stay live in `classes` across batches so repeated styles are defined once.
+pub fn serialize_batch(mut classes: ClassTable, move batch: bsh.render.Batch) -> str {
+    let out = "["
+    let first = true
+    for item in batch.items {
+        match item {
+            .Create { id, kind } => {
+                start_item(mut out, mut first, "c")
+                push_item_u32(mut out, id)
+                push_comma(mut out)
+                json_push_string(mut out, kind_name(kind))
+                push_close(mut out)
+            }
+            .Insert { parent, child, before } => {
+                start_item(mut out, mut first, "i")
+                push_item_u32(mut out, parent)
+                push_item_u32(mut out, child)
+                push_comma(mut out)
+                match before {
+                    .Some(b) => json_push_u32(mut out, b)
+                    .None => out.push("null")
+                }
+                push_close(mut out)
+            }
+            .Remove { id } => {
+                start_item(mut out, mut first, "r")
+                push_item_u32(mut out, id)
+                push_close(mut out)
+            }
+            .Delete { id } => {
+                start_item(mut out, mut first, "d")
+                push_item_u32(mut out, id)
+                push_close(mut out)
+            }
+            .Style { id, style } => {
+                serialize_style(mut out, mut first, mut classes, id, style)
+            }
+            .Text { id, content, spans } => {
+                serialize_text(mut out, mut first, mut classes, id, content, spans)
+            }
+            .Press { id, on_press } => {
+                start_item(mut out, mut first, "e")
+                push_item_u32(mut out, id)
+                push_comma(mut out)
+                if on_press {
+                    out.push("[\"onPress\"]")
+                } else {
+                    out.push("[]")
+                }
+                push_close(mut out)
+            }
+            .TestId { id, test_id } => {
+                start_item(mut out, mut first, "vp")
+                push_item_u32(mut out, id)
+                push_comma(mut out)
+                out.push("{\"testID\":")
+                json_push_string(mut out, test_id)
+                out.push_byte(125u8)
+                push_close(mut out)
+            }
+            .Label { id, label } => {
+                start_item(mut out, mut first, "al")
+                push_item_u32(mut out, id)
+                push_comma(mut out)
+                json_push_string(mut out, label)
+                push_close(mut out)
+            }
+            .MaxLines { id, max_lines } => {
+                start_item(mut out, mut first, "vp")
+                push_item_u32(mut out, id)
+                push_comma(mut out)
+                out.push("{\"maxLines\":")
+                json_push_u32(mut out, max_lines)
+                out.push_byte(125u8)
+                push_close(mut out)
+            }
+            .Pointer { id, pointer_events } => {
+                start_item(mut out, mut first, "vp")
+                push_item_u32(mut out, id)
+                push_comma(mut out)
+                out.push("{\"pointerEvents\":")
+                json_push_string(mut out, pointer_name(pointer_events))
+                out.push_byte(125u8)
+                push_close(mut out)
+            }
+            .Frame { id, frame } => {
+                start_item(mut out, mut first, "f")
+                push_item_u32(mut out, id)
+                push_item_f32(mut out, frame.origin.x)
+                push_item_f32(mut out, frame.origin.y)
+                push_item_f32(mut out, frame.size.width)
+                push_item_f32(mut out, frame.size.height)
+                push_close(mut out)
+            }
+        }
+    }
+    out.push_byte(93u8)
+    move out
+}
